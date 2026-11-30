@@ -1,0 +1,789 @@
+<script>
+(function () {
+  "use strict";
+
+  /* (1) 常數與參數表 */
+  var NAIVE_DEV_BURST_RPS = 15;
+  var QUEUE_HOLD_SEC = 180;
+  var JITTER_COHORTS = 20;
+  var CURVE_BUCKETS = 48;
+
+  var BF_DEFAULT = {
+    devices: 8000,
+    intervalSec: 10,
+    outageMin: 30,
+    backfillMult: 5,
+    jitterSec: 90,
+    capacityRps: 12000
+  };
+
+  var BF_PRESETS = {
+    cell: {
+      devices: 8000,
+      intervalSec: 10,
+      outageMin: 30,
+      backfillMult: 5,
+      jitterSec: 90,
+      capacityRps: 12000
+    },
+    factory: {
+      devices: 3500,
+      intervalSec: 5,
+      outageMin: 15,
+      backfillMult: 4,
+      jitterSec: 40,
+      capacityRps: 8000
+    },
+    region: {
+      devices: 16000,
+      intervalSec: 10,
+      outageMin: 60,
+      backfillMult: 6,
+      jitterSec: 180,
+      capacityRps: 20000
+    }
+  };
+
+  var CS_DEFAULT = {
+    fleetSize: 20000,
+    sampleSec: 10,
+    batchSize: 15,
+    encoding: "proto_zstd",
+    retention: "tiered"
+  };
+
+  var WIRE_OVERHEAD_BYTES = 78;
+  var BILLING_UNIT_BYTES = 5120;
+  var RAW_BYTES_PER_PT = 6.5;
+  var ROLLUP_BYTES_PER_PT = 18;
+  var USD_PER_M_MSGS = 1.0;
+  var USD_PER_GB_BW = 0.18;
+  var USD_PER_GB_STORE = 0.22;
+
+  var RETENTION_TIERS = {
+    raw365: { rawDays: 365, m1Days: 0, m5Days: 0, h1Days: 0 },
+    tiered: { rawDays: 7, m1Days: 90, m5Days: 0, h1Days: 365 },
+    aggressive: { rawDays: 1, m1Days: 0, m5Days: 30, h1Days: 365 }
+  };
+
+  /* (2) compute* 純函式 */
+  function clampNum(v, lo, hi, fallback) {
+    var n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    if (n < lo) return lo;
+    if (n > hi) return hi;
+    return n;
+  }
+
+  function calcPayloadBytes(batchSize, encoding) {
+    if (encoding === "json") {
+      return Math.round(24 + batchSize * 165);
+    }
+    if (encoding === "proto") {
+      return Math.round(14 + batchSize * 34);
+    }
+    var ratio = batchSize === 1 ? 1.15 : (0.34 + 0.42 / Math.sqrt(batchSize));
+    return Math.round(22 + (14 + batchSize * 34) * ratio);
+  }
+
+  function calcMonthlyCostBreakdown(fleetSize, sampleSec, batchSize, encoding, retention) {
+    var tier = RETENTION_TIERS[retention] || RETENTION_TIERS.tiered;
+    var ptsPerDevDay = 86400 / sampleSec;
+    var totalPtsDay = fleetSize * ptsPerDevDay;
+    var packetsPerDay = totalPtsDay / batchSize;
+    var payloadBytes = calcPayloadBytes(batchSize, encoding);
+    var wireBytesPerPacket = WIRE_OVERHEAD_BYTES + payloadBytes;
+    var billedUnits = Math.max(1, Math.ceil(payloadBytes / BILLING_UNIT_BYTES));
+    var billedMsgsPerDay = packetsPerDay * billedUnits;
+    var monthlyGb = (packetsPerDay * wireBytesPerPacket * 30) / 1e9;
+
+    var rawBytes = totalPtsDay * tier.rawDays * RAW_BYTES_PER_PT;
+    var m1Bytes = fleetSize * 1440 * tier.m1Days * ROLLUP_BYTES_PER_PT;
+    var m5Bytes = fleetSize * 288 * tier.m5Days * ROLLUP_BYTES_PER_PT;
+    var h1Bytes = fleetSize * 24 * tier.h1Days * ROLLUP_BYTES_PER_PT;
+    var annualStorageGb = (rawBytes + m1Bytes + m5Bytes + h1Bytes) / 1e9;
+
+    var usdIngest = (billedMsgsPerDay * 30 / 1e6) * USD_PER_M_MSGS;
+    var usdBw = monthlyGb * USD_PER_GB_BW;
+    var usdStore = annualStorageGb * USD_PER_GB_STORE;
+
+    return {
+      totalPtsDay: totalPtsDay,
+      payloadBytes: payloadBytes,
+      wireBytesPerPacket: wireBytesPerPacket,
+      billedMsgsPerDay: billedMsgsPerDay,
+      monthlyGb: monthlyGb,
+      annualStorageGb: annualStorageGb,
+      usdIngest: usdIngest,
+      usdBw: usdBw,
+      usdStore: usdStore,
+      totalUsd: usdIngest + usdBw + usdStore
+    };
+  }
+
+  // @probe fn       computeStorm
+  // @probe baseline {"devices":8000,"intervalSec":10,"outageMin":30,"backfillMult":5,"jitterSec":90,"capacityRps":12000}
+  // @probe sweep    {"devices":[1000,20000],"intervalSec":[5,60],"outageMin":[5,120],"backfillMult":[2,20],"jitterSec":[10,300],"capacityRps":[2000,50000]}
+  function computeStorm(p) {
+    var devices = clampNum(p && p.devices, 1000, 20000, BF_DEFAULT.devices);
+    var intervalSec = clampNum(p && p.intervalSec, 5, 60, BF_DEFAULT.intervalSec);
+    var outageMin = clampNum(p && p.outageMin, 5, 120, BF_DEFAULT.outageMin);
+    var backfillMult = clampNum(p && p.backfillMult, 2, 20, BF_DEFAULT.backfillMult);
+    var jitterSec = clampNum(p && p.jitterSec, 10, 300, BF_DEFAULT.jitterSec);
+    var capacityRps = clampNum(p && p.capacityRps, 2000, 50000, BF_DEFAULT.capacityRps);
+
+    var livePerDev = 1 / intervalSec;
+    var totalLiveRps = devices * livePerDev;
+    var outageSec = outageMin * 60;
+    var backlogPerDev = livePerDev * outageSec;
+    var totalBacklog = Math.round(devices * backlogPerDev);
+    var queueCeiling = Math.round(capacityRps * QUEUE_HOLD_SEC);
+
+    var estSafeDevSec = outageSec / backfillMult + jitterSec;
+    var estDrainSec = totalBacklog / Math.max(1, capacityRps - totalLiveRps * 0.9);
+    var horizonSec = Math.max(240, Math.min(18000, Math.ceil(Math.max(estSafeDevSec, estDrainSec) * 1.25 + 60)));
+    var steps = 360;
+    var dt = horizonSec / steps;
+
+    /* Naive: all devices reconnect at t=0 and flush unthrottled */
+    var naiveDevRem = devices * backlogPerDev;
+    var naiveQueue = 0;
+    var naivePeakRps = 0;
+    var naiveMaxBacklog = 0;
+    var naiveOverloadSec = 0;
+    var naiveDropped = 0;
+    var naiveCatchupSec = horizonSec;
+    var naiveDone = false;
+
+    /* Safe: devices ramp across jitter cohorts with capped backfill and live-first lane */
+    var cohortSize = devices / JITTER_COHORTS;
+    var cohortStart = [];
+    var cohortRem = [];
+    var ci;
+    for (ci = 0; ci < JITTER_COHORTS; ci += 1) {
+      var st = JITTER_COHORTS > 1 ? (ci / (JITTER_COHORTS - 1)) * jitterSec : 0;
+      cohortStart.push(st);
+      cohortRem.push(cohortSize * (backlogPerDev + livePerDev * st));
+    }
+    var safeQueue = 0;
+    var safePeakRps = 0;
+    var safeMaxBacklog = 0;
+    var safeOverloadSec = 0;
+    var safeDropped = 0;
+    var safeCatchupSec = horizonSec;
+    var safeDone = false;
+
+    var naiveSeries = [];
+    var safeSeries = [];
+    var sampleEvery = steps / CURVE_BUCKETS;
+    var nextSample = 0;
+    var bucketNaiveMax = 0;
+    var bucketSafeMax = 0;
+
+    var s;
+    for (s = 0; s < steps; s += 1) {
+      var t = s * dt;
+
+      /* Step naive model */
+      var nDevSend = Math.min(naiveDevRem, devices * NAIVE_DEV_BURST_RPS * dt);
+      naiveDevRem -= nDevSend;
+      var nRawIn = devices * livePerDev * dt + nDevSend;
+      var nRawRps = nRawIn / dt;
+      var nAmp = 1;
+      if (nRawRps > capacityRps || naiveQueue > capacityRps * 3) {
+        var nPressure = Math.max(0, (nRawRps - capacityRps) / capacityRps) + (naiveQueue / Math.max(1, queueCeiling));
+        nAmp = 1 + Math.min(1.45, 0.34 * Math.log(1 + nPressure * 2.2));
+      }
+      var nOfferedIn = nRawIn * nAmp;
+      var nOfferedRps = nOfferedIn / dt;
+      naiveQueue += nOfferedIn;
+      var nDrained = Math.min(naiveQueue, capacityRps * dt);
+      naiveQueue -= nDrained;
+      if (naiveQueue > queueCeiling) {
+        naiveDropped += (naiveQueue - queueCeiling);
+        naiveQueue = queueCeiling;
+      }
+      if (nOfferedRps > naivePeakRps) naivePeakRps = nOfferedRps;
+      if (naiveQueue > naiveMaxBacklog) naiveMaxBacklog = naiveQueue;
+      if (nOfferedRps > capacityRps || naiveQueue > capacityRps * 2) naiveOverloadSec += dt;
+      if (!naiveDone && naiveDevRem <= 1 && naiveQueue <= capacityRps * 0.4) {
+        naiveCatchupSec = t + dt;
+        naiveDone = true;
+      }
+
+      /* Step safe model */
+      var sLiveIn = 0;
+      var sBackfillIn = 0;
+      var sRemTotal = 0;
+      var safeCapPerDev = livePerDev * backfillMult;
+      for (ci = 0; ci < JITTER_COHORTS; ci += 1) {
+        if (t >= cohortStart[ci]) {
+          sLiveIn += cohortSize * livePerDev * dt;
+          var cSend = Math.min(cohortRem[ci], cohortSize * safeCapPerDev * dt);
+          cohortRem[ci] -= cSend;
+          sBackfillIn += cSend;
+        }
+        sRemTotal += cohortRem[ci];
+      }
+      var sTotalIn = sLiveIn + sBackfillIn;
+      var sOfferedRps = sTotalIn / dt;
+      var capBudget = capacityRps * dt;
+      var liveServed = Math.min(sLiveIn, capBudget);
+      var remBudget = Math.max(0, capBudget - liveServed);
+      safeQueue += (sLiveIn - liveServed) + sBackfillIn;
+      var sDrained = Math.min(safeQueue, remBudget);
+      safeQueue -= sDrained;
+      if (safeQueue > queueCeiling) {
+        safeDropped += (safeQueue - queueCeiling);
+        safeQueue = queueCeiling;
+      }
+      if (sOfferedRps > safePeakRps) safePeakRps = sOfferedRps;
+      if (safeQueue > safeMaxBacklog) safeMaxBacklog = safeQueue;
+      if (sOfferedRps > capacityRps || safeQueue > capacityRps * 2) safeOverloadSec += dt;
+      if (!safeDone && t >= jitterSec && sRemTotal <= 1 && safeQueue <= capacityRps * 0.4) {
+        safeCatchupSec = t + dt;
+        safeDone = true;
+      }
+
+      if (nOfferedRps > bucketNaiveMax) bucketNaiveMax = nOfferedRps;
+      if (sOfferedRps > bucketSafeMax) bucketSafeMax = sOfferedRps;
+      if (s + 1 >= Math.round((nextSample + 1) * sampleEvery) && nextSample < CURVE_BUCKETS) {
+        naiveSeries.push(Math.round(bucketNaiveMax));
+        safeSeries.push(Math.round(bucketSafeMax));
+        bucketNaiveMax = 0;
+        bucketSafeMax = 0;
+        nextSample += 1;
+      }
+    }
+
+    var naivePeakUtilPct = Math.round((naivePeakRps / capacityRps) * 100);
+    var safePeakUtilPct = Math.round((safePeakRps / capacityRps) * 100);
+    var peakReductionX = Math.round((naivePeakRps / Math.max(1, safePeakRps)) * 10) / 10;
+    var naiveLiveLagSec = Math.round((naiveMaxBacklog / capacityRps) * 10) / 10;
+    var safeLiveLagSec = totalLiveRps > capacityRps
+      ? Math.round((safeMaxBacklog / capacityRps) * 10) / 10
+      : Math.round((0.3 + Math.min(1.5, (safePeakUtilPct / 100) * 1.1)) * 10) / 10;
+
+    var naiveState = (naiveDropped > 0 || naivePeakUtilPct >= 200) ? "bad"
+      : (naivePeakUtilPct > 100 ? "warn" : "ok");
+    var safeState = (safeDropped > 0 || safePeakUtilPct >= 130) ? "bad"
+      : (safePeakUtilPct > 100 ? "warn" : "ok");
+
+    return {
+      totalLiveRps: Math.round(totalLiveRps),
+      totalBacklog: totalBacklog,
+      horizonSec: horizonSec,
+      naivePeakRps: Math.round(naivePeakRps),
+      naivePeakUtilPct: naivePeakUtilPct,
+      naiveMaxBacklog: Math.round(naiveMaxBacklog),
+      naiveOverloadSec: Math.round(naiveOverloadSec),
+      naiveDropped: Math.round(naiveDropped),
+      naiveCatchupSec: Math.round(naiveCatchupSec),
+      naiveLiveLagSec: naiveLiveLagSec,
+      naiveState: naiveState,
+      safePeakRps: Math.round(safePeakRps),
+      safePeakUtilPct: safePeakUtilPct,
+      safeMaxBacklog: Math.round(safeMaxBacklog),
+      safeOverloadSec: Math.round(safeOverloadSec),
+      safeDropped: Math.round(safeDropped),
+      safeCatchupSec: Math.round(safeCatchupSec),
+      safeLiveLagSec: safeLiveLagSec,
+      safeState: safeState,
+      peakReductionX: peakReductionX,
+      naiveSeries: naiveSeries,
+      safeSeries: safeSeries
+    };
+  }
+
+  // @probe fn       computeCost
+  // @probe baseline {"fleetSize":20000,"sampleSec":10,"batchSize":15,"encoding":"proto_zstd","retention":"tiered"}
+  // @probe sweep    {"fleetSize":[1000,100000],"sampleSec":[5,60],"batchSize":[1,60],"encoding":["json","proto","proto_zstd"],"retention":["raw365","tiered","aggressive"]}
+  function computeCost(p) {
+    var fleetSize = clampNum(p && p.fleetSize, 1000, 100000, CS_DEFAULT.fleetSize);
+    var sampleSec = clampNum(p && p.sampleSec, 5, 60, CS_DEFAULT.sampleSec);
+    var batchSize = clampNum(p && p.batchSize, 1, 60, CS_DEFAULT.batchSize);
+    var encoding = (p && (p.encoding === "json" || p.encoding === "proto" || p.encoding === "proto_zstd"))
+      ? p.encoding : CS_DEFAULT.encoding;
+    var retention = (p && (p.retention === "raw365" || p.retention === "tiered" || p.retention === "aggressive"))
+      ? p.retention : CS_DEFAULT.retention;
+
+    var cur = calcMonthlyCostBreakdown(fleetSize, sampleSec, batchSize, encoding, retention);
+    var base = calcMonthlyCostBreakdown(fleetSize, sampleSec, 1, "json", "raw365");
+    var rawOnlyGb = base.annualStorageGb;
+
+    var msgReductionX = Math.round((cur.totalPtsDay / Math.max(1, cur.billedMsgsPerDay)) * 10) / 10;
+    var storageSavedPct = Math.round(Math.max(0, (1 - cur.annualStorageGb / Math.max(0.001, rawOnlyGb)) * 1000)) / 10;
+    var totalSavingPct = Math.round(((base.totalUsd - cur.totalUsd) / Math.max(0.01, base.totalUsd)) * 1000) / 10;
+    var maxLatencySec = batchSize * sampleSec;
+
+    var denom = Math.max(0.01, cur.totalUsd);
+    var pctIngest = Math.round((cur.usdIngest / denom) * 100);
+    var pctBw = Math.round((cur.usdBw / denom) * 100);
+    var pctStore = Math.max(0, 100 - pctIngest - pctBw);
+
+    var zstdTinyBatchPenalty = (encoding === "proto_zstd" && batchSize === 1);
+
+    return {
+      billedMsgsPerDay: Math.round(cur.billedMsgsPerDay),
+      msgReductionX: msgReductionX,
+      payloadBytes: cur.payloadBytes,
+      wireBytesPerPacket: cur.wireBytesPerPacket,
+      monthlyGb: Math.round(cur.monthlyGb * 10) / 10,
+      annualStorageGb: Math.round(cur.annualStorageGb * 10) / 10,
+      storageSavedPct: storageSavedPct,
+      maxLatencySec: maxLatencySec,
+      usdIngest: Math.round(cur.usdIngest * 100) / 100,
+      usdBw: Math.round(cur.usdBw * 100) / 100,
+      usdStore: Math.round(cur.usdStore * 100) / 100,
+      totalUsdMonth: Math.round(cur.totalUsd * 100) / 100,
+      baselineUsdMonth: Math.round(base.totalUsd * 100) / 100,
+      totalSavingPct: totalSavingPct,
+      pctIngest: pctIngest,
+      pctBw: pctBw,
+      pctStore: pctStore,
+      zstdTinyBatchPenalty: zstdTinyBatchPenalty
+    };
+  }
+
+  /* (3) DOM 參照 */
+  var bfPresetSeg = document.getElementById("bf-preset-seg");
+  var bfResetBtn = document.getElementById("bf-reset");
+  var bfInDevices = document.getElementById("bf-devices");
+  var bfInInterval = document.getElementById("bf-interval");
+  var bfInOutage = document.getElementById("bf-outage");
+  var bfInMult = document.getElementById("bf-mult");
+  var bfInJitter = document.getElementById("bf-jitter");
+  var bfInCap = document.getElementById("bf-cap");
+
+  var bfValDevices = document.getElementById("bf-devices-val");
+  var bfValInterval = document.getElementById("bf-interval-val");
+  var bfValOutage = document.getElementById("bf-outage-val");
+  var bfValMult = document.getElementById("bf-mult-val");
+  var bfValJitter = document.getElementById("bf-jitter-val");
+  var bfValCap = document.getElementById("bf-cap-val");
+
+  var bfNaiveCard = document.getElementById("bf-naive-card");
+  var bfNaiveBadge = document.getElementById("bf-naive-badge");
+  var bfNaivePeak = document.getElementById("bf-naive-peak");
+  var bfNaiveUtil = document.getElementById("bf-naive-util");
+  var bfNaiveBacklog = document.getElementById("bf-naive-backlog");
+  var bfNaiveOverload = document.getElementById("bf-naive-overload");
+  var bfNaiveDropped = document.getElementById("bf-naive-dropped");
+  var bfNaiveLiveLag = document.getElementById("bf-naive-live-lag");
+  var bfNaiveCatchup = document.getElementById("bf-naive-catchup");
+
+  var bfSafeCard = document.getElementById("bf-safe-card");
+  var bfSafeBadge = document.getElementById("bf-safe-badge");
+  var bfSafePeak = document.getElementById("bf-safe-peak");
+  var bfSafeUtil = document.getElementById("bf-safe-util");
+  var bfSafeBacklog = document.getElementById("bf-safe-backlog");
+  var bfSafeReduction = document.getElementById("bf-safe-reduction");
+  var bfSafeDropped = document.getElementById("bf-safe-dropped");
+  var bfSafeLiveLag = document.getElementById("bf-safe-live-lag");
+  var bfSafeCatchup = document.getElementById("bf-safe-catchup");
+
+  var bfSvg = document.getElementById("bf-svg");
+  var bfStatus = document.getElementById("bf-status");
+
+  var csEncSeg = document.getElementById("cs-enc-seg");
+  var csRetSeg = document.getElementById("cs-ret-seg");
+  var csResetBtn = document.getElementById("cs-reset");
+  var csInFleet = document.getElementById("cs-fleet");
+  var csInSample = document.getElementById("cs-sample");
+  var csInBatch = document.getElementById("cs-batch");
+
+  var csValFleet = document.getElementById("cs-fleet-val");
+  var csValSample = document.getElementById("cs-sample-val");
+  var csValBatch = document.getElementById("cs-batch-val");
+
+  var csMsgsDay = document.getElementById("cs-msgs-day");
+  var csMsgsSub = document.getElementById("cs-msgs-sub");
+  var csBwMonth = document.getElementById("cs-bw-month");
+  var csBwSub = document.getElementById("cs-bw-sub");
+  var csStoreYr = document.getElementById("cs-store-yr");
+  var csStoreSub = document.getElementById("cs-store-sub");
+  var csLatency = document.getElementById("cs-latency");
+  var csLatencySub = document.getElementById("cs-latency-sub");
+
+  var csTotalUsd = document.getElementById("cs-total-usd");
+  var csSavingPct = document.getElementById("cs-saving-pct");
+  var csBarIngest = document.getElementById("cs-bar-ingest");
+  var csBarBw = document.getElementById("cs-bar-bw");
+  var csBarStore = document.getElementById("cs-bar-store");
+  var csUsdIngest = document.getElementById("cs-usd-ingest");
+  var csUsdBw = document.getElementById("cs-usd-bw");
+  var csUsdStore = document.getElementById("cs-usd-store");
+  var csStatus = document.getElementById("cs-status");
+
+  var bfParams = Object.assign({}, BF_DEFAULT);
+  var csParams = Object.assign({}, CS_DEFAULT);
+
+  /* (4) render */
+  function fmtInt(n) {
+    return Math.round(n).toLocaleString("en-US");
+  }
+
+  function fmtCompactCount(n) {
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+    return String(Math.round(n));
+  }
+
+  function fmtDuration(sec) {
+    if (sec < 60) return Math.round(sec) + " 秒";
+    var m = Math.floor(sec / 60);
+    var r = Math.round(sec % 60);
+    if (m < 60) return r > 0 ? (m + " 分 " + r + " 秒") : (m + " 分鐘");
+    var h = Math.floor(m / 60);
+    var rm = m % 60;
+    return rm > 0 ? (h + " 小時 " + rm + " 分") : (h + " 小時");
+  }
+
+  function fmtUsd(v) {
+    if (v >= 1000) return "$" + Math.round(v).toLocaleString("en-US");
+    if (v >= 10) return "$" + v.toFixed(1);
+    return "$" + v.toFixed(2);
+  }
+
+  function applyCardState(card, badge, state, labels) {
+    if (!card || !badge) return;
+    card.classList.remove("state-bad", "state-warn", "state-ok");
+    badge.classList.remove("ns-bad", "ns-lock", "ns-ok");
+    if (state === "bad") {
+      card.classList.add("state-bad");
+      badge.classList.add("ns-bad");
+      badge.textContent = labels.bad;
+    } else if (state === "warn") {
+      card.classList.add("state-warn");
+      badge.classList.add("ns-lock");
+      badge.textContent = labels.warn;
+    } else {
+      card.classList.add("state-ok");
+      badge.classList.add("ns-ok");
+      badge.textContent = labels.ok;
+    }
+  }
+
+  function paintStatClass(node, cls) {
+    if (!node) return;
+    node.classList.remove("txt-bad", "txt-warn", "txt-ok");
+    if (cls) node.classList.add(cls);
+  }
+
+  function renderStormSvg(res, capRps) {
+    if (!bfSvg) return;
+    var W = 680;
+    var H = 220;
+    var padL = 62;
+    var padR = 20;
+    var padT = 22;
+    var padB = 34;
+    var plotW = W - padL - padR;
+    var plotH = H - padT - padB;
+
+    var visualMaxY = Math.max(capRps * 2.2, res.safePeakRps * 1.25, 1000);
+    var clippedNaive = res.naivePeakRps > visualMaxY;
+    var nLen = res.naiveSeries.length;
+    var sLen = res.safeSeries.length;
+
+    function xAt(i, len) {
+      if (len <= 1) return padL;
+      return padL + (i / (len - 1)) * plotW;
+    }
+    function yAt(val) {
+      return padT + plotH - Math.min(1, Math.max(0, val / visualMaxY)) * plotH;
+    }
+    function buildPolyline(arr) {
+      var pts = [];
+      for (var i = 0; i < arr.length; i += 1) {
+        pts.push(xAt(i, arr.length).toFixed(1) + "," + yAt(arr[i]).toFixed(1));
+      }
+      return pts.join(" ");
+    }
+    function buildArea(arr) {
+      if (!arr.length) return "";
+      var pts = buildPolyline(arr);
+      var lastX = xAt(arr.length - 1, arr.length).toFixed(1);
+      var baseY = (padT + plotH).toFixed(1);
+      return padL.toFixed(1) + "," + baseY + " " + pts + " " + lastX + "," + baseY;
+    }
+
+    var capY = yAt(capRps);
+    var gridHtml = "";
+    var ticks = [0, 0.25, 0.5, 0.75, 1];
+    for (var ti = 0; ti < ticks.length; ti += 1) {
+      var gy = padT + plotH * (1 - ticks[ti]);
+      var gv = Math.round(visualMaxY * ticks[ti]);
+      gridHtml += '<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + gy.toFixed(1) + '" stroke="#ecebe8" stroke-width="1"/>';
+      gridHtml += '<text x="' + (padL - 8) + '" y="' + (gy + 4).toFixed(1) + '" text-anchor="end" font-family="var(--mono)" font-size="11" fill="#9aa0a8">' + fmtCompactCount(gv) + '</text>';
+    }
+
+    var xLabels = [0, 0.25, 0.5, 0.75, 1];
+    var xHtml = "";
+    for (var xi = 0; xi < xLabels.length; xi += 1) {
+      var xx = padL + plotW * xLabels[xi];
+      var secVal = Math.round(res.horizonSec * xLabels[xi]);
+      var lbl = secVal >= 60 ? (Math.round(secVal / 60) + "m") : (secVal + "s");
+      xHtml += '<text x="' + xx.toFixed(1) + '" y="' + (H - 10) + '" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="#6b7078">t+' + lbl + '</text>';
+    }
+
+    var naivePts = buildPolyline(res.naiveSeries);
+    var naiveArea = buildArea(res.naiveSeries);
+    var safePts = buildPolyline(res.safeSeries);
+    var safeArea = buildArea(res.safeSeries);
+    var peakNote = clippedNaive
+      ? '<text x="' + (padL + 6) + '" y="' + (padT + 13) + '" font-family="var(--mono)" font-size="11" font-weight="700" fill="#a8554f">不限速尖峰 ' + fmtCompactCount(res.naivePeakRps) + ' msg/s（衝出量表上緣）</text>'
+      : '<text x="' + (padL + 6) + '" y="' + (padT + 13) + '" font-family="var(--mono)" font-size="11" fill="#a3743e">超載排隊區間</text>';
+
+    var svgMarkup = ''
+      + '<title>不限速傾倒與抖動限速補傳的寫入流量曲線對照</title>'
+      + '<rect x="0" y="0" width="' + W + '" height="' + H + '" rx="6" fill="#ffffff"/>'
+      + gridHtml
+      + '<rect x="' + padL + '" y="' + padT + '" width="' + plotW + '" height="' + Math.max(0, capY - padT).toFixed(1) + '" fill="#f6f0e7" opacity="0.55"/>'
+      + '<polygon points="' + naiveArea + '" fill="#f6ecea" opacity="0.72"/>'
+      + '<polygon points="' + safeArea + '" fill="#eef4f1" opacity="0.78"/>'
+      + '<line x1="' + padL + '" y1="' + capY.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + capY.toFixed(1) + '" stroke="#3f6188" stroke-width="1.8" stroke-dasharray="6,4"/>'
+      + '<text x="' + (W - padR - 4) + '" y="' + Math.max(padT + 12, capY - 6).toFixed(1) + '" text-anchor="end" font-family="var(--mono)" font-size="11" font-weight="700" fill="#3f6188">容量上限 ' + fmtInt(capRps) + ' msg/s</text>'
+      + (nLen ? '<polyline fill="none" stroke="#a8554f" stroke-width="2.2" points="' + naivePts + '"/>' : '')
+      + (sLen ? '<polyline fill="none" stroke="#4d7d68" stroke-width="2.4" points="' + safePts + '"/>' : '')
+      + '<line x1="' + padL + '" y1="' + (padT + plotH) + '" x2="' + (W - padR) + '" y2="' + (padT + plotH) + '" stroke="#dedcd8" stroke-width="1.2"/>'
+      + xHtml
+      + peakNote;
+
+    bfSvg.innerHTML = svgMarkup;
+  }
+
+  function renderStorm() {
+    var res = computeStorm(bfParams);
+
+    if (bfValDevices) bfValDevices.textContent = fmtInt(bfParams.devices) + " 台";
+    if (bfValInterval) bfValInterval.textContent = bfParams.intervalSec + " 秒 / 筆";
+    if (bfValOutage) bfValOutage.textContent = bfParams.outageMin + " 分鐘";
+    if (bfValMult) bfValMult.textContent = bfParams.backfillMult + "× 正常速率";
+    if (bfValJitter) bfValJitter.textContent = bfParams.jitterSec + " 秒";
+    if (bfValCap) bfValCap.textContent = fmtInt(bfParams.capacityRps) + " msg/s";
+
+    applyCardState(bfNaiveCard, bfNaiveBadge, res.naiveState, {
+      bad: "超載雪崩",
+      warn: "超載排隊",
+      ok: "尚可承受"
+    });
+    applyCardState(bfSafeCard, bfSafeBadge, res.safeState, {
+      bad: "仍超負荷",
+      warn: "輕微排隊",
+      ok: "平穩追平"
+    });
+
+    if (bfNaivePeak) bfNaivePeak.textContent = fmtInt(res.naivePeakRps) + " msg/s";
+    if (bfNaiveUtil) {
+      bfNaiveUtil.textContent = res.naivePeakUtilPct + "%";
+      paintStatClass(bfNaiveUtil, res.naivePeakUtilPct > 100 ? "txt-bad" : "txt-ok");
+    }
+    if (bfNaiveBacklog) bfNaiveBacklog.textContent = fmtCompactCount(res.naiveMaxBacklog) + " 筆";
+    if (bfNaiveOverload) bfNaiveOverload.textContent = fmtDuration(res.naiveOverloadSec);
+    if (bfNaiveDropped) {
+      bfNaiveDropped.textContent = res.naiveDropped > 0 ? (fmtCompactCount(res.naiveDropped) + " 筆丟失") : "0 筆";
+      paintStatClass(bfNaiveDropped, res.naiveDropped > 0 ? "txt-bad" : "txt-ok");
+    }
+    if (bfNaiveLiveLag) {
+      bfNaiveLiveLag.textContent = fmtDuration(res.naiveLiveLagSec);
+      paintStatClass(bfNaiveLiveLag, res.naiveLiveLagSec > 10 ? "txt-bad" : "txt-ok");
+    }
+    if (bfNaiveCatchup) {
+      bfNaiveCatchup.textContent = res.naiveDropped > 0
+        ? (fmtDuration(res.naiveCatchupSec) + "（含丟包）")
+        : fmtDuration(res.naiveCatchupSec);
+      paintStatClass(bfNaiveCatchup, res.naiveDropped > 0 ? "txt-bad" : "");
+    }
+
+    if (bfSafePeak) bfSafePeak.textContent = fmtInt(res.safePeakRps) + " msg/s";
+    if (bfSafeUtil) {
+      bfSafeUtil.textContent = res.safePeakUtilPct + "%";
+      paintStatClass(bfSafeUtil, res.safePeakUtilPct > 100 ? "txt-warn" : "txt-ok");
+    }
+    if (bfSafeBacklog) bfSafeBacklog.textContent = fmtCompactCount(res.safeMaxBacklog) + " 筆";
+    if (bfSafeReduction) {
+      bfSafeReduction.textContent = "下降 " + res.peakReductionX + "×";
+      paintStatClass(bfSafeReduction, "txt-ok");
+    }
+    if (bfSafeDropped) {
+      bfSafeDropped.textContent = res.safeDropped > 0 ? (fmtCompactCount(res.safeDropped) + " 筆丟失") : "0 筆";
+      paintStatClass(bfSafeDropped, res.safeDropped > 0 ? "txt-bad" : "txt-ok");
+    }
+    if (bfSafeLiveLag) {
+      bfSafeLiveLag.textContent = res.safeLiveLagSec + " 秒（優先通道）";
+      paintStatClass(bfSafeLiveLag, res.safeLiveLagSec <= 3 ? "txt-ok" : "txt-warn");
+    }
+    if (bfSafeCatchup) bfSafeCatchup.textContent = fmtDuration(res.safeCatchupSec);
+
+    renderStormSvg(res, bfParams.capacityRps);
+
+    if (bfStatus) {
+      var msg = "本次斷線累積 <b>" + fmtCompactCount(res.totalBacklog) + " 筆</b>歷史積壓（平時即時流量 " + fmtInt(res.totalLiveRps) + " msg/s）。";
+      if (res.safeState === "ok") {
+        msg += "右欄將寫入尖峰壓低 <b>" + res.peakReductionX + " 倍</b>、容量水位維持在 <b>" + res.safePeakUtilPct + "%</b>，即時資料延遲僅 " + res.safeLiveLagSec + " 秒，並在 " + fmtDuration(res.safeCatchupSec) + " 內平穩追平。";
+      } else {
+        msg += "目前右欄補傳倍率（" + bfParams.backfillMult + "×）仍使尖峰達到容量 <b>" + res.safePeakUtilPct + "%</b>，建議調降補傳倍率或拉長抖動視窗以消除佇列排隊。";
+      }
+      bfStatus.innerHTML = msg;
+    }
+  }
+
+  function renderCost() {
+    var res = computeCost(csParams);
+
+    if (csValFleet) csValFleet.textContent = fmtInt(csParams.fleetSize) + " 台";
+    if (csValSample) csValSample.textContent = csParams.sampleSec + " 秒 / 筆";
+    if (csValBatch) csValBatch.textContent = csParams.batchSize + " 筆 / 包";
+
+    if (csMsgsDay) csMsgsDay.textContent = fmtCompactCount(res.billedMsgsPerDay) + " 包";
+    if (csMsgsSub) csMsgsSub.textContent = "比單筆送省 " + res.msgReductionX + "× 請求數";
+
+    if (csBwMonth) csBwMonth.textContent = res.monthlyGb.toFixed(1) + " GB";
+    if (csBwSub) csBwSub.textContent = "單包 " + res.wireBytesPerPacket + " B（含 78B 標頭）";
+
+    if (csStoreYr) csStoreYr.textContent = res.annualStorageGb.toFixed(1) + " GB";
+    if (csStoreSub) csStoreSub.textContent = "相對全年存 Raw 省 " + res.storageSavedPct + "%";
+
+    if (csLatency) csLatency.textContent = fmtDuration(res.maxLatencySec);
+    if (csLatencySub) {
+      csLatencySub.textContent = res.maxLatencySec <= 60 ? "適合近即時看板"
+        : (res.maxLatencySec <= 300 ? "一般遙測甜區，告警需獨立通道" : "高延遲省錢模式，僅適歷史分析");
+    }
+
+    if (csTotalUsd) csTotalUsd.textContent = fmtUsd(res.totalUsdMonth) + " / 月";
+    if (csSavingPct) {
+      csSavingPct.textContent = res.totalSavingPct > 0
+        ? ("比單筆 JSON＋全年 Raw 省 " + res.totalSavingPct + "%")
+        : "目前與未最佳化基線持平";
+    }
+
+    if (csBarIngest) csBarIngest.style.width = res.pctIngest + "%";
+    if (csBarBw) csBarBw.style.width = res.pctBw + "%";
+    if (csBarStore) csBarStore.style.width = res.pctStore + "%";
+
+    if (csUsdIngest) csUsdIngest.textContent = fmtUsd(res.usdIngest) + " (" + res.pctIngest + "%)";
+    if (csUsdBw) csUsdBw.textContent = fmtUsd(res.usdBw) + " (" + res.pctBw + "%)";
+    if (csUsdStore) csUsdStore.textContent = fmtUsd(res.usdStore) + " (" + res.pctStore + "%)";
+
+    if (csStatus) {
+      if (res.zstdTinyBatchPenalty) {
+        csStatus.innerHTML = "<b>小批次壓縮反效果：</b>每包僅 1 筆時，zstd 壓縮標頭（+22 B）讓單包 payload 漲到 <b>" + res.payloadBytes + " B</b>，反而比純 Protobuf（48 B）更佔流量。把批次拉到 5 筆以上才能發揮壓縮收益。";
+      } else {
+        csStatus.innerHTML = "與未最佳化基線（" + fmtUsd(res.baselineUsdMonth) + " / 月）相比，目前組合每月只需 <b>" + fmtUsd(res.totalUsdMonth) + "</b>（節省 <b>" + res.totalSavingPct + "%</b>），代價是常規遙測最大批次可見延遲為 <b>" + fmtDuration(res.maxLatencySec) + "</b>。";
+      }
+    }
+  }
+
+  /* (5) 事件綁定 */
+  function syncPressedGroup(container, attrName, activeVal) {
+    if (!container) return;
+    var btns = container.querySelectorAll("button[" + attrName + "]");
+    for (var i = 0; i < btns.length; i += 1) {
+      btns[i].setAttribute("aria-pressed", btns[i].getAttribute(attrName) === activeVal ? "true" : "false");
+    }
+  }
+
+  function syncBfInputs() {
+    if (bfInDevices) bfInDevices.value = String(bfParams.devices);
+    if (bfInInterval) bfInInterval.value = String(bfParams.intervalSec);
+    if (bfInOutage) bfInOutage.value = String(bfParams.outageMin);
+    if (bfInMult) bfInMult.value = String(bfParams.backfillMult);
+    if (bfInJitter) bfInJitter.value = String(bfParams.jitterSec);
+    if (bfInCap) bfInCap.value = String(bfParams.capacityRps);
+  }
+
+  function syncCsInputs() {
+    if (csInFleet) csInFleet.value = String(csParams.fleetSize);
+    if (csInSample) csInSample.value = String(csParams.sampleSec);
+    if (csInBatch) csInBatch.value = String(csParams.batchSize);
+  }
+
+  function eventElement(evt) {
+    var t = evt && evt.target;
+    if (!t) return null;
+    return t.nodeType === 1 ? t : t.parentElement;
+  }
+
+  if (bfPresetSeg) {
+    bfPresetSeg.addEventListener("click", function (e) {
+      var target = eventElement(e);
+      var btn = target ? target.closest("button[data-bf-preset]") : null;
+      if (!btn) return;
+      var key = btn.getAttribute("data-bf-preset");
+      if (!BF_PRESETS[key]) return;
+      bfParams = Object.assign({}, BF_PRESETS[key]);
+      syncPressedGroup(bfPresetSeg, "data-bf-preset", key);
+      syncBfInputs();
+      renderStorm();
+    });
+  }
+
+  function bindRange(inputEl, onChange) {
+    if (!inputEl) return;
+    inputEl.addEventListener("input", function () {
+      onChange(Number(inputEl.value));
+    });
+  }
+
+  bindRange(bfInDevices, function (v) { bfParams.devices = v; renderStorm(); });
+  bindRange(bfInInterval, function (v) { bfParams.intervalSec = v; renderStorm(); });
+  bindRange(bfInOutage, function (v) { bfParams.outageMin = v; renderStorm(); });
+  bindRange(bfInMult, function (v) { bfParams.backfillMult = v; renderStorm(); });
+  bindRange(bfInJitter, function (v) { bfParams.jitterSec = v; renderStorm(); });
+  bindRange(bfInCap, function (v) { bfParams.capacityRps = v; renderStorm(); });
+
+  if (bfResetBtn) {
+    bfResetBtn.addEventListener("click", function () {
+      bfParams = Object.assign({}, BF_DEFAULT);
+      syncPressedGroup(bfPresetSeg, "data-bf-preset", "cell");
+      syncBfInputs();
+      renderStorm();
+    });
+  }
+
+  if (csEncSeg) {
+    csEncSeg.addEventListener("click", function (e) {
+      var target = eventElement(e);
+      var btn = target ? target.closest("button[data-cs-enc]") : null;
+      if (!btn) return;
+      var val = btn.getAttribute("data-cs-enc");
+      csParams.encoding = val;
+      syncPressedGroup(csEncSeg, "data-cs-enc", val);
+      renderCost();
+    });
+  }
+
+  if (csRetSeg) {
+    csRetSeg.addEventListener("click", function (e) {
+      var target = eventElement(e);
+      var btn = target ? target.closest("button[data-cs-ret]") : null;
+      if (!btn) return;
+      var val = btn.getAttribute("data-cs-ret");
+      csParams.retention = val;
+      syncPressedGroup(csRetSeg, "data-cs-ret", val);
+      renderCost();
+    });
+  }
+
+  bindRange(csInFleet, function (v) { csParams.fleetSize = v; renderCost(); });
+  bindRange(csInSample, function (v) { csParams.sampleSec = v; renderCost(); });
+  bindRange(csInBatch, function (v) { csParams.batchSize = v; renderCost(); });
+
+  if (csResetBtn) {
+    csResetBtn.addEventListener("click", function () {
+      csParams = Object.assign({}, CS_DEFAULT);
+      syncPressedGroup(csEncSeg, "data-cs-enc", CS_DEFAULT.encoding);
+      syncPressedGroup(csRetSeg, "data-cs-ret", CS_DEFAULT.retention);
+      syncCsInputs();
+      renderCost();
+    });
+  }
+
+  syncBfInputs();
+  syncCsInputs();
+  renderStorm();
+  renderCost();
+})();
+</script>
