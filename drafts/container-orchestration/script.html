@@ -3,24 +3,37 @@
   "use strict";
 
   /* (1) 常數與參數表 */
+  // CPU 以 0.25 vCPU、記憶體以 0.5 GiB 為一個整數單位，避免浮點誤差。
+  // 這兩種單位不能直接相加；比較大小與評分時，一律先換算成佔節點容量的比例。
   var PODS = [
-    { key: "web", cpu: 2, mem: 2 },
-    { key: "worker", cpu: 4, mem: 4 },
-    { key: "cache", cpu: 1, mem: 8 },
-    { key: "batch", cpu: 8, mem: 2 }
+    { key: "api", name: "order-api", cpu: 2, mem: 2 },
+    { key: "worker", name: "worker", cpu: 4, mem: 4 },
+    { key: "cache", name: "cache", cpu: 1, mem: 8 },
+    { key: "batch", name: "batch", cpu: 8, mem: 2 }
   ];
 
-  var BASE = {
+  var PACK_BASE = {
     nodes: 3,
     cpu: 12,
     mem: 8,
     policy: 0,
-    web: 2,
+    arrive: 0,
+    api: 3,
     worker: 1,
-    cache: 2,
+    cache: 1,
     batch: 1,
     cordon: 0
   };
+
+  var ROLL_BASE = {
+    replicas: 3,
+    surge: 1,
+    unavailable: 0,
+    spare: 2,
+    healthy: 1
+  };
+
+  var ROUND_LIMIT = 60;
 
   function clampInt(v, lo, hi) {
     var n = Math.round(Number(v));
@@ -31,76 +44,68 @@
   }
 
   /* (2) compute* 純函式 */
+  // policy：0 = LeastAllocated，1 = MostAllocated。
+  // arrive：0 = 小的先到，1 = 大的先到；與 policy 各自獨立，切換策略時順序不變。
   // @probe fn       computeSchedule
-  // @probe baseline {"nodes":3,"cpu":12,"mem":8,"policy":0,"web":2,"worker":1,"cache":2,"batch":1,"cordon":0}
-  // @probe sweep    {"nodes":[2,4],"cpu":[8,16],"mem":[8,16],"policy":[0,1],"web":[0,4],"worker":[0,3],"cache":[0,3],"batch":[0,2],"cordon":[1,2]}
+  // @probe baseline {"nodes":3,"cpu":12,"mem":8,"policy":0,"arrive":0,"api":3,"worker":1,"cache":1,"batch":1,"cordon":0}
+  // @probe sweep    {"nodes":[2,4],"cpu":[8,16],"mem":[8,16],"policy":[0,1],"arrive":[0,1],"api":[0,6],"worker":[0,3],"cache":[0,3],"batch":[0,2],"cordon":[1,2]}
   function computeSchedule(p) {
-    var nNodes = clampInt(p.nodes, 1, 4);
+    var nodeCount = clampInt(p.nodes, 1, 4);
     var capCpu = clampInt(p.cpu, 4, 16);
     var capMem = clampInt(p.mem, 4, 16);
     var policy = clampInt(p.policy, 0, 1);
-    var cordon = clampInt(p.cordon, 0, 15) >>> 0;
-    var counts = {};
-    var pods = [];
+    var arrive = clampInt(p.arrive, 0, 1);
+    var cordon = clampInt(p.cordon, 0, 15);
     var i;
     var k;
-    for (i = 0; i < PODS.length; i++) {
-      counts[PODS[i].key] = clampInt(p[PODS[i].key], 0, 6);
-      for (k = 0; k < counts[PODS[i].key]; k++) {
-        pods.push({
-          key: PODS[i].key,
-          cpu: PODS[i].cpu,
-          mem: PODS[i].mem,
-          seq: pods.length
-        });
-      }
+
+    // cpu / capCpu + mem / capMem 通分後的分子。同一輪的節點容量相同，可以直接比較整數。
+    function shareOf(cpu, mem) {
+      return cpu * capMem + mem * capCpu;
     }
 
+    var queue = [];
+    var shapes = [];
+    for (i = 0; i < PODS.length; i++) {
+      var count = clampInt(p[PODS[i].key], 0, 6);
+      if (count > 0) shapes.push(PODS[i]);
+      for (k = 0; k < count; k++) {
+        queue.push({ key: PODS[i].key, cpu: PODS[i].cpu, mem: PODS[i].mem, seq: queue.length });
+      }
+    }
+    queue.sort(function (a, b) {
+      var d = shareOf(a.cpu, a.mem) - shareOf(b.cpu, b.mem);
+      if (d !== 0) return arrive === 0 ? d : -d;
+      return a.seq - b.seq;
+    });
+
     var nodes = [];
-    for (i = 0; i < nNodes; i++) {
-      var bit = (1 << i) >>> 0;
+    for (i = 0; i < nodeCount; i++) {
       nodes.push({
         id: i,
         capCpu: capCpu,
         capMem: capMem,
         freeCpu: capCpu,
         freeMem: capMem,
-        cordoned: (cordon & bit) !== 0,
+        cordoned: (cordon & (1 << i)) !== 0,
         pods: []
       });
     }
 
-    var order = pods.slice();
-    if (policy === 0) {
-      order.sort(function (a, b) {
-        var d = (b.cpu + b.mem) - (a.cpu + a.mem);
-        if (d !== 0) return d;
-        d = b.cpu - a.cpu;
-        if (d !== 0) return d;
-        return a.seq - b.seq;
-      });
-    }
-
     var waiting = [];
-    for (i = 0; i < order.length; i++) {
-      var pod = order[i];
+    for (i = 0; i < queue.length; i++) {
+      var pod = queue[i];
       var best = -1;
-      var bestSlack = 0;
-      var ni;
-      for (ni = 0; ni < nodes.length; ni++) {
-        var node = nodes[ni];
-        if (node.cordoned) continue;
-        if (node.freeCpu < pod.cpu || node.freeMem < pod.mem) continue;
-        var slack = node.freeCpu + node.freeMem;
-        if (best === -1) {
-          best = ni;
-          bestSlack = slack;
-          continue;
-        }
-        var tighter = policy === 0 ? slack < bestSlack : slack > bestSlack;
-        if (tighter || (slack === bestSlack && ni < best)) {
-          best = ni;
-          bestSlack = slack;
+      var bestFree = 0;
+      for (k = 0; k < nodes.length; k++) {
+        var node = nodes[k];
+        // Filter：節點可排程，且 CPU 與記憶體都放得下
+        if (node.cordoned || node.freeCpu < pod.cpu || node.freeMem < pod.mem) continue;
+        // Score：比較放上去之後的剩餘比例；嚴格比較，所以同分時保留編號較小的節點
+        var freeAfter = shareOf(node.freeCpu - pod.cpu, node.freeMem - pod.mem);
+        if (best === -1 || (policy === 0 ? freeAfter > bestFree : freeAfter < bestFree)) {
+          best = k;
+          bestFree = freeAfter;
         }
       }
       if (best === -1) {
@@ -112,315 +117,422 @@
       nodes[best].pods.push({ key: pod.key, cpu: pod.cpu, mem: pod.mem });
     }
 
-    var placed = 0;
     var freeCpu = 0;
     var freeMem = 0;
-    var nodesUsed = 0;
+    var holeCpu = 0;
+    var holeMem = 0;
     var heldCpu = 0;
     var heldMem = 0;
-    var fullest = 0;
-    var haveMin = false;
-    var minCpu = 0;
-    var minMem = 0;
-    for (i = 0; i < PODS.length; i++) {
-      if (!counts[PODS[i].key]) continue;
-      if (!haveMin || (PODS[i].cpu + PODS[i].mem) < (minCpu + minMem)) {
-        haveMin = true;
-        minCpu = PODS[i].cpu;
-        minMem = PODS[i].mem;
-      }
-    }
-
-    var drawn = [];
+    var nodesUsed = 0;
     for (i = 0; i < nodes.length; i++) {
       var cur = nodes[i];
-      placed += cur.pods.length;
+      cur.freePct = Math.round((cur.freeCpu / cur.capCpu + cur.freeMem / cur.capMem) * 500) / 10;
       if (cur.cordoned) {
         heldCpu += cur.capCpu;
         heldMem += cur.capMem;
-      } else {
-        freeCpu += cur.freeCpu;
-        freeMem += cur.freeMem;
-        if (cur.pods.length) nodesUsed += 1;
-        var usedCpu = cur.capCpu - cur.freeCpu;
-        if (usedCpu > fullest) fullest = usedCpu;
+        continue;
       }
-      drawn.push({
-        id: cur.id,
-        capCpu: cur.capCpu,
-        capMem: cur.capMem,
-        freeCpu: cur.freeCpu,
-        freeMem: cur.freeMem,
-        cordoned: cur.cordoned,
-        pods: cur.pods
+      freeCpu += cur.freeCpu;
+      freeMem += cur.freeMem;
+      if (cur.pods.length) nodesUsed += 1;
+      var fitsAny = false;
+      for (k = 0; k < shapes.length; k++) {
+        if (cur.freeCpu >= shapes[k].cpu && cur.freeMem >= shapes[k].mem) fitsAny = true;
+      }
+      if (!fitsAny) {
+        holeCpu += cur.freeCpu;
+        holeMem += cur.freeMem;
+      }
+    }
+
+    var pendingBy = { api: 0, worker: 0, cache: 0, batch: 0 };
+    var fragmented = 0;
+    for (i = 0; i < waiting.length; i++) {
+      pendingBy[waiting[i].key] += 1;
+      if (freeCpu >= waiting[i].cpu && freeMem >= waiting[i].mem) fragmented += 1;
+    }
+
+    return {
+      placed: queue.length - waiting.length,
+      pending: waiting.length,
+      pendingBy: pendingBy,
+      fragmented: fragmented,
+      nodesUsed: nodesUsed,
+      freeCpu: freeCpu,
+      freeMem: freeMem,
+      holeCpu: holeCpu,
+      holeMem: holeMem,
+      heldCpu: heldCpu,
+      heldMem: heldMem,
+      nodes: nodes
+    };
+  }
+
+  // 每一輪依序：舊的關閉完成、啟動中的 v2 變成 Ready → 控制器反覆增減到無法再動 → Scheduler 分配位置。
+  // 增減規則對應 Kubernetes 的 NewRSNewReplicas 與 scaleDownOldReplicaSetsForRollingUpdate；模型裡的 v1 一律健康。
+  // @probe fn       computeRollout
+  // @probe baseline {"replicas":3,"surge":1,"unavailable":0,"spare":2,"healthy":1}
+  // @probe sweep    {"replicas":[1,6],"surge":[0,3],"unavailable":[0,3],"spare":[0,3],"healthy":[0,1]}
+  function computeRollout(p) {
+    var want = clampInt(p.replicas, 1, 10);
+    var surge = clampInt(p.surge, 0, 10);
+    var unavailable = Math.min(clampInt(p.unavailable, 0, 10), want);
+    var slots = want + clampInt(p.spare, 0, 10);
+    var healthy = clampInt(p.healthy, 0, 1) === 1;
+    var maxTotal = want + surge;
+    var minAvailable = want - unavailable;
+
+    var old = want;
+    var closing = 0;
+    var ready = 0;
+    var starting = 0;
+    var pending = 0;
+    var rows = [];
+
+    function pushRow(up, down, bound) {
+      rows.push({
+        old: old,
+        closing: closing,
+        ready: ready,
+        starting: starting,
+        pending: pending,
+        available: old + ready,
+        occupied: old + closing + ready + starting,
+        up: up,
+        down: down,
+        bound: bound
       });
     }
 
-    var aloneFit = 0;
-    var holeCpu = 0;
-    var holeMem = 0;
-    if (waiting.length === 0 && haveMin) {
-      for (i = 0; i < nodes.length; i++) {
-        if (nodes[i].cordoned) continue;
-        var fitsMin = nodes[i].freeCpu >= minCpu && nodes[i].freeMem >= minMem;
-        if (!fitsMin) {
-          holeCpu += nodes[i].freeCpu;
-          holeMem += nodes[i].freeMem;
+    function summarize(outcome, reason) {
+      var lowest = want;
+      var peak = 0;
+      var i;
+      for (i = 0; i < rows.length; i++) {
+        if (rows[i].available < lowest) lowest = rows[i].available;
+        if (rows[i].occupied > peak) peak = rows[i].occupied;
+      }
+      return {
+        outcome: outcome,
+        reason: reason,
+        rounds: rows.length - 1,
+        lowestAvailable: lowest,
+        peakOccupied: peak,
+        overLimit: Math.max(0, peak - maxTotal),
+        maxTotal: maxTotal,
+        minAvailable: minAvailable,
+        slots: slots,
+        rows: rows
+      };
+    }
+
+    pushRow(0, 0, 0);
+    if (surge === 0 && unavailable === 0) return summarize("rejected", "bothZero");
+
+    var round;
+    for (round = 1; round <= ROUND_LIMIT; round++) {
+      var released = closing;
+      var becameReady = healthy ? starting : 0;
+      closing = 0;
+      ready += becameReady;
+      starting -= becameReady;
+
+      var up = 0;
+      var down = 0;
+      var moved = true;
+      while (moved) {
+        moved = false;
+        var newCount = ready + starting + pending;
+        var add = Math.min(maxTotal - (old + newCount), want - newCount);
+        if (add > 0) {
+          pending += add;
+          up += add;
+          moved = true;
+          continue;
+        }
+        var cut = Math.min(old, old + ready - minAvailable);
+        if (cut > 0) {
+          old -= cut;
+          closing += cut;
+          down += cut;
+          moved = true;
         }
       }
-    }
-    for (i = 0; i < waiting.length; i++) {
-      if (freeCpu >= waiting[i].cpu && freeMem >= waiting[i].mem) aloneFit += 1;
-    }
 
-    var pendingBy = { web: 0, worker: 0, cache: 0, batch: 0 };
-    for (i = 0; i < waiting.length; i++) pendingBy[waiting[i].key] += 1;
+      var freeSlots = Math.max(0, slots - old - closing - ready - starting);
+      var bound = Math.min(pending, freeSlots);
+      pending -= bound;
+      starting += bound;
 
-    return {
-      placed: placed,
-      pending: waiting.length,
-      pendingBy: pendingBy,
-      freeCpu: freeCpu,
-      freeMem: freeMem,
-      nodesUsed: nodesUsed,
-      heldCpu: heldCpu,
-      heldMem: heldMem,
-      fullest: fullest,
-      aloneFit: aloneFit,
-      holeCpu: holeCpu,
-      holeMem: holeMem,
-      nodes: drawn
-    };
+      if (released + becameReady + up + down + bound === 0) {
+        if (pending > 0 && starting > 0) return summarize("stuck", "both");
+        return summarize("stuck", pending > 0 ? "capacity" : "notReady");
+      }
+      pushRow(up, down, bound);
+      if (old === 0 && ready === want) return summarize("done", "none");
+    }
+    return summarize("stuck", "roundLimit");
   }
 
   /* (3) DOM 參照與畫面常數 */
   var FILL = {
-    web: "#3f6188",
+    api: "#3f6188",
     worker: "#4d7d68",
     cache: "#a3743e",
     batch: "#6b7078"
   };
 
-  var state = {
-    nodes: BASE.nodes,
-    cpu: BASE.cpu,
-    mem: BASE.mem,
-    policy: BASE.policy,
-    web: BASE.web,
-    worker: BASE.worker,
-    cache: BASE.cache,
-    batch: BASE.batch,
-    cordon: BASE.cordon
+  var OUTCOME_TEXT = { done: "完成", stuck: "卡住", rejected: "設定無效" };
+
+  var PACK_INPUTS = {
+    nodes: "orch-nodes",
+    cpu: "orch-cpu",
+    mem: "orch-mem",
+    api: "orch-api",
+    worker: "orch-worker",
+    cache: "orch-cache",
+    batch: "orch-batch"
   };
 
+  var ROLL_INPUTS = {
+    replicas: "orch-rep",
+    surge: "orch-surge",
+    unavailable: "orch-unavail",
+    spare: "orch-spare"
+  };
+
+  var packRoot = document.getElementById("demo-orch-pack");
+  var rollRoot = document.getElementById("demo-orch-roll");
+  var yard = document.getElementById("orch-yard");
+  var roundList = document.getElementById("orch-rounds");
+
+  var pack = Object.assign({}, PACK_BASE);
+  var roll = Object.assign({}, ROLL_BASE);
+
   /* (4) render — 只把 compute 的結果畫出來 */
+  function setText(id, text) {
+    document.getElementById(id).textContent = text;
+  }
+
   function fmtCpu(units) {
-    var v = units / 4;
-    return (Math.round(v * 100) / 100) + " vCPU";
+    return units / 4 + " vCPU";
   }
 
   function fmtMem(units) {
-    var v = units / 2;
-    return (Math.round(v * 100) / 100) + " GiB";
+    return units / 2 + " GiB";
   }
 
-  function setText(id, text) {
-    var el = document.getElementById(id);
-    if (el) el.textContent = text;
+  function paintPressed(root, attr, value) {
+    root.querySelectorAll("[" + attr + "]").forEach(function (btn) {
+      btn.setAttribute("aria-pressed", Number(btn.getAttribute(attr)) === value ? "true" : "false");
+    });
   }
 
-  function pendingPhrase(by) {
-    var keys = ["web", "worker", "cache", "batch"];
-    var parts = [];
-    var i;
-    for (i = 0; i < keys.length; i++) {
-      if (by[keys[i]]) parts.push(keys[i] + " ×" + by[keys[i]]);
-    }
-    return parts.join("、");
-  }
-
-  function describe(r) {
-    if (r.placed + r.pending === 0) {
-      return "沒有 Pod 要排。加上任一形狀後，Binpack 與 Spread 會把同一批 request 放進不同節點。";
-    }
-    var msg = "已放置 " + r.placed + " 個";
+  function describeSchedule(r) {
+    if (r.placed + r.pending === 0) return "目前沒有 Pod。請先增加任一種 Pod 的數量。";
+    var msg = "已放置 " + r.placed + " 個 Pod";
     if (r.pending > 0) {
-      msg += "，Pending " + r.pending + " 個（" + pendingPhrase(r.pendingBy) + "）";
+      var names = PODS.filter(function (t) { return r.pendingBy[t.key] > 0; })
+        .map(function (t) { return t.name + " ×" + r.pendingBy[t.key]; });
+      msg += "，另有 " + r.pending + " 個 Pending（" + names.join("、") + "）";
     } else {
       msg += "，沒有 Pending";
     }
-    msg += "。可排程節點剩餘 " + fmtCpu(r.freeCpu) + " 與 " + fmtMem(r.freeMem) + "。";
-    if (r.aloneFit > 0) {
-      msg += r.aloneFit + " 個 Pending 單看自己的 request 沒有超過這份剩餘，但沒有節點同時容得下 CPU 與記憶體。";
+    msg += "。可排程的節點合計剩下 " + fmtCpu(r.freeCpu) + "／" + fmtMem(r.freeMem) + "。";
+    if (r.fragmented > 0) {
+      msg += "逐一判斷時，有 " + r.fragmented + " 個 Pending Pod 的 request 沒有超過剩餘總量，但沒有一台節點同時有足夠的 CPU 與記憶體，這就是碎片。";
     } else if (r.pending > 0) {
-      msg += "這些 Pending 的 request 已經大於叢集剩餘，不是只差形狀。";
+      msg += "每個 Pending Pod 都至少有一項 request 超過剩餘總量，所以問題不只是碎片。";
     } else if (r.holeCpu > 0 || r.holeMem > 0) {
-      msg += "全部放完後，還有 " + fmtCpu(r.holeCpu) + "／" + fmtMem(r.holeMem) + " 組不成這批裡最小 Pod 的空洞。";
-    } else if (r.freeCpu > 0 || r.freeMem > 0) {
-      msg += "剩餘空間還放得下另一個這批裡最小的 Pod。";
+      msg += "其中 " + fmtCpu(r.holeCpu) + "／" + fmtMem(r.holeMem) + " 分散在放不下任何一種現有 Pod 的節點上。";
     }
     if (r.heldCpu > 0) {
-      msg += " 不可排程的節點凍結 " + fmtCpu(r.heldCpu) + "／" + fmtMem(r.heldMem) + "。";
+      msg += "停止排程的節點另有 " + fmtCpu(r.heldCpu) + "／" + fmtMem(r.heldMem) + "，沒有計入剩餘容量。";
     }
     return msg;
   }
 
-  function barRects(x, y, w, h, cap, pods, dim, cordoned) {
-    var html = '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="4" fill="#fafaf9" stroke="#dedcd8"></rect>';
-    if (cordoned) {
-      html += '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="4" fill="#f6f0e7"></rect>';
-      return html;
-    }
+  function barSvg(x, y, w, h, node, dim) {
+    var cap = dim === "cpu" ? node.capCpu : node.capMem;
+    var html = '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="4" fill="' +
+      (node.cordoned ? "#f6f0e7" : "#fafaf9") + '" stroke="#dedcd8"></rect>';
     var cursor = x;
-    var i;
-    for (i = 0; i < pods.length; i++) {
-      var pw = (pods[i][dim] / cap) * w;
-      html += '<rect x="' + cursor + '" y="' + y + '" width="' + pw + '" height="' + h + '" fill="' + FILL[pods[i].key] + '"></rect>';
-      if (pw >= 44) {
-        html += '<text x="' + (cursor + 6) + '" y="' + (y + 15) + '" fill="#ffffff" font-size="11">' + pods[i].key + "</text>";
-      }
+    node.pods.forEach(function (pod) {
+      var pw = (pod[dim] / cap) * w;
+      html += '<rect x="' + cursor + '" y="' + y + '" width="' + pw + '" height="' + h +
+        '" fill="' + FILL[pod.key] + '" stroke="#ffffff"></rect>';
       cursor += pw;
-    }
+    });
     return html;
   }
 
   function paintYard(r) {
-    var svg = document.getElementById("orch-yard");
     var rowH = 100;
     var height = 12 + r.nodes.length * rowH;
-    svg.setAttribute("viewBox", "0 0 720 " + height);
-    var parts = ['<title>節點上的 CPU 與記憶體佔用</title>'];
-    parts.push('<rect x="0" y="0" width="720" height="' + height + '" fill="#ffffff"></rect>');
-    var i;
-    for (i = 0; i < r.nodes.length; i++) {
-      var node = r.nodes[i];
+    var parts = ["<title>各節點的 CPU 與記憶體分配</title>"];
+    r.nodes.forEach(function (node, i) {
       var y = 8 + i * rowH;
-      var remainCpu = node.cordoned ? "不排程" : ("剩 " + fmtCpu(node.freeCpu));
-      var remainMem = node.cordoned ? "容量仍在" : ("剩 " + fmtMem(node.freeMem));
       parts.push('<g data-node="' + node.id + '">');
-      parts.push('<rect x="0" y="' + y + '" width="720" height="92" rx="8" fill="#ffffff" stroke="#ecebe8"></rect>');
-      parts.push('<text x="12" y="' + (y + 28) + '" fill="#262a2f" font-size="13">n' + (node.id + 1) + "</text>");
-      parts.push('<text x="12" y="' + (y + 48) + '" fill="#6b7078" font-size="11">CPU</text>');
-      parts.push('<text x="12" y="' + (y + 74) + '" fill="#6b7078" font-size="11">MEM</text>');
-      parts.push(barRects(78, y + 16, 500, 20, node.capCpu, node.pods, "cpu", node.cordoned));
-      parts.push(barRects(78, y + 58, 500, 20, node.capMem, node.pods, "mem", node.cordoned));
-      parts.push('<text x="588" y="' + (y + 30) + '" fill="#6b7078" font-size="11">' + remainCpu + "</text>");
-      parts.push('<text x="588" y="' + (y + 72) + '" fill="#6b7078" font-size="11">' + remainMem + "</text>");
+      parts.push('<rect x="1" y="' + y + '" width="718" height="92" rx="8" fill="#ffffff" stroke="#ecebe8"></rect>');
+      parts.push('<text x="12" y="' + (y + 22) + '" fill="#262a2f" font-size="13">n' + (node.id + 1) + "</text>");
+      parts.push('<text x="12" y="' + (y + 46) + '" fill="#6b7078" font-size="11">CPU</text>');
+      parts.push('<text x="12" y="' + (y + 78) + '" fill="#6b7078" font-size="11">記憶體</text>');
+      parts.push(barSvg(78, y + 30, 500, 20, node, "cpu"));
+      parts.push(barSvg(78, y + 62, 500, 20, node, "mem"));
+      parts.push('<text x="78" y="' + (y + 22) + '" fill="#6b7078" font-size="11">' +
+        (node.cordoned ? "停止排程" : "平均剩餘 " + node.freePct + "%") + "</text>");
+      if (!node.cordoned) {
+        parts.push('<text x="588" y="' + (y + 45) + '" fill="#6b7078" font-size="11">剩 ' + fmtCpu(node.freeCpu) + "</text>");
+        parts.push('<text x="588" y="' + (y + 77) + '" fill="#6b7078" font-size="11">剩 ' + fmtMem(node.freeMem) + "</text>");
+      }
       parts.push("</g>");
+    });
+    yard.setAttribute("viewBox", "0 0 720 " + height);
+    yard.innerHTML = parts.join("");
+  }
+
+  function renderPack() {
+    var r = computeSchedule(pack);
+    Object.keys(PACK_INPUTS).forEach(function (key) {
+      document.getElementById(PACK_INPUTS[key]).value = String(pack[key]);
+    });
+    setText("orch-nodes-out", pack.nodes + " 台");
+    setText("orch-cpu-out", fmtCpu(pack.cpu));
+    setText("orch-mem-out", fmtMem(pack.mem));
+    setText("orch-api-out", "×" + pack.api);
+    setText("orch-worker-out", "×" + pack.worker);
+    setText("orch-cache-out", "×" + pack.cache);
+    setText("orch-batch-out", "×" + pack.batch);
+    paintPressed(packRoot, "data-policy", pack.policy);
+    paintPressed(packRoot, "data-arrive", pack.arrive);
+    paintYard(r);
+    setText("orch-placed", String(r.placed));
+    setText("orch-pending", String(r.pending));
+    setText("orch-alone", String(r.fragmented));
+    setText("orch-used", String(r.nodesUsed));
+    setText("orch-note", describeSchedule(r));
+  }
+
+  function cellsHtml(cls, count, label) {
+    var html = "";
+    var i;
+    for (i = 0; i < count; i++) html += '<i class="orch-cell ' + cls + '" title="' + label + '"></i>';
+    return html;
+  }
+
+  function describeRound(row, index) {
+    if (index === 0) return "更新前";
+    var parts = [];
+    if (row.up) parts.push("新增 v2 ×" + row.up);
+    if (row.down) parts.push("關閉 v1 ×" + row.down);
+    if (row.bound) parts.push("開始啟動 v2 ×" + row.bound);
+    if (!parts.length) parts.push(row.old === 0 && row.pending + row.starting === 0 ? "v2 全部可用" : "等待狀態更新");
+    return parts.join("、");
+  }
+
+  function describeRollout(r) {
+    var last = r.rows[r.rows.length - 1];
+    if (r.outcome === "rejected") {
+      return "maxSurge 與 maxUnavailable 不能同時為 0，否則既不能增加 Pod，也不能減少可用的 Pod。API Server 會拒絕這個設定。";
     }
-    svg.innerHTML = parts.join("");
+    if (r.outcome === "done") {
+      var msg = "共 " + r.rounds + " 輪完成，最低有 " + r.lowestAvailable + " 份可用，最多同時佔用 " + r.peakOccupied + " 個位置。";
+      if (r.overLimit > 0) {
+        msg += "這比 replicas + maxSurge（" + r.maxTotal + "）多 " + r.overLimit + " 個，因為關閉中的 Pod 不計入 maxSurge，但仍佔用位置。";
+      }
+      return msg;
+    }
+    if (r.reason === "roundLimit") return "已達模擬上限，尚未完成更新。";
+    var head = "更新停在第 " + r.rounds + " 輪，目前有 " + last.available + " 份可用（下限是 " + r.minAvailable + " 份）。";
+    var why = "";
+    if (r.reason !== "notReady") {
+      why += "還有 " + last.pending + " 份 v2 在 Pending，但 " + r.slots + " 個位置都已用完。";
+    }
+    if (r.reason !== "capacity") {
+      why += "有 " + last.starting + " 份 v2 一直沒有 Ready，" +
+        (last.old > 0 ? "因此控制器不會再關閉 v1。" : "但 v1 已經全部關閉，所以沒有可用的 Pod。");
+    }
+    return head + why + "超過 progressDeadlineSeconds 後，Deployment 會回報失敗，但不會自動回滾。";
   }
 
-  function paintLabels() {
-    setText("orch-nodes-out", state.nodes + " 台");
-    setText("orch-cpu-out", fmtCpu(state.cpu));
-    setText("orch-mem-out", fmtMem(state.mem));
-    setText("orch-web-out", "×" + state.web);
-    setText("orch-worker-out", "×" + state.worker);
-    setText("orch-cache-out", "×" + state.cache);
-    setText("orch-batch-out", "×" + state.batch);
-  }
-
-  function render() {
-    var result = computeSchedule(state);
-    paintLabels();
-    paintYard(result);
-    setText("orch-placed", String(result.placed));
-    setText("orch-pending", String(result.pending));
-    setText("orch-alone", String(result.aloneFit));
-    setText("orch-used", String(result.nodesUsed));
-    setText("orch-note", describe(result));
+  function renderRoll() {
+    var r = computeRollout(roll);
+    Object.keys(ROLL_INPUTS).forEach(function (key) {
+      document.getElementById(ROLL_INPUTS[key]).value = String(roll[key]);
+    });
+    setText("orch-rep-out", String(roll.replicas));
+    setText("orch-surge-out", String(roll.surge));
+    setText("orch-unavail-out", String(roll.unavailable));
+    setText("orch-spare-out", String(roll.spare));
+    paintPressed(rollRoot, "data-healthy", roll.healthy);
+    roundList.innerHTML = r.rows.map(function (row, i) {
+      return '<div class="orch-round"><span class="rk">' + (i === 0 ? "開始" : "第 " + i + " 輪") + "</span>" +
+        '<span class="cells">' +
+        cellsHtml("orch-old", row.old, "v1 可用") +
+        cellsHtml("orch-closing", row.closing, "v1 關閉中") +
+        cellsHtml("orch-ready", row.ready, "v2 可用") +
+        cellsHtml("orch-starting", row.starting, "v2 未 Ready") +
+        cellsHtml("orch-waiting", row.pending, "v2 Pending") +
+        '</span><span class="av">可用 ' + row.available + '</span><span class="act">' + describeRound(row, i) + "</span></div>";
+    }).join("");
+    setText("orch-roll-result", OUTCOME_TEXT[r.outcome]);
+    setText("orch-roll-count", String(r.rounds));
+    setText("orch-roll-min", String(r.lowestAvailable));
+    setText("orch-roll-peak", String(r.peakOccupied));
+    setText("orch-roll-note", describeRollout(r));
   }
 
   /* (5) 事件綁定 */
-  function pullSliders() {
-    state.nodes = Number(document.getElementById("orch-nodes").value);
-    state.cpu = Number(document.getElementById("orch-cpu").value);
-    state.mem = Number(document.getElementById("orch-mem").value);
-    state.web = Number(document.getElementById("orch-web").value);
-    state.worker = Number(document.getElementById("orch-worker").value);
-    state.cache = Number(document.getElementById("orch-cache").value);
-    state.batch = Number(document.getElementById("orch-batch").value);
-    var bits = ((1 << state.nodes) - 1) >>> 0;
-    state.cordon = (state.cordon & bits) >>> 0;
-  }
-
-  function pushSliders() {
-    document.getElementById("orch-nodes").value = String(state.nodes);
-    document.getElementById("orch-cpu").value = String(state.cpu);
-    document.getElementById("orch-mem").value = String(state.mem);
-    document.getElementById("orch-web").value = String(state.web);
-    document.getElementById("orch-worker").value = String(state.worker);
-    document.getElementById("orch-cache").value = String(state.cache);
-    document.getElementById("orch-batch").value = String(state.batch);
-  }
-
-  function setPolicyPressed() {
-    var buttons = document.querySelectorAll("#demo-orch-pack .seg button");
-    var i;
-    for (i = 0; i < buttons.length; i++) {
-      var on = Number(buttons[i].getAttribute("data-policy")) === state.policy;
-      buttons[i].setAttribute("aria-pressed", on ? "true" : "false");
-    }
-  }
-
-  function bindRange(id) {
-    document.getElementById(id).addEventListener("input", function () {
-      pullSliders();
-      render();
+  Object.keys(PACK_INPUTS).forEach(function (key) {
+    document.getElementById(PACK_INPUTS[key]).addEventListener("input", function (ev) {
+      pack[key] = Number(ev.target.value);
+      // 減少節點時，一併清掉已不存在的節點的停止排程標記
+      pack.cordon = pack.cordon & ((1 << pack.nodes) - 1);
+      renderPack();
     });
-  }
+  });
 
-  bindRange("orch-nodes");
-  bindRange("orch-cpu");
-  bindRange("orch-mem");
-  bindRange("orch-web");
-  bindRange("orch-worker");
-  bindRange("orch-cache");
-  bindRange("orch-batch");
+  packRoot.addEventListener("click", function (ev) {
+    var btn = ev.target.closest("button");
+    if (!btn) return;
+    if (btn.hasAttribute("data-policy")) pack.policy = Number(btn.getAttribute("data-policy"));
+    else if (btn.hasAttribute("data-arrive")) pack.arrive = Number(btn.getAttribute("data-arrive"));
+    else return;
+    renderPack();
+  });
 
-  var policyButtons = document.querySelectorAll("#demo-orch-pack .seg button");
-  var pi;
-  for (pi = 0; pi < policyButtons.length; pi++) {
-    policyButtons[pi].addEventListener("click", function (ev) {
-      state.policy = Number(ev.currentTarget.getAttribute("data-policy"));
-      setPolicyPressed();
-      render();
-    });
-  }
-
-  document.getElementById("orch-yard").addEventListener("click", function (ev) {
-    var t = ev.target;
-    while (t && t !== this) {
-      if (t.getAttribute && t.getAttribute("data-node") !== null) {
-        var id = Number(t.getAttribute("data-node"));
-        var bit = (1 << id) >>> 0;
-        state.cordon = (state.cordon ^ bit) >>> 0;
-        render();
-        return;
-      }
-      t = t.parentNode;
-    }
+  yard.addEventListener("click", function (ev) {
+    var group = ev.target.closest("[data-node]");
+    if (!group) return;
+    pack.cordon = pack.cordon ^ (1 << Number(group.getAttribute("data-node")));
+    renderPack();
   });
 
   document.getElementById("orch-reset").addEventListener("click", function () {
-    state = {
-      nodes: BASE.nodes,
-      cpu: BASE.cpu,
-      mem: BASE.mem,
-      policy: BASE.policy,
-      web: BASE.web,
-      worker: BASE.worker,
-      cache: BASE.cache,
-      batch: BASE.batch,
-      cordon: BASE.cordon
-    };
-    pushSliders();
-    setPolicyPressed();
-    render();
+    pack = Object.assign({}, PACK_BASE);
+    renderPack();
   });
 
-  setPolicyPressed();
-  render();
+  Object.keys(ROLL_INPUTS).forEach(function (key) {
+    document.getElementById(ROLL_INPUTS[key]).addEventListener("input", function (ev) {
+      roll[key] = Number(ev.target.value);
+      renderRoll();
+    });
+  });
+
+  rollRoot.addEventListener("click", function (ev) {
+    var btn = ev.target.closest("[data-healthy]");
+    if (!btn) return;
+    roll.healthy = Number(btn.getAttribute("data-healthy"));
+    renderRoll();
+  });
+
+  document.getElementById("orch-roll-reset").addEventListener("click", function () {
+    roll = Object.assign({}, ROLL_BASE);
+    renderRoll();
+  });
+
+  renderPack();
+  renderRoll();
 })();
 </script>

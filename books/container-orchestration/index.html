@@ -1138,11 +1138,14 @@
         <button class="btn toc-toggle" type="button" aria-expanded="false" aria-controls="toc-nav">目錄 ▾</button>
       </div>
       <div class="toc-nav" id="toc-nav">
-        <a href="#s1"><span class="n">01</span>編排器替你做哪些決定</a>
-        <a href="#s2"><span class="n">02</span>排程只加總 request</a>
-        <a href="#s3"><span class="n">03</span>對帳是一輪一輪補差</a>
-        <a href="#s4"><span class="n">04</span>誰該重啟，誰只該停止接流量</a>
-        <a href="#s5"><span class="n">05</span>要哪一種 API，以及要不要自己養節點</a>
+        <a href="#s1"><span class="n">01</span>沒有編排器時，誰在做這些事</a>
+        <a href="#s2"><span class="n">02</span>叢集裡有什麼，YAML 在描述什麼</a>
+        <a href="#s3"><span class="n">03</span>apply 之後發生什麼：對帳</a>
+        <a href="#s4"><span class="n">04</span>排程：Pod 該放到哪一台</a>
+        <a href="#s5"><span class="n">05</span>流量怎麼找到健康的 Pod</a>
+        <a href="#s6"><span class="n">06</span>容器、Pod、節點壞掉時，誰來修</a>
+        <a href="#s7"><span class="n">07</span>滾動更新：怎麼換成 v2</a>
+        <a href="#s8"><span class="n">08</span>選型：要哪種 API，節點由誰管理</a>
       </div>
     </nav>
     <button class="btn toc-reopen" type="button" aria-expanded="true" aria-controls="toc-panel"
@@ -1157,16 +1160,56 @@
     <!-- ===================== MAIN CONTENT ===================== -->
     <main>
       <div class="inner">
-        <!-- demo-archetype: D｜空間視覺化 — 讀者調整四種 Pod 的數量與節點容量，並點選節點讓它退出這一輪排程，長條上的 CPU／記憶體佔位、Pending 與「總量夠但塞不進」的個數會重算。
-     選 D 是因為這篇的核心是 request 在節點容量裡怎麼佔位。最近三篇的主形式是參數掃描、並排對照與決策器。 -->
+        <!-- demo-archetype: D｜空間視覺化（主，第 4 節「排程」）＋B｜參數掃描（次，第 7 節「滾動更新」） —
+     主 demo 讓讀者調整四種 Pod 的數量、節點容量、到達順序與計分策略，並點選節點讓它退出這一輪排程；
+     每個 Pod 依 Filter → Score 逐一放進節點，即時重算 CPU／記憶體佔位、Pending 與碎片。
+     選 D 是因為這一節的核心是 request 在節點容量裡怎麼佔位。
+     次 demo 讓讀者調整副本數、maxSurge、maxUnavailable、剩餘位置與 v2 能否 Ready，
+     依 Deployment 控制器的增減規則逐輪算出新舊 Pod 數、最低可用副本、位置峰值與卡住的原因。 -->
 <style>
+  /* === 圖表：叢集架構（inline SVG）=== */
+  .orch-map {
+    width: 100%;
+    height: auto;
+    display: block;
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin: 14px 0 0;
+  }
+  .orch-map text { font-family: var(--mono); font-size: 13px; fill: var(--text); text-anchor: middle; }
+  .orch-map .sub { font-size: 11px; fill: var(--text-2); }
+  .orch-map .zone { fill: var(--bg-soft); stroke: var(--border-strong); stroke-dasharray: 4 4; }
+  .orch-map .box { fill: #ffffff; stroke: var(--border-strong); }
+  .orch-map .hub { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.6; }
+  .orch-map .pod { fill: var(--ok-soft); stroke: var(--ok); }
+  .orch-map .ln { stroke: var(--text-3); stroke-width: 1.4; fill: none; }
+  .orch-map .head { fill: var(--text-3); }
+
+  /* === 圖表：Deployment ⊃ ReplicaSet ⊃ Pod（巢狀盒）=== */
+  .orch-stack { margin: 14px 0 0; }
+  .orch-layer {
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    background: #fff;
+    padding: 10px 12px;
+  }
+  .orch-layer .orch-layer { margin-top: 10px; }
+  .orch-layer.dep { border-top: 3px solid var(--accent); background: var(--bg-soft); }
+  .orch-layer.rs { border-top: 3px solid var(--warn); }
+  .orch-layer.pod { border-top: 3px solid var(--ok); }
+  .orch-layer .nn { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--text); }
+  .orch-layer .ns { font-size: 12px; color: var(--text-2); margin-top: 3px; line-height: 1.5; }
+  .orch-pods { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+
+  /* === 圖表：請求路徑（靜態拓樸）=== */
   .orch-row {
     display: flex;
     flex-wrap: wrap;
     gap: 10px;
     align-items: stretch;
     justify-content: center;
-    margin: 14px 0 6px;
+    margin: 14px 0 0;
   }
   .orch-node {
     border: 1px solid var(--border-strong);
@@ -1177,18 +1220,8 @@
     max-width: 200px;
     text-align: center;
   }
-  .orch-node .nn {
-    font-family: var(--mono);
-    font-size: 12px;
-    font-weight: 700;
-    color: var(--text);
-  }
-  .orch-node .ns {
-    font-size: 11px;
-    color: var(--text-2);
-    margin-top: 3px;
-    line-height: 1.4;
-  }
+  .orch-node .nn { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--text); }
+  .orch-node .ns { font-size: 11px; color: var(--text-2); margin-top: 3px; line-height: 1.4; }
   .orch-node.accent { border-top: 3px solid var(--accent); }
   .orch-arrow {
     display: flex;
@@ -1198,22 +1231,19 @@
     color: var(--text-3);
     white-space: nowrap;
   }
+
+  /* === 圖表：時間軸 swimlane === */
   .orch-lane {
     display: grid;
-    grid-template-columns: 118px repeat(3, minmax(0, 1fr));
+    grid-template-columns: 104px repeat(3, minmax(0, 1fr));
     gap: 1px;
     background: var(--border);
     border: 1px solid var(--border);
     border-radius: 8px;
     overflow: hidden;
-    margin: 14px 0 6px;
+    margin: 14px 0 0;
   }
-  .orch-lane > div {
-    background: #fff;
-    padding: 8px 10px;
-    font-size: 12px;
-    line-height: 1.5;
-  }
+  .orch-lane > div { background: #fff; padding: 8px 10px; font-size: 12px; line-height: 1.5; }
   .orch-lane .lh {
     background: var(--bg-soft);
     font-family: var(--mono);
@@ -1221,20 +1251,14 @@
     font-weight: 700;
     color: var(--text-2);
   }
-  .orch-lane .lt {
-    background: var(--bg-soft);
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--text-3);
-  }
+  .orch-lane .lt { background: var(--bg-soft); font-family: var(--mono); font-size: 11px; color: var(--text-2); }
   .orch-lane .lc.act { background: var(--accent-soft); }
   .orch-lane .lc.ok { background: var(--ok-soft); }
+  .orch-lane .lc.warn { background: var(--warn-soft); }
   .orch-lane .lc.bad { background: var(--bad-soft); }
-  .orch-ctrl {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 12px 16px;
-  }
+
+  /* === demo 共用：滑桿、工具列與讀數 === */
+  .orch-ctrl { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; }
   .orch-field {
     display: grid;
     grid-template-columns: 1fr auto;
@@ -1243,17 +1267,8 @@
     font-size: 12px;
     color: var(--text-2);
   }
-  .orch-field input[type="range"] {
-    grid-column: 1 / -1;
-    width: 100%;
-    accent-color: var(--accent);
-  }
-  .orch-field b {
-    font-family: var(--mono);
-    font-size: 12px;
-    color: var(--text);
-    font-weight: 650;
-  }
+  .orch-field input[type="range"] { grid-column: 1 / -1; width: 100%; accent-color: var(--accent); }
+  .orch-field b { font-family: var(--mono); font-size: 12px; color: var(--text); font-weight: 650; }
   .orch-tools {
     display: flex;
     flex-wrap: wrap;
@@ -1262,6 +1277,18 @@
     justify-content: space-between;
     margin: 14px 0 12px;
   }
+  .orch-picks { display: flex; flex-wrap: wrap; gap: 10px; }
+  .orch-read { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+  .orch-read div {
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  .orch-read strong { display: block; font-family: var(--mono); font-size: 16px; color: var(--text); }
+  .orch-read span { font-size: 11px; color: var(--text-2); line-height: 1.4; }
+
+  /* === demo 1：節點裝箱 === */
   .orch-yard {
     width: 100%;
     height: auto;
@@ -1272,129 +1299,363 @@
   }
   .orch-yard text { font-family: var(--mono); }
   .orch-yard g { cursor: pointer; }
-  .orch-read {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 8px;
-    margin-top: 12px;
-  }
-  .orch-read div {
-    background: var(--bg-soft);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 8px 10px;
-  }
-  .orch-read strong {
-    display: block;
-    font-family: var(--mono);
-    font-size: 16px;
-    color: var(--text);
-  }
-  .orch-read span {
-    font-size: 11px;
-    color: var(--text-2);
-    line-height: 1.4;
-  }
-  .dot.orch-web { background: var(--accent); border-color: var(--accent); }
+  .dot.orch-api { background: var(--accent); border-color: var(--accent); }
   .dot.orch-worker { background: var(--ok); border-color: var(--ok); }
   .dot.orch-cache { background: var(--warn); border-color: var(--warn); }
   .dot.orch-batch { background: var(--text-2); border-color: var(--text-2); }
+
+  /* === demo 2：逐輪滾動更新 === */
+  .orch-rounds { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .orch-round {
+    display: grid;
+    grid-template-columns: 58px minmax(0, 1fr) 76px minmax(0, 190px);
+    gap: 10px;
+    align-items: center;
+    padding: 7px 10px;
+    font-size: 12px;
+    color: var(--text-2);
+    border-top: 1px solid var(--border);
+  }
+  .orch-round:first-child { border-top: none; }
+  .orch-round .rk, .orch-round .av { font-family: var(--mono); font-size: 11px; color: var(--text); }
+  .orch-round .cells { display: flex; flex-wrap: wrap; gap: 4px; }
+  .orch-cell { width: 18px; height: 18px; border-radius: 4px; border: 1px solid transparent; display: inline-block; }
+  .orch-old { background: var(--text-3); border-color: var(--text-3); }
+  .orch-closing { background: var(--bad-soft); border-color: var(--bad); }
+  .orch-ready { background: var(--ok); border-color: var(--ok); }
+  .orch-starting { background: var(--accent-soft); border-color: var(--accent); }
+  .orch-waiting { background: #fff; border: 1px dashed var(--warn); }
+
   @media (max-width: 720px) {
-    .orch-lane { grid-template-columns: 88px repeat(3, minmax(0, 1fr)); }
+    .orch-lane { grid-template-columns: 64px repeat(3, minmax(0, 1fr)); }
+    .orch-lane > div { padding: 6px; font-size: 11px; }
     .orch-ctrl { grid-template-columns: 1fr; }
     .orch-read { grid-template-columns: 1fr 1fr; }
+    .orch-round { grid-template-columns: 50px minmax(0, 1fr) 66px; }
+    .orch-round .act { grid-column: 1 / -1; }
   }
 </style>
 
 <section id="s1">
   <div class="sec-head">
     <span class="sec-num">01</span>
-    <h2>編排器替你做哪些決定</h2>
+    <h2>沒有編排器時，誰在做這些事</h2>
   </div>
-  <p class="sec-sub">容器 runtime 負責把行程跑起來。編排器負責的是：這一刻該有幾份、放在哪一台、壞了要不要重啟、新版本怎麼換上去。</p>
-  <p>你交給它的不是一次 <code>docker run</code>，而是一份期望狀態：這個 Deployment 要 3 個這樣的 Pod，這個 Service 要接到帶某個標籤的 Pod。實際狀態隨時會偏離——節點死了、映像拉不下來、探活失敗。控制器下一輪再看期望與實際的差，把差補上。這件事做完不會結束，叢集活著它就一直做。</p>
-  <div class="orch-row">
-    <div class="orch-node">
-      <div class="nn">期望狀態</div>
-      <div class="ns">Deployment、Task 定義</div>
-    </div>
-    <span class="orch-arrow">▸</span>
-    <div class="orch-node accent">
-      <div class="nn">API Server</div>
-      <div class="ns">唯一的讀寫入口</div>
-    </div>
-    <span class="orch-arrow">▸</span>
-    <div class="orch-node">
-      <div class="nn">Scheduler</div>
-      <div class="ns">挑節點、寫上 nodeName</div>
-    </div>
-    <span class="orch-arrow">▸</span>
-    <div class="orch-node">
-      <div class="nn">kubelet</div>
-      <div class="ns">在那台機器上起容器</div>
-    </div>
+  <p class="sec-sub">先看自己維護三台機器會遇到什麼問題，再看編排器接手了哪些工作。</p>
+  <p>假設你要上線一個訂單服務 <code>order-api</code>。它已經打包成容器映像，預計跑 3 份，手上有 3 台 VM。第一天不難：登入三台機器，各執行一次 <code>docker run</code>，再把三個 IP 填進負載平衡器。問題從第二天開始：</p>
+  <ul>
+    <li><strong>機器故障</strong>：一台 VM 半夜當機，少掉的那一份不會自己回來。要有人發現，再找一台有空間的機器補上。</li>
+    <li><strong>位址改變</strong>：補上的那一份換了 IP，負載平衡器的名單也要跟著改。</li>
+    <li><strong>程式卡死</strong>：行程還在，<code>docker ps</code> 也顯示執行中，但請求全部逾時。</li>
+    <li><strong>發佈新版</strong>：換成 v2 時要一台一台換，還得確認剩下的份數撐得住流量。</li>
+    <li><strong>共用機器</strong>：其他團隊也要用這三台機器，誰能用多少 CPU 與記憶體，只能靠口頭約定。</li>
+  </ul>
+  <p>每件事都可以寫腳本處理，難的是它們會同時發生，而且永遠處理不完。<strong>容器編排器（Container Orchestrator）</strong>就是接手這些工作的系統：你把一群機器交給它，告訴它「我要 3 份 <code>order-api</code>」，之後由它持續維持這個結果。Kubernetes 與 Amazon ECS 是常見的兩種。</p>
+
+  <h3>從下達指令，變成描述結果</h3>
+  <p><code>docker run</code> 是<strong>命令式（imperative）</strong>操作：執行完就結束，容器之後有沒有壞掉，它不會管。編排器採用<strong>宣告式（declarative）</strong>：你寫下<strong>期望狀態（desired state）</strong>，也就是「最後應該是什麼樣子」；系統持續觀察<strong>實際狀態（actual state）</strong>，兩者不同就採取行動。</p>
+  <p>這個不斷比較、修正的過程叫做<strong>對帳（reconciliation）</strong>。它是本篇最重要的觀念：補上故障的副本、更新流量名單、換成新版，都是同一套機制在處理不同的差距。</p>
+
+  <h3>本篇路線</h3>
+  <p>接下來會用 <code>order-api</code> 走完一次部署：從寫下設定、放到節點、接收流量，到遇上故障、換成 v2。</p>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr><th>節</th><th>回答的問題</th><th>為什麼排在這裡</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>02 叢集與物件</td><td>叢集裡有哪些元件？YAML 在描述什麼？</td><td>先認識角色與名詞，後面才不會卡在術語</td></tr>
+        <tr><td>03 對帳</td><td>執行 <code>apply</code> 之後，誰做了什麼？</td><td>後面所有行為都建立在這套機制上</td></tr>
+        <tr><td>04 排程</td><td>Pod 該放到哪一台節點？</td><td>這是部署流程中計算最多的一步</td></tr>
+        <tr><td>05 流量與健康檢查</td><td>流量怎麼找到 Pod？怎麼知道它能不能用？</td><td>容器啟動了，不代表能接流量</td></tr>
+        <tr><td>06 故障</td><td>容器、Pod 或節點壞掉時，誰來修？</td><td>把對帳、排程與流量放進同一次故障裡看</td></tr>
+        <tr><td>07 滾動更新</td><td>怎麼換成 v2，又不中斷服務？</td><td>更新同時受排程空間與健康檢查影響</td></tr>
+        <tr><td>08 選型</td><td>ECS、EKS、GKE 怎麼選？節點由誰管理？</td><td>知道編排器做了什麼，才知道自己在選什麼</td></tr>
+      </tbody>
+    </table>
   </div>
-  <p class="cap">Scheduler 與 kubelet 都不直接開 etcd。期望狀態先進 API Server，由它寫進 etcd；其他人只對 API Server 做 watch 與更新。</p>
-  <p>面試時 Kubernetes 的物件停在這一層就夠。Pod 是排程與重啟的最小單位，裡面的容器共享 network namespace 與 volume。ReplicaSet 把同一個 Pod 模板維持在 <var>N</var> 份。Deployment 擁有 ReplicaSet，換模板時換的是 ReplicaSet，不是去改正在跑的容器。Service 的 ClusterIP 給一組 Pod 一個穩定的虛擬位址，後端名單來自標籤選出的 EndpointSlice。節點上的 kubelet 只實現「綁到我身上的 Pod」。</p>
-  <p>ECS 的詞彙可以對照看，但不是同一個物件。Task Definition 像 Pod 模板，Task 像一個跑起來的 Pod，Service 同時承擔「維持份數」和「掛上負載平衡」這兩件在 Kubernetes 裡分開的事。Cluster 是這批容量的邊界。控制平面是 AWS 託管的，你看不到 etcd，決策的形狀仍是：期望份數在一邊，實際 Task 在另一邊，差多少就補多少。</p>
+  <p class="cap">第 3 節是整篇的基礎。如果只想先抓住核心觀念，可以先讀第 2、3 節。</p>
   <div class="callout accent">
-    <div class="c-title"><span class="ic">邊界</span>這篇不往下拆的東西</div>
-    <p>Operator、CRD、CNI 與叢集升級留在 Kubernetes 專篇。副本數與節點數怎麼跟著指標變，是自動擴縮策略的題；這裡把節點集合當成已經給定。藍綠與金絲雀怎麼切流量，是發佈策略要比較的題；這裡只講 Rolling Update 怎麼替換副本。</p>
+    <div class="c-title"><span class="ic">範圍</span>需要的背景，以及本篇不展開的內容</div>
+    <p>本篇假設你用過 Docker，也知道負載平衡器的用途，但不需要 Kubernetes 經驗。VM、容器與 FaaS 的選擇見<a href="../compute-models-spectrum/">運算模型光譜</a>篇；擴縮的時機與震盪見<a href="../autoscaling-strategies/">自動擴縮策略</a>篇；藍綠與金絲雀部署見<a href="../deployment-strategies/">部署策略</a>篇。Operator、CRD、CNI 與叢集升級，本篇不展開。</p>
   </div>
   <div class="oneliner">
-    <b>一句話答法</b>編排器持續對帳期望狀態與實際狀態：幾份、放哪、健不健康、新舊怎麼換。它不是替你執行一次 docker run。
+    <b>一句話答法</b>編排器把「執行一次指令」變成「持續維持期望狀態」。要跑幾份、放在哪裡、誰能接流量、壞了怎麼補、新版怎麼換，都以對帳為基礎。
   </div>
 </section>
 
 <section id="s2">
   <div class="sec-head">
     <span class="sec-num">02</span>
-    <h2>排程只加總 request</h2>
+    <h2>叢集裡有什麼，YAML 在描述什麼</h2>
   </div>
-  <p class="sec-sub">節點選得對不對，看的是 request 的向量裝箱，不是 limit，也不是程式實際用了多少。</p>
-  <p>kube-scheduler 分兩段。Filter 淘汰放不下的節點：資源不夠、節點被標成不可排程、taint 沒有對應的 toleration、nodeSelector 或 node affinity 不合、拓樸分散沒滿足。Score 再給剩下的節點打分，取得分最高的，把 <code>nodeName</code> 寫回去。資源這一個分數的預設策略是 LeastAllocated，CPU 與記憶體權重相同：剩餘比例越高分越高，所以傾向把 Pod 鋪開。要改成往少數節點擠，得把 NodeResourcesFit 的計分改成 MostAllocated 或 RequestedToCapacityRatio。那是另外開的 bin packing，不是預設。</p>
-  <p>ECS 的 EC2 launch type 把策略寫在 Service 上，可以串多個，前面的先做。類型有三種：<code>binpack</code> 把 Task 放到「該維度剩餘最少、但還放得下」的實例，維度是 CPU 或 memory，目的是少用幾台；<code>spread</code> 依可用區或 <code>instanceId</code> 鋪開；<code>random</code> 不挑。Service 沒寫策略時，預設是依 <code>attribute:ecs.availability-zone</code> 做 spread，不是 binpack。Fargate 沒有實例可挑，這些策略用不上，服務會盡力在可用區之間鋪開。</p>
-  <p>兩邊共同的約束是兩個維度要同一台同時滿足。Pod（或 Task）能放上節點 <var>i</var>，當且僅當：</p>
-  <div class="formula">request_cpu ≤ free_cpu(i) 且 request_mem ≤ free_mem(i)</div>
-  <p>叢集加總還夠、沒有任何一台同時夠，就是碎片。CPU 剩在記憶體已經用完的節點上，對下一個又要 CPU 又要記憶體的 Pod 沒有用。排程器加總的是 request，不是 limit，也不是現在的用量。limit 是執行期的 cgroup：CPU 超了會被 throttle，不會被殺；記憶體超了，那個容器會被 OOM kill。把 limit 設得很大，不會讓這個 Pod 更容易排進去。</p>
+  <p class="sec-sub">控制平面負責決定，節點負責執行；YAML 則寫下你想要的結果。</p>
+  <p>一個<strong>叢集（Cluster）</strong>有兩種角色：<strong>控制平面（Control Plane）</strong>負責做決定，<strong>節點（Node）</strong>是實際執行容器的機器。第 1 節的 3 台 VM 加入叢集後，就成了 3 個節點。</p>
+  <svg class="orch-map" viewBox="0 0 720 352" role="img" style="width:100%;height:auto">
+    <title>Kubernetes 叢集架構：所有元件都連到 API Server</title>
+    <defs>
+      <marker id="orch-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path class="head" d="M0 0 L10 5 L0 10 z"></path>
+      </marker>
+    </defs>
+    <rect class="zone" x="150" y="12" width="558" height="188" rx="10"></rect>
+    <text class="sub" x="190" y="32">控制平面</text>
+    <rect class="box" x="10" y="122" width="110" height="52" rx="8"></rect>
+    <text x="65" y="145">kubectl</text>
+    <text class="sub" x="65" y="163">或 CI／CD</text>
+    <rect class="box" x="196" y="44" width="170" height="44" rx="8"></rect>
+    <text x="281" y="71">控制器</text>
+    <rect class="box" x="412" y="44" width="150" height="44" rx="8"></rect>
+    <text x="487" y="71">Scheduler</text>
+    <rect class="hub" x="300" y="122" width="170" height="56" rx="8"></rect>
+    <text x="385" y="146">API Server</text>
+    <text class="sub" x="385" y="164">唯一入口</text>
+    <rect class="box" x="572" y="126" width="120" height="48" rx="8"></rect>
+    <text x="632" y="147">etcd</text>
+    <text class="sub" x="632" y="164">保存所有物件</text>
+    <path class="ln" d="M120 148 L298 148" marker-end="url(#orch-ah)"></path>
+    <path class="ln" d="M290 88 L340 120" marker-end="url(#orch-ah)"></path>
+    <path class="ln" d="M478 88 L430 120" marker-end="url(#orch-ah)"></path>
+    <path class="ln" d="M470 150 L570 150" marker-end="url(#orch-ah)"></path>
+    <rect class="box" x="150" y="248" width="176" height="92" rx="8"></rect>
+    <rect class="box" x="162" y="262" width="72" height="34" rx="6"></rect>
+    <text class="sub" x="198" y="283">kubelet</text>
+    <rect class="pod" x="244" y="262" width="70" height="34" rx="6"></rect>
+    <text class="sub" x="279" y="283">Pod</text>
+    <text class="sub" x="238" y="324">節點 n1</text>
+    <rect class="box" x="341" y="248" width="176" height="92" rx="8"></rect>
+    <rect class="box" x="353" y="262" width="72" height="34" rx="6"></rect>
+    <text class="sub" x="389" y="283">kubelet</text>
+    <rect class="pod" x="435" y="262" width="70" height="34" rx="6"></rect>
+    <text class="sub" x="470" y="283">Pod</text>
+    <text class="sub" x="429" y="324">節點 n2</text>
+    <rect class="box" x="532" y="248" width="176" height="92" rx="8"></rect>
+    <rect class="box" x="544" y="262" width="72" height="34" rx="6"></rect>
+    <text class="sub" x="580" y="283">kubelet</text>
+    <rect class="pod" x="626" y="262" width="70" height="34" rx="6"></rect>
+    <text class="sub" x="661" y="283">Pod</text>
+    <text class="sub" x="620" y="324">節點 n3</text>
+    <path class="ln" d="M198 262 L338 180" marker-end="url(#orch-ah)"></path>
+    <path class="ln" d="M389 262 L386 180" marker-end="url(#orch-ah)"></path>
+    <path class="ln" d="M580 262 L432 180" marker-end="url(#orch-ah)"></path>
+  </svg>
+  <p class="cap">箭頭代表由誰發起連線。控制器、Scheduler 與 kubelet 不會互相呼叫，都透過 API Server 讀寫狀態；其中只有 API Server 會存取 etcd。</p>
+  <ul>
+    <li><strong>API Server</strong>：叢集的唯一入口。<code>kubectl</code>、CI／CD 與其他元件都透過它讀取或修改狀態。</li>
+    <li><strong>etcd</strong>：保存叢集物件的強一致鍵值資料庫。它適合存放「要跑幾份、跑在哪裡」這類小量資料，不適合存放訂單；原因見<a href="../coordination-services/">協調服務與分散式鎖</a>篇談「為什麼只放元資料」的那一節。</li>
+    <li><strong>控制器（Controller）</strong>：持續運作的程式，各自負責某種物件。它會比較期望與實際，再補上差距。</li>
+    <li><strong>Scheduler</strong>：替尚未分配節點的 Pod 選一台節點。它只決定位置，不啟動容器。</li>
+    <li><strong>kubelet</strong>：每台節點上的代理程式。它找出分配給這台節點的 Pod，請容器 runtime 啟動容器，再回報狀態。</li>
+  </ul>
+
+  <h3>一份最小的 YAML</h3>
+  <p>要跑 3 份 <code>order-api</code>，並提供固定入口，需要 Deployment 與 Service 這兩個物件：</p>
+  <pre><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-api
+spec:
+  replicas: 3                        # 期望狀態：3 份
+  selector:
+    matchLabels: { app: order-api }
+  template:                          # 建立每個 Pod 時使用的模板
+    metadata:
+      labels: { app: order-api }     # Service 會用這個標籤找到 Pod
+    spec:
+      containers:
+        - name: order-api
+          image: registry.example.com/order-api:v1
+          ports: [{ containerPort: 8080 }]
+          resources:
+            requests: { cpu: 500m, memory: 1Gi }   # 第 4 節；500m = 0.5 vCPU
+            limits: { memory: 1Gi }
+          readinessProbe:            # 第 5 節：能不能接流量
+            httpGet: { path: /ready, port: 8080 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-api
+spec:
+  selector: { app: order-api }       # 選出帶有這個標籤的 Pod
+  ports: [{ port: 80, targetPort: 8080 }]</code></pre>
+  <p>這份 YAML 只描述結果，沒有指定使用哪台節點，也沒有寫 Pod 消失後要執行什麼指令。這些都交給編排器決定。</p>
+
+  <h3>為什麼 Deployment 和 Pod 之間還有一層</h3>
+  <p>你寫的是 Deployment，實際執行的是 Pod，中間還有 ReplicaSet。三層各自負責一件事：</p>
+  <div class="orch-stack">
+    <div class="orch-layer dep">
+      <div class="nn">Deployment：order-api</div>
+      <div class="ns">管版本：從 v1 換成 v2 時，新舊版本要怎麼替換</div>
+      <div class="orch-layer rs">
+        <div class="nn">ReplicaSet：v1</div>
+        <div class="ns">管數量：v1 的 Pod 要維持 3 份</div>
+        <div class="orch-pods">
+          <div class="orch-layer pod"><div class="nn">Pod</div><div class="ns">order-api 容器</div></div>
+          <div class="orch-layer pod"><div class="nn">Pod</div><div class="ns">order-api 容器</div></div>
+          <div class="orch-layer pod"><div class="nn">Pod</div><div class="ns">order-api 容器</div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <p class="cap">由外往內看：Deployment 管 ReplicaSet，ReplicaSet 管 Pod。換版本時，Deployment 會再建立一個 v2 的 ReplicaSet，逐步增加 v2、減少 v1，不會直接修改執行中的容器。</p>
+  <ul>
+    <li><strong>Pod</strong> 是最小的部署單位，可以包含一或多個容器。同一個 Pod 裡的容器共用 IP，也可以共用 volume。多數 Pod 只有一個主要容器，需要收集日誌或代理流量時，才會加上 <strong>sidecar（輔助容器）</strong>。Pod 消失後不會復活，補上的是另一個 Pod，名稱與 IP 通常都不同。</li>
+    <li><strong>Service</strong> 不屬於這三層。它用標籤選出一組 Pod，提供固定入口（第 5 節）。</li>
+  </ul>
+
+  <h3>對照 ECS 的名詞</h3>
+  <p>ECS 也會維持期望的份數，只是物件的分工不同：</p>
   <div class="tbl-wrap">
     <table>
       <thead>
-        <tr>
-          <th>QoS</th>
-          <th>怎麼判定</th>
-          <th>節點記憶體不夠時</th>
-        </tr>
+        <tr><th>用途</th><th>Kubernetes</th><th>ECS</th></tr>
       </thead>
       <tbody>
-        <tr>
-          <td>Guaranteed</td>
-          <td>每個容器的 CPU、記憶體都有 request，且 request 等於 limit</td>
-          <td>最後才被考慮趕走</td>
-        </tr>
-        <tr>
-          <td>Burstable</td>
-          <td>至少有一個 request，但不是 Guaranteed</td>
-          <td>用量超過自己 request 的先被考慮</td>
-        </tr>
-        <tr>
-          <td>BestEffort</td>
-          <td>完全沒有 request 與 limit</td>
-          <td>最先被考慮</td>
-        </tr>
+        <tr><td>定義怎麼執行一份</td><td>Deployment 裡的 Pod 模板</td><td>Task Definition</td></tr>
+        <tr><td>執行中的一份</td><td>Pod</td><td>Task</td></tr>
+        <tr><td>維持份數、更換版本</td><td>Deployment 與 ReplicaSet</td><td class="hl">Service</td></tr>
+        <tr><td>提供固定入口</td><td class="hl">Service；外部流量可再搭配 Ingress 等</td><td>通常是 ECS Service 綁定的負載平衡器</td></tr>
+        <tr><td>節點上的代理程式</td><td>kubelet</td><td>ECS container agent（EC2 launch type）</td></tr>
+        <tr><td>控制平面</td><td>API Server、etcd、Scheduler、控制器</td><td>由 AWS 代管，看不到內部元件</td></tr>
       </tbody>
     </table>
   </div>
-  <p class="cap">排程與「這份容量有沒有被預訂」看 request。BestEffort 在排程上像免費的，記憶體壓力來時卻最先讓位。</p>
-  <div class="callout warn">
-    <div class="c-title"><span class="ic">陷阱</span>sidecar 的 request 也算進這顆 Pod</div>
-    <p>服務網格或日誌 sidecar 的 request 與應用容器加在一起，才是排程器看到的數字。應用自己寫 0.5 vCPU，sidecar 再寫 0.5，這顆 Pod 就是 1。忘了設 request 的 BestEffort 容器不佔排程，卻佔真實記憶體，節點上的其他 Pod 會替它付帳。</p>
+  <p class="cap">最容易混淆的是 Service：在 Kubernetes，它只提供流量入口；在 ECS，它還負責維持份數與部署新版。</p>
+  <div class="oneliner">
+    <b>一句話答法</b>控制平面做決定，節點執行；控制器、Scheduler 與 kubelet 都透過 API Server 溝通。Pod 是執行中的一份，ReplicaSet 管數量，Deployment 管版本，Service 提供固定入口。
   </div>
-  <p>下面的畫布把兩種目標收成看得到的規則，方便對碎片，不是 kube-scheduler 的逐插件複製品。Binpack 先放 request 總和較大的 Pod，再塞進剩餘 CPU 與記憶體之和最小、但仍放得下的節點。Spread 依 web、worker、cache、batch 的順序，放進剩餘之和最大的節點。LeastAllocated 比的是剩餘比例，還會加上親和性與拓樸分數；ECS 的 binpack 只盯一個維度，而且常常先依可用區 spread。方向與這兩顆按鈕相同，格子不會逐格相同。滑桿上的節點容量請當成 allocatable——機器規格扣掉 kubelet、作業系統與驅逐水位之後剩給 Pod 的那一截——不是雲端實例的標稱 vCPU。</p>
+</section>
+
+<section id="s3">
+  <div class="sec-head">
+    <span class="sec-num">03</span>
+    <h2>apply 之後發生什麼：對帳</h2>
+  </div>
+  <p class="sec-sub">沒有總指揮從頭做到尾。每個元件只處理自己負責的差距，再把結果寫回去。</p>
+  <p>執行 <code>kubectl apply -f order-api.yaml</code> 後，API Server 會檢查內容、寫進 etcd，然後回覆成功。這時還沒有啟動任何容器，後面的工作由不同元件接力完成。</p>
+  <p>這些元件會透過 <strong>watch</strong> 向 API Server 訂閱自己關心的物件，物件有變化就會收到通知。以第一次部署來說，Pod 會依序經過這些步驟：</p>
+  <pre class="mermaid">
+sequenceDiagram
+    participant U as kubectl
+    participant API as API Server
+    participant D as Deployment 控制器
+    participant R as ReplicaSet 控制器
+    participant S as Scheduler
+    participant K as kubelet
+    U->>API: 寫入 Deployment
+    API-->>D: 通知：有新 Deployment
+    D->>API: 建立 ReplicaSet
+    API-->>R: 通知：有新 ReplicaSet
+    R->>API: 建立 3 個 Pod
+    API-->>S: 通知：Pod 尚無節點
+    S->>API: 綁定節點
+    API-->>K: 通知：有分配給我的 Pod
+    K->>K: 拉映像、啟動容器
+    K->>API: 回報 Ready
+  </pre>
+  <p class="cap">虛線是 watch 通知，實線是元件自己的操作或寫回結果。每次寫回都可能觸發下一個元件，所以元件不必互相呼叫，也能接力完成部署。</p>
+  <p>所以，<strong><code>apply</code> 成功只代表期望狀態已寫入，不代表服務可用</strong>。Pod 可能因為放不下而停在 Pending（第 4 節）、映像拉取失敗，或一直沒通過健康檢查（第 5 節）。這些步驟不是同一筆交易，某一步失敗時，不會把前面的步驟全部復原。因此 CI／CD 還要用 <code>kubectl rollout status</code> 等方式，確認部署真的完成。</p>
+
+  <h3>看差距，而不是數事件</h3>
+  <p>控制器收到通知後，不會只照「剛剛發生了什麼事」行動，而是重新計算「現在還差多少」。假設期望是 3 份，比較這兩種做法：</p>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr><th>狀況</th><th>數事件（edge-triggered）</th><th>看差距（level-triggered）</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>2 個 Pod 消失，但只收到 1 則通知</td><td>補 1 份，最後只有 2 份</td><td class="hl">3 − 1 = 2，補 2 份，回到 3 份</td></tr>
+        <tr><td>1 個 Pod 消失，但收到 2 則相同的通知</td><td>補 2 份，最後變成 4 份</td><td class="hl">第一次補 1 份；第二次 3 − 3 = 0，不動作</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">Kubernetes 控制器採用右欄的做法。通知只負責提醒它檢查，真正的動作由目前的差距決定，因此漏掉或重複收到通知，最後仍會回到 3 份。</p>
+  <p>實務上，watch 可能斷線，控制器也可能重啟。斷線後，元件可以從上次讀到的版本（<code>resourceVersion</code>）繼續接收變更。如果那段歷史已經清除，API Server 會回傳 <code>410 Gone</code>，元件就要重新列出物件，再繼續 watch。控制器重啟時也會先列出現有物件。它不需要知道中間漏了哪些事件，重新計算差距就知道該做什麼。</p>
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">誤解</span>resync 不會定期向 API Server 重新查詢</div>
+    <p>client-go 是官方的 Go 函式庫，許多控制器使用其中的 informer 處理 watch 與本地快取。Informer 可以設定定期 resync，但它只會把<strong>本地快取裡的物件</strong>再交給控制器處理一次，不會重新讀取 API Server。要補上斷線期間漏掉的資料，靠的是從上次版本繼續 watch，或重新列出物件。</p>
+  </div>
+
+  <h3>HPA：負責修改副本數的控制器</h3>
+  <p>控制器也可以修改另一個物件的期望狀態。<strong>HPA（Horizontal Pod Autoscaler）</strong>不會直接建立 Pod，只會修改 Deployment 的 <code>replicas</code>；接下來的流程，就和前面的時序圖相同。它預設每 15 秒計算一次，基本公式是：</p>
+  <div class="formula">期望副本數 = ceil( 目前副本數 × 目前指標 ÷ 目標指標 )</div>
+  <p>假設 <code>order-api</code> 有 3 份，CPU 目標是 60%，目前平均是 90%，結果就是 ceil(3 × 90 ÷ 60) = 5 份。這裡的百分比以 <strong>request（第 4 節）</strong>為分母：request 是 0.5 vCPU 時，90% 等於使用了 0.45 vCPU。所以容器如果沒設定 CPU request，HPA 就無法依 CPU 使用率擴縮。目前與目標的比值若和 1 相差不到 10%，預設不會調整。</p>
+  <ul>
+    <li><strong>指標來源</strong>：CPU 與記憶體來自 <code>metrics.k8s.io</code>，通常由 Metrics Server 提供；每個 Pod 的 QPS 等自訂指標來自 <code>custom.metrics.k8s.io</code>；佇列長度等叢集外的指標來自 <code>external.metrics.k8s.io</code>。</li>
+    <li><strong><code>behavior</code> 欄位</strong>：控制擴縮速度。縮減時，預設採用過去 300 秒內最高的建議副本數，避免流量剛下降就馬上縮減；擴充時，預設沒有這段穩定時間。</li>
+    <li><strong>避免兩邊都改 <code>replicas</code></strong>：啟用 HPA 後，官方建議把 <code>spec.replicas</code> 從 YAML 移除。否則再次 <code>apply</code> 時，可能把 HPA 調整過的數量改回 YAML 裡的值。</li>
+  </ul>
+  <p>指標延遲、暖機與震盪怎麼處理，見<a href="../autoscaling-strategies/">自動擴縮策略</a>篇。</p>
+  <div class="oneliner">
+    <b>一句話答法</b>控制器透過 watch 得知變化，每次都重新計算期望與實際的差距。因此漏掉或重複收到通知，最後都能回到期望狀態。<code>apply</code> 成功只代表期望狀態已寫入。
+  </div>
+</section>
+
+<section id="s4">
+  <div class="sec-head">
+    <span class="sec-num">04</span>
+    <h2>排程：Pod 該放到哪一台</h2>
+  </div>
+  <p class="sec-sub">Scheduler 計算資源時，看的是 Pod 事先宣告的 request，不是程式目前的用量。</p>
+  <p>第 3 節的流程走到 Scheduler 時，3 個 <code>order-api</code> Pod 已經建立，但還沒有分配節點。要知道它們會放在哪裡，得先分清楚 request 與 limit。</p>
+
+  <h3>request 用來預留，limit 用來限制</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr><th></th><th>request</th><th>limit</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>意思</td><td>要替這個容器預留多少</td><td>這個容器最多能用多少</td></tr>
+        <tr><td>主要作用</td><td>排程時，判斷節點放不放得下</td><td>執行時，由 Linux 核心透過 cgroup 限制</td></tr>
+        <tr><td>用量超過時</td><td>節點有餘裕就能繼續使用；節點記憶體不足時，Pod 較容易被驅逐</td><td>CPU 會被限速（throttle）；記憶體可能觸發 OOM kill</td></tr>
+        <tr><td>如果沒設定</td><td>有設 limit 時，預設以 limit 的值作為 request</td><td>Kubernetes 不會替這個容器設定上限</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">表格假設叢集沒有用 LimitRange 等政策補上預設值。只要有明確設定 request，調整 limit 就不會影響資源排程。</p>
+  <p>節點可以分給 Pod 的容量叫做 <strong>allocatable</strong>，也就是機器規格扣除作業系統、kubelet 與驅逐門檻等預留量。Scheduler 再扣掉節點上現有 Pod 的 request，得到剩餘容量。因此，就算節點實際只用了 10% 的 CPU，<strong>只要 request 已經分完，新的 Pod 還是放不進去</strong>。</p>
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">陷阱</span>sidecar 的 request 也要算進去</div>
+    <p>如果 <code>order-api</code> 的 request 是 0.5 vCPU，持續執行的日誌 sidecar 也是 0.5 vCPU，這個 Pod 排程時就需要 1 vCPU。反過來，沒設定 request 的容器不會預留 CPU 或記憶體，執行時卻仍會使用資源，可能影響同一台節點上的其他 Pod。</p>
+  </div>
+
+  <h3>先過濾，再評分</h3>
+  <p>Scheduler 主要分兩步替 Pod 選節點。<strong>Filter</strong> 先排除不能放的節點，常見條件有：</p>
+  <ul>
+    <li><strong>資源</strong>：剩餘的 CPU 與記憶體都要足夠。</li>
+    <li><strong>節點標籤</strong>：用 <code>nodeSelector</code> 或 node affinity，限制 Pod 只能放在有 SSD 等特定標籤的節點。</li>
+    <li><strong>Taint 與 toleration</strong>：taint 像是節點上的「拒收」標記，有對應 toleration 的 Pod 才能放上去。例如在 GPU 節點加上 taint，就能避免一般 Pod 佔用。</li>
+    <li><strong>拓樸分散</strong>：要求副本分散在不同節點或可用區，避免一次故障就全部受影響。</li>
+  </ul>
+  <p>其中，節點 <var>i</var> 必須同時滿足 CPU 與記憶體的條件：</p>
+  <div class="formula">request_cpu ≤ free_cpu(i) 且 request_mem ≤ free_mem(i)</div>
+  <p>接著，<strong>Score</strong> 替剩下的節點評分，選出總分最高的。在資源評分中，預設策略是 <strong>LeastAllocated</strong>：先假設 Pod 已經放上去，再計算 CPU 與記憶體的剩餘比例並取平均。剩得越多，分數越高，因此傾向把 Pod 分散。</p>
+  <p>現在要放一份 <code>order-api</code>（0.5 vCPU／1 GiB）。假設三台節點的 allocatable 都是 3 vCPU／4 GiB，也已經有其他 Pod：</p>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr><th>節點</th><th>目前剩餘</th><th>Filter</th><th>放上去後的剩餘比例</th><th>資源分數</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>n1</td><td>0.25 vCPU／3 GiB</td><td>CPU 不足，排除</td><td>—</td><td>—</td></tr>
+        <tr><td>n2</td><td>2 vCPU／2 GiB</td><td>通過</td><td>CPU 1.5 ÷ 3 = 50%<br>記憶體 1 ÷ 4 = 25%</td><td>37.5</td></tr>
+        <tr><td>n3</td><td>1.5 vCPU／3 GiB</td><td>通過</td><td>CPU 1 ÷ 3 ≈ 33.3%<br>記憶體 2 ÷ 4 = 50%</td><td class="hl">約 41.7</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">只看資源分數時，LeastAllocated 會選 n3。真正的 Scheduler 還會加上拓樸分散、親和性等分數，因此最後不一定選 n3。</p>
+  <p>另一種策略 <strong>MostAllocated</strong> 會優先填滿已使用較多的節點，在這個例子會選 n2。這種裝箱（bin packing）方式可以集中使用節點，再搭配節點縮減來節省成本。但 Pod 越集中，一台節點故障的影響可能越大，也可能更缺少滾動更新所需的空間（第 7 節）。代管叢集通常不能直接修改預設 Scheduler 的設定，要使用平台提供的選項，或另外部署 Scheduler。</p>
+
+  <h3>碎片：總量足夠，卻沒有一台放得下</h3>
+  <p><code>order-api</code> 放到 n3 後，又來了一個需要 0.25 vCPU／4 GiB 的 <code>cache</code> Pod。三台節點分別剩下 3、2、2 GiB，合計 7 GiB，但<strong>沒有任何一台有 4 GiB</strong>，所以 Pod 會停在 Pending。這就是<strong>碎片（fragmentation）</strong>。</p>
+  <p>預設 Scheduler 不會為了湊出空間，把執行中的 Pod 搬到其他節點。新 Pod 的 Priority 較高時，可能會觸發搶占（preemption），移除 Priority 較低的 Pod。Pod 停在 Pending 時，可以用 <code>kubectl describe pod</code> 查看事件；<code>Insufficient memory</code> 就表示有節點因記憶體不足而被排除。</p>
+  <p>下面的模擬器使用 3 台空節點，每台有 3 vCPU／4 GiB，並預設放入 3 份 <code>order-api</code>。Pod 會依上面的方法逐一放置。切換策略時，Pod 的到達順序不變，因此能單獨看出策略的影響；你也可以另外改變到達順序。</p>
   <div class="demo" id="demo-orch-pack">
     <div class="demo-bar">
-      <span class="label">互動 · 節點裝箱</span>
-      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;letter-spacing:0;color:var(--text-2)">點節點可讓它退出這一輪。每次都從空叢集重算。</span>
+      <span class="label">互動 · Pod 排程</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;letter-spacing:0;color:var(--text-2)">點選節點可停止或恢復排程。每次調整都從空叢集重新計算。</span>
     </div>
     <div class="demo-body">
       <div class="orch-ctrl">
@@ -1404,219 +1665,442 @@
           <input id="orch-nodes" type="range" min="2" max="4" step="1" value="3" aria-label="節點數">
         </label>
         <label class="orch-field">
-          <span>每台 CPU allocatable</span>
+          <span>每台 CPU（allocatable）</span>
           <b id="orch-cpu-out">3 vCPU</b>
-          <input id="orch-cpu" type="range" min="8" max="16" step="4" value="12" aria-label="每台 CPU">
+          <input id="orch-cpu" type="range" min="8" max="16" step="4" value="12" aria-label="每台節點的 CPU">
         </label>
         <label class="orch-field">
-          <span>每台記憶體 allocatable</span>
+          <span>每台記憶體（allocatable）</span>
           <b id="orch-mem-out">4 GiB</b>
-          <input id="orch-mem" type="range" min="8" max="16" step="4" value="8" aria-label="每台記憶體">
+          <input id="orch-mem" type="range" min="8" max="16" step="4" value="8" aria-label="每台節點的記憶體">
         </label>
         <label class="orch-field">
-          <span>web · 0.5 vCPU / 1 GiB</span>
-          <b id="orch-web-out">×2</b>
-          <input id="orch-web" type="range" min="0" max="4" step="1" value="2" aria-label="web 數量">
+          <span>order-api · 0.5 vCPU／1 GiB</span>
+          <b id="orch-api-out">×3</b>
+          <input id="orch-api" type="range" min="0" max="6" step="1" value="3" aria-label="order-api 數量">
         </label>
         <label class="orch-field">
-          <span>worker · 1 vCPU / 2 GiB</span>
+          <span>worker · 1 vCPU／2 GiB</span>
           <b id="orch-worker-out">×1</b>
           <input id="orch-worker" type="range" min="0" max="3" step="1" value="1" aria-label="worker 數量">
         </label>
         <label class="orch-field">
-          <span>cache · 0.25 vCPU / 4 GiB</span>
-          <b id="orch-cache-out">×2</b>
-          <input id="orch-cache" type="range" min="0" max="3" step="1" value="2" aria-label="cache 數量">
+          <span>cache · 0.25 vCPU／4 GiB</span>
+          <b id="orch-cache-out">×1</b>
+          <input id="orch-cache" type="range" min="0" max="3" step="1" value="1" aria-label="cache 數量">
         </label>
         <label class="orch-field">
-          <span>batch · 2 vCPU / 1 GiB</span>
+          <span>batch · 2 vCPU／1 GiB</span>
           <b id="orch-batch-out">×1</b>
           <input id="orch-batch" type="range" min="0" max="2" step="1" value="1" aria-label="batch 數量">
         </label>
       </div>
       <div class="orch-tools">
-        <div class="seg" role="group" aria-label="放置策略">
-          <button type="button" data-policy="0" aria-pressed="true">Binpack</button>
-          <button type="button" data-policy="1" aria-pressed="false">Spread</button>
+        <div class="orch-picks">
+          <div class="seg" role="group" aria-label="資源評分策略">
+            <button type="button" data-policy="0" aria-pressed="true">LeastAllocated</button>
+            <button type="button" data-policy="1" aria-pressed="false">MostAllocated</button>
+          </div>
+          <div class="seg" role="group" aria-label="Pod 到達順序">
+            <button type="button" data-arrive="0" aria-pressed="true">小的先到</button>
+            <button type="button" data-arrive="1" aria-pressed="false">大的先到</button>
+          </div>
         </div>
         <button type="button" class="btn" id="orch-reset">重置</button>
       </div>
       <svg class="orch-yard" id="orch-yard" viewBox="0 0 720 312" role="img">
-        <title>節點上的 CPU 與記憶體佔用</title>
+        <title>各節點的 CPU 與記憶體分配</title>
       </svg>
       <div class="legend">
-        <span><i class="dot orch-web"></i>web</span>
+        <span><i class="dot orch-api"></i>order-api</span>
         <span><i class="dot orch-worker"></i>worker</span>
         <span><i class="dot orch-cache"></i>cache</span>
         <span><i class="dot orch-batch"></i>batch</span>
         <span><i class="dot ns-idle"></i>剩餘</span>
-        <span><i class="dot ns-lock"></i>不排程</span>
+        <span><i class="dot ns-lock"></i>停止排程</span>
       </div>
       <div class="orch-read">
-        <div><strong id="orch-placed">0</strong><span>已放置</span></div>
-        <div><strong id="orch-pending">0</strong><span>Pending</span></div>
-        <div><strong id="orch-alone">0</strong><span>總量夠，但沒有節點同時容得下</span></div>
-        <div><strong id="orch-used">0</strong><span>有放上 Pod 的節點</span></div>
+        <div><strong id="orch-placed">0</strong><span>已放置的 Pod</span></div>
+        <div><strong id="orch-pending">0</strong><span>Pending 的 Pod</span></div>
+        <div><strong id="orch-alone">0</strong><span>剩餘總量足夠，但沒有一台放得下（逐一判斷）</span></div>
+        <div><strong id="orch-used">0</strong><span>有放置 Pod 的節點</span></div>
       </div>
-      <div class="status-line" id="orch-note">調整數量或點一台節點，放置會重算。</div>
+      <div class="status-line" id="orch-note">調整設定或點選節點，重新計算排程結果。</div>
     </div>
   </div>
-  <p class="cap">預設三台各 3 vCPU / 4 GiB。Binpack 會讓兩個 cache 各佔滿一台的記憶體，batch 與 worker 擠在第三台，兩個 web Pending——剩餘的 CPU 與那 1 GiB 不在同一台。改成 Spread 後，Pending 會換成兩個 cache：記憶體被拆開，沒有一台還剩 4 GiB。點節點是讓它在 filter 就被淘汰；真實的 cordon 不會趕走已經在上面的 Pod，要趕走得 drain。畫面每次從空叢集重算，所以看不到「舊 Pod 留在不可排程的節點上」。</p>
-  <div class="oneliner">
-    <b>一句話答法</b>排程用 request 做向量裝箱，limit 只負責 throttle 或 OOM。Kubernetes 預設把負載鋪開；要少佔節點得另外開 bin packing。碎片是總量夠、沒有一台同時夠。
-  </div>
-</section>
+  <p class="cap">預設使用 LeastAllocated，且小的 Pod 先到。三份 order-api 分散在三台節點後，最後到的 cache 找不到一台有 4 GiB 的節點；但三台合計還剩 4.5 vCPU／6 GiB。只改成 MostAllocated，或只讓大的 Pod 先到，六個 Pod 都放得下：前者改變策略，後者改變順序。到達順序依 CPU 與記憶體佔節點容量的比例總和排列。模型只計算資源分數，同分時選編號較小的節點；真正的 Scheduler 還會考慮其他分數，同分時則隨機選擇。停止排程（cordon）不會移走既有的 Pod；模擬器每次都從空節點開始，所以看不到這個情況。</p>
 
-<section id="s3">
-  <div class="sec-head">
-    <span class="sec-num">03</span>
-    <h2>對帳是一輪一輪補差</h2>
-  </div>
-  <p class="sec-sub">控制器不把「收到一個事件」當成只做一次的指令。它反覆讀期望與現況，差多少做多少。</p>
-  <p>這種迴圈是 level-triggered。ReplicaSet 想要 3 個 Pod、現在只有 1 個，它就再建立 2 個，不管少掉的那兩個是剛被刪掉、還是建立請求根本沒送成功。如果控制器只在「刪除事件」那一刻反應，而那則 watch 剛好在它重啟時漏了，缺口會永遠留著。下一輪 list 會再看到 1 不等於 3。Watch 負責快，定期重新列出負責補漏。動作必須冪等：多做一輪不能把 3 份做成 6 份。</p>
-  <p>協調服務與分散式鎖那篇的結論直接用在這裡。etcd 是小而強一致的鍵值儲存，寫入要付 Raft 多數派的往返，Watch 沿著 revision 追，不適合當業務資料平面。Kubernetes 的物件就是這種元資料：誰該跑、跑幾份、綁在哪一台、探活結果。訂單與訊息本體不進 etcd。API Server 是唯一寫入者；Scheduler、控制器與 kubelet 都走 API，不自己打開 etcd。</p>
-  <pre class="mermaid">
-sequenceDiagram
-    participant Dev as 開發者
-    participant API as API Server
-    participant ET as etcd
-    participant RS as ReplicaSet
-    participant SC as Scheduler
-    participant KL as kubelet
-    Dev->>API: apply Deployment
-    API->>ET: 寫入期望
-    RS->>API: 補齊 Pod 數
-    SC->>API: 綁定節點
-    KL->>API: 回報 Ready
-  </pre>
-  <p class="cap">Deployment 控制器先讓 ReplicaSet 的模板與份數符合期望；圖上的 ReplicaSet 再補 Pod。綁定節點、拉映像、變成 Ready 是後面的寫入。任何一步失敗，下一輪對帳再補，不是同一筆交易一起提交或一起回滾。</p>
-  <p>所以「apply 成功」只表示期望狀態寫進去了。Pod 還可能 Pending，理由在事件裡：排不進、映像拉失敗、還沒通過探活。排不進是第 2 節的裝箱結果，排程器沒有壞；它會留在 Pending，直到有節點放得下，或你把 request 改小。節點不夠時要不要加機器，是自動擴縮策略的回授迴圈，不是這一輪對帳會變出來的。</p>
-  <div class="oneliner">
-    <b>一句話答法</b>控制器反覆把期望減掉觀察到的現況，漏掉的事件靠下一輪 list 補上。apply 成功只代表期望寫入，不代表 Pod 已經 Ready。
-  </div>
-</section>
+  <h3>ECS 的放置策略</h3>
+  <p>ECS 使用 EC2 launch type 時，可以在 Service 設定放置策略，也可以依序組合多個策略：</p>
+  <ul>
+    <li><strong><code>binpack</code></strong>：選擇放置 Task 後，指定資源（CPU 或記憶體）剩餘最少的實例，盡量減少使用的機器。</li>
+    <li><strong><code>spread</code></strong>：依可用區、實例或其他屬性平均分散。</li>
+    <li><strong><code>random</code></strong>：隨機放置。</li>
+  </ul>
+  <p>沒有指定策略時，ECS Service 預設依可用區分散。Fargate 沒有可選擇的節點，因此不使用這些策略。</p>
 
-<section id="s4">
-  <div class="sec-head">
-    <span class="sec-num">04</span>
-    <h2>誰該重啟，誰只該停止接流量</h2>
+  <h3>節點記憶體不足時，先驅逐誰</h3>
+  <p>Pod 排程後，實際用量仍可能超過 request。節點的可用記憶體低於驅逐門檻時，kubelet 會<strong>驅逐（evict）</strong>Pod，並依序比較：</p>
+  <ol>
+    <li><strong>用量是否超過 request</strong>：超過的優先驅逐。</li>
+    <li><strong>Pod Priority</strong>：同一組裡，Priority 較低的優先驅逐。</li>
+    <li><strong>相對於 request 的用量</strong>：Priority 也相同時，超出越多越優先。</li>
+  </ol>
+  <p>Kubernetes 也會依 request 與 limit，把 Pod 分成三種 <strong>QoS class</strong>。kubelet <strong>不是直接依 QoS class 決定驅逐順序</strong>，但 QoS 可以幫助你預估結果：</p>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr><th>QoS class</th><th>條件</th><th>依上述規則推估</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Guaranteed</td><td>每個容器都設定 CPU 與記憶體，而且 request 等於 limit</td><td>用量通常不會超過 request，較晚被驅逐</td></tr>
+        <tr><td>Burstable</td><td>不符合 Guaranteed，但至少有一個容器設定 CPU 或記憶體的 request 或 limit</td><td>看用量是否超過 request，再看 Priority</td></tr>
+        <tr><td>BestEffort</td><td>所有容器都沒設定 CPU、記憶體的 request 與 limit</td><td>request 是 0，只要使用記憶體就算超過，較早被驅逐</td></tr>
+      </tbody>
+    </table>
   </div>
-  <p class="sec-sub">liveness 回答行程是不是死掉了。readiness 回答現在該不該把請求送過來。兩件事混在同一支探活裡，就會在該摘流量的時候把行程殺掉。</p>
-  <p>kubelet 對每個容器跑探活。startup 成功之前，liveness 與 readiness 都先不跑，用來放過小啟動：慢的行程不會在起來之前被 liveness 殺掉。startup 超過失敗門檻，kubelet 仍會重啟容器。過了 startup 之後，liveness 失敗超過門檻就殺進程並依重啟策略拉起來；readiness 失敗只把這顆 Pod 從 Service 的端點拿掉，行程繼續跑，恢復後再加回去。沒有寫 readiness 的 Pod，一旦容器跑起來就會被放進端點。</p>
-  <div class="orch-lane">
-    <div class="lh">時刻</div>
-    <div class="lh">kubelet</div>
-    <div class="lh">容器</div>
-    <div class="lh">Endpoints</div>
-    <div class="lt">穩態</div>
-    <div class="lc">探活通過</div>
-    <div class="lc">運行中</div>
-    <div class="lc ok">在列、接流量</div>
-    <div class="lt">readiness 失敗</div>
-    <div class="lc ok">不重啟</div>
-    <div class="lc">繼續跑，等依賴恢復</div>
-    <div class="lc ok">摘除，停止接流量</div>
-    <div class="lt">liveness 失敗</div>
-    <div class="lc bad">殺掉並重啟</div>
-    <div class="lc bad">行程中斷</div>
-    <div class="lc">重啟完成前不在列</div>
-  </div>
-  <p class="cap">同一種「下游變慢」，readiness 失敗是把流量移走，行程還在；liveness 失敗是把行程殺掉。該摘流量的時候用 readiness。</p>
-  <div class="callout warn">
-    <div class="c-title"><span class="ic">陷阱</span>liveness 不要去打依賴</div>
-    <p>資料庫或下游一慢，liveness 跟著失敗，kubelet 就重啟容器。重啟後的行程再打同一個下游，雪崩被放大。依賴不健康時讓 readiness 失敗，把這顆 Pod 移出端點，行程留著等下游回來。liveness 只留給死鎖、卡住的事件迴圈這種「重啟才有機會好」的故障。</p>
-  </div>
-  <p>Deployment 預設用 RollingUpdate，不是 Recreate。Recreate 會先刪光舊 Pod 再起新的，中間沒有可用副本。RollingUpdate 用兩個數控制替換：<code>maxUnavailable</code> 預設 25%，百分比無條件捨去，表示可以暫時少於期望份數多少；<code>maxSurge</code> 預設 25%，百分比無條件進位，表示可以暫時多於期望份數多少。兩者不能同時為 0。期望 2 份時，25% 的 unavailable 是 0、surge 是 1：先多起一個新 Pod，新的 Ready 之後再拆舊的。期望 1 份時也是先湧出第二個，而不是先殺光。</p>
-  <p>新 Pod 要 Ready 才算 available。<code>minReadySeconds</code> 預設 0，一 Ready 就算數。新版本一直不 Ready，舊 ReplicaSet 會留著；超過 <code>progressDeadlineSeconds</code>（預設 600 秒）Deployment 標上 ProgressDeadlineExceeded，控制器仍不會把舊的一次拆掉。這是停住，不是整組下線。</p>
-  <p>surge 出去的那顆 Pod 還是要過第 2 節的裝箱。節點的 request 已經塞滿時，新 Pod Pending，更新就停在那裡。把叢集 bin pack 到沒有空洞，滾動更新會缺一台臨時的位置。鋪開的排程比較容易留下這點空間，代價是多佔節點。流量要不要先送 5% 到新版，是發佈策略的題；這裡只決定副本怎麼替換。</p>
+  <p class="cap">第 2 節的 order-api 沒有 CPU limit，因此屬於 Burstable。這裡談的是整台節點記憶體不足；單一容器超過自己的 memory limit 而觸發 OOM kill，是另一種情況。</p>
   <div class="oneliner">
-    <b>一句話答法</b>readiness 決定接不接流量，liveness 決定要不要重啟。Rolling Update 靠「新 Pod Ready 才算數」把壞版本留在少數副本裡；叢集塞滿時，maxSurge 那一顆會先 Pending。
+    <b>一句話答法</b>Scheduler 用 request 判斷放不放得下，再替可用的節點評分；資源評分預設傾向分散。碎片是指總量足夠，卻沒有一台同時有足夠的 CPU 與記憶體。記憶體不足時，驅逐順序不是直接由 QoS class 決定。
   </div>
 </section>
 
 <section id="s5">
   <div class="sec-head">
     <span class="sec-num">05</span>
-    <h2>要哪一種 API，以及要不要自己養節點</h2>
+    <h2>流量怎麼找到健康的 Pod</h2>
   </div>
-  <p class="sec-sub">ECS、EKS、GKE 選的是你要維護的控制平面 API。節點與 Fargate 選的是碎片落在叢集上，還是落在單一任務的形狀裡。</p>
+  <p class="sec-sub">Pod 的 IP 會改變，因此需要固定入口，以及一份持續更新的可用名單。</p>
+  <p>Pod 放到節點並啟動後，其他服務還得找得到它。但 Pod 重建後 IP 通常會改變，呼叫端不能把 IP 寫死。Service 提供固定名稱與虛擬 IP（ClusterIP），所以同一個 namespace（叢集內的分組）裡的服務，只要連到 <code>http://order-api</code> 就好：</p>
+  <div class="orch-row">
+    <div class="orch-node"><div class="nn">呼叫端</div><div class="ns">http://order-api</div></div>
+    <span class="orch-arrow">──連線──▸</span>
+    <div class="orch-node accent"><div class="nn">Service</div><div class="ns">固定的 ClusterIP:80</div></div>
+    <span class="orch-arrow">──選一個──▸</span>
+    <div class="orch-node"><div class="nn">可用的 Pod</div><div class="ns">10.0.2.17:8080</div></div>
+  </div>
+  <p class="cap">這是請求的路徑。可用名單另外維護：控制器依標籤找出 Pod，把 IP 與狀態寫進 EndpointSlice；在常見的 kube-proxy 架構中，各節點的 kube-proxy 會據此更新轉送規則。</p>
+  <p>這個設計會帶來兩個影響：</p>
+  <ul>
+    <li><strong>名單更新需要時間</strong>：Pod 狀態改變後，要先更新 EndpointSlice，再更新各節點的轉送規則。第 7 節的優雅關閉，就是要處理這段時間差。</li>
+    <li><strong>通常以連線為單位分流</strong>：使用 kube-proxy 時，連線建立後會固定送到同一個 Pod。gRPC 可能在一條長連線上傳送大量請求，讓流量集中在同一個 Pod；處理方式見<a href="../grpc-and-protobuf/">gRPC 與 Protocol Buffers</a>篇談長連線的那一節。</li>
+  </ul>
+  <p>叢集外的流量，通常會經由 <code>LoadBalancer</code> 類型的 Service、Ingress 或 Gateway API 進來。ECS 搭配負載平衡器時，會直接把 Task 註冊到 target group。</p>
+
+  <h3>三種 probe，回答三個問題</h3>
+  <p>要更新可用名單，就要先知道 Pod 能不能接流量。kubelet 會用 <strong>probe（健康檢查）</strong>檢查容器。預設每 10 秒一次，每次最多等 1 秒，連續失敗 3 次才算失敗。因此，從開始異常到判定失敗，大約要 20–30 秒：</p>
   <div class="tbl-wrap">
     <table>
       <thead>
-        <tr>
-          <th></th>
-          <th>ECS</th>
-          <th>EKS</th>
-          <th>GKE</th>
-        </tr>
+        <tr><th>Probe</th><th>要回答的問題</th><th>判定失敗後</th><th>適合檢查什麼</th></tr>
       </thead>
       <tbody>
-        <tr>
-          <td>你寫的 API</td>
-          <td>Task、Service、Cluster</td>
-          <td>Kubernetes API</td>
-          <td>Kubernetes API</td>
-        </tr>
-        <tr>
-          <td>控制平面</td>
-          <td>AWS 全管，沒有 etcd 給你碰</td>
-          <td>AWS 管控制平面，按叢集另外計費；工作者要自己準備</td>
-          <td>Google 管控制平面。Standard 仍有節點；Autopilot 連節點一起抽象掉</td>
-        </tr>
-        <tr>
-          <td>排程</td>
-          <td>EC2 上用 binpack／spread／random。Service 預設依可用區 spread</td>
-          <td>kube-scheduler 的 filter 與 score。預設資源分是 LeastAllocated</td>
-          <td>同一套 kube-scheduler。Autopilot 你碰不到節點層的裝箱</td>
-        </tr>
-        <tr>
-          <td>帶走的東西</td>
-          <td>AWS 整合直接，換雲就是換模型</td>
-          <td>Helm、標準控制器、別的 Kubernetes 叢集</td>
-          <td>與 EKS 相同的工作負載 API。Autopilot 少了節點層的自由</td>
-        </tr>
+        <tr><td>startup</td><td>啟動完成了嗎？</td><td>重啟容器。成功之前，不會執行另外兩種 probe</td><td>啟動慢的服務。每 10 秒檢查一次、允許失敗 30 次，就有約 300 秒可以啟動</td></tr>
+        <tr><td>readiness</td><td>現在能接流量嗎？</td><td>停止接收 Service 流量，但容器繼續執行；恢復後再接流量</td><td>是否完成暖機、自己的工作佇列是否已滿等<strong>單一 Pod 的狀態</strong></td></tr>
+        <tr><td>liveness</td><td>需要重啟才能恢復嗎？</td><td>重啟容器</td><td>死鎖、事件迴圈卡住等重啟才能恢復的問題</td></tr>
       </tbody>
     </table>
   </div>
-  <p class="cap">選 ECS 是接受 AWS 自己的任務模型。選 EKS 或 GKE 是接受 Kubernetes API，再決定節點要不要出現在你的帳上。EKS 的工作者可以是 managed node group，也可以是 Fargate profile。</p>
-  <div class="tbl-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th></th>
-          <th>自己的節點</th>
-          <th>Fargate</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr>
-          <td>帳單上的單位</td>
-          <td>整台機器的時間。第 2 節那些塞不滿的洞，機器還在計費</td>
-          <td>任務或 Pod 的 vCPU 與記憶體時間。沒有跨任務的節點碎片</td>
-        </tr>
-        <tr>
-          <td>形狀</td>
-          <td>request 可以依容器加總，只要節點的 allocatable 放得下</td>
-          <td>合法的 vCPU／記憶體是離散配對。為了記憶體把 vCPU 一起抬高，浪費在任務內部</td>
-        </tr>
-        <tr>
-          <td>節點代理</td>
-          <td>DaemonSet、ECS 的 daemon scheduling 都可以，一台一份</td>
-          <td>Fargate 不支援 daemon scheduling，也不跑 DaemonSet</td>
-        </tr>
-        <tr>
-          <td>GPU 與隔離</td>
-          <td>加速器裝在節點上。同節點的容器靠 cgroup 分開</td>
-          <td>運算模型光譜篇對過文件：Fargate 沒有 GPU 與 Inferentia。任務跑在各自的 microVM 裡</td>
-        </tr>
-      </tbody>
-    </table>
+  <p class="cap">沒設定的 probe 會視為成功。所以沒設 readiness probe 時，容器啟動後就可能收到流量，即使程式還沒準備好。</p>
+
+  <h3>不要讓所有 Pod 因同一個依賴一起失敗</h3>
+  <p>假設 3 份 <code>order-api</code> 共用一個資料庫。如果 probe 會查詢資料庫，資料庫一變慢，三份的 probe 就可能同時失敗：</p>
+  <div class="orch-lane">
+    <div class="lh">時間</div>
+    <div class="lh">liveness 查資料庫</div>
+    <div class="lh">readiness 查資料庫</div>
+    <div class="lh">probe 不查資料庫</div>
+    <div class="lt">資料庫變慢</div>
+    <div class="lc warn">3 份的 probe 都逾時</div>
+    <div class="lc warn">3 份的 probe 都逾時</div>
+    <div class="lc">probe 仍然成功</div>
+    <div class="lt">約 20–30 秒後</div>
+    <div class="lc bad">3 份都會重啟</div>
+    <div class="lc bad">3 份都變成不 Ready</div>
+    <div class="lc ok">3 份都能繼續接流量</div>
+    <div class="lt">結果</div>
+    <div class="lc bad">冷啟動並重新建立連線，可能進一步增加資料庫負擔</div>
+    <div class="lc bad">沒有可用的 Pod，不需要資料庫的請求也會失敗</div>
+    <div class="lc ok">透過逾時、熔斷與降級，盡量只影響需要資料庫的請求</div>
   </div>
-  <p class="cap">節點模型用第 2 節的畫布看碎片：剩餘 CPU 若跟記憶體不在同一台，那台機器的錢已經花了。Fargate 把這個洞消掉，改成每個任務為自己的形狀付費。運算模型光譜比較的是時間與單價，沒有把這個洞算進編排那一欄。</p>
-  <p>GKE Autopilot 站在 Fargate 這一側的「不養節點」：計費落在 Pod 的 request 上，bin pack 由平台做，你排不了節點。DaemonSet、主機網路這類節點能力有限制，以雲端文件上的允許清單為準。它仍是 Kubernetes API，不是 ECS 的 Task。</p>
-  <p>可以這樣收束，不必先算完帳單。工作負載都在 AWS、團隊不想經營 Kubernetes API，用 ECS。要 Helm、標準控制器、或同一套 YAML 換叢集，用 EKS 或 GKE。穩定高占用、需要 DaemonSet 或 GPU，用自己的節點，並用第 2 節把碎片算出來；滾動更新還要留得下 maxSurge 那一顆。流量起伏、形狀落在 Fargate 的合法配對裡、不需要節點代理，用 Fargate，把「塞滿機器」這個問題交回去。節點不夠時加機器，以及副本數怎麼跟指標走，仍是自動擴縮策略的事。</p>
+  <p class="cap">比較最後一列：共用的資料庫變慢時，重啟 Pod 或停止送流量，都無法解決原本的問題，反而可能擴大影響。</p>
+  <div class="callout accent">
+    <div class="c-title"><span class="ic">判斷</span>問題該交給誰處理</div>
+    <p><strong>重啟就能解決</strong>，用 liveness；<strong>換一個 Pod 處理就能解決</strong>，用 readiness；<strong>所有 Pod 都遇到同一個問題</strong>，通常不該放進 probe，而要用逾時、熔斷或降級處理。做法見<a href="../timeout-retry-backoff/">逾時、重試與退避</a>篇與<a href="../circuit-breaker-bulkhead/">熔斷、艙壁隔離與降級</a>篇。</p>
+  </div>
+
+  <h3>ECS 的健康檢查不同</h3>
+  <p>ECS 沒有完全對應的 readiness 與 liveness。只要 Task 未通過容器或負載平衡器的健康檢查，<strong>Service 就會替換這個 Task</strong>。在 <code>maximumPercent</code> 允許時，它會先啟動替代的 Task，確認健康後再停止舊的；否則可能要先停止不健康的 Task。因此，在 ECS 讓負載平衡器檢查共用資料庫，也可能導致多個 Task 同時被替換。</p>
+  <p>如果服務需要較長的啟動時間，可以設定 <code>healthCheckGracePeriodSeconds</code>，讓 ECS 在 Task 剛啟動時先忽略失敗的健康檢查；預設是 0 秒。</p>
   <div class="oneliner">
-    <b>一句話答法</b>ECS 對上 Kubernetes，是在選控制平面的 API。節點對上 Fargate，是在選碎片出現在叢集的空洞裡，還是出現在單一任務被抬高的 vCPU／記憶體配對裡。
+    <b>一句話答法</b>Service 提供固定入口，EndpointSlice 記錄背後的 Pod 與狀態。readiness 決定能不能接流量，liveness 決定要不要重啟；共用依賴的問題通常不該放進 probe，以免所有 Pod 一起失敗。
+  </div>
+</section>
+
+<section id="s6">
+  <div class="sec-head">
+    <span class="sec-num">06</span>
+    <h2>容器、Pod、節點壞掉時，誰來修</h2>
+  </div>
+  <p class="sec-sub">不同範圍的故障，由不同元件處理。節點失聯最難判斷，也最久才會補上新副本。</p>
+  <p><code>order-api</code> 上線後，可能遇到三種不同範圍的故障：</p>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr><th>哪裡壞了</th><th>誰發現</th><th>怎麼處理</th><th>所需時間</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>容器行程崩潰</td><td>同一台節點的 kubelet</td><td>在原本的 Pod 裡重啟容器，Pod IP 不變</td><td>第一次通常很快；連續崩潰時，預設等待時間從 10 秒逐步增加到最多 5 分鐘（CrashLoopBackOff）</td></tr>
+        <tr><td>Pod 被刪除或驅逐</td><td>ReplicaSet 控制器</td><td>建立新的 Pod，再重新排程</td><td>取決於排程、拉取映像與 readiness</td></tr>
+        <tr><td>節點失聯</td><td>控制平面的節點控制器</td><td>先停止送流量，再驅逐 Pod，由 ReplicaSet 補上</td><td>預設要 5 分鐘以上才會開始補</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">前兩種故障可以直接確認；節點失聯時，控制平面只知道它沒有回報，無法確定機器是否真的壞了。</p>
+
+  <h3>節點失聯後的時間軸</h3>
+  <p>假設 3 份 <code>order-api</code> 各在一台節點，n2 在第 0 秒斷電。使用 Kubernetes 預設值時，大致會發生：</p>
+  <div class="orch-lane">
+    <div class="lh">時間</div>
+    <div class="lh">控制平面</div>
+    <div class="lh">流量</div>
+    <div class="lh">補充副本</div>
+    <div class="lt">0 秒</div>
+    <div class="lc warn">不再收到 n2 的心跳，但還無法判定它失聯</div>
+    <div class="lc bad">名單仍有 3 份，送往 n2 的請求可能失敗</div>
+    <div class="lc">尚未處理</div>
+    <div class="lt">約 50 秒</div>
+    <div class="lc act">將 n2 的 Ready 改成 Unknown，把上面的 Pod 標為不 Ready，並加上 unreachable taint</div>
+    <div class="lc ok">名單更新後，流量只送往其他 2 份</div>
+    <div class="lc warn">Pod 預設可以容忍這個 taint 300 秒，所以先不補</div>
+    <div class="lt">約 350 秒</div>
+    <div class="lc act">容忍時間結束，將 n2 上的 Pod 標記為刪除</div>
+    <div class="lc">仍由 2 份處理</div>
+    <div class="lc act">ReplicaSet 不再計入這個 Pod：3 − 2 = 1，所以建立 1 份，再由 Scheduler 選擇節點</div>
+    <div class="lt">之後</div>
+    <div class="lc">收到 kubelet 回報，新 Pod 已 Ready</div>
+    <div class="lc ok">恢復成 3 份</div>
+    <div class="lc ok">若有足夠空間，拉取映像並通過 readiness 後完成</div>
+  </div>
+  <p class="cap">停止送流量（約 50 秒）與開始補副本（約 350 秒），由兩個不同的計時器控制。中間約 5 分鐘只有 2 份可用，所以要確認 2 份撐得住尖峰流量。</p>
+  <p>在名單更新前，送往 n2 的請求仍可能失敗，因此呼叫端還是需要逾時與重試。重試時要注意操作是否冪等，做法見<a href="../timeout-retry-backoff/">逾時、重試與退避</a>篇。</p>
+
+  <h3>為什麼不馬上補上新副本</h3>
+  <p>控制平面只知道「收不到 n2 的心跳」，<strong>分不出是機器故障，還是網路中斷</strong>。如果只是短暫斷線，太早補副本會造成不必要的搬移，還要重新拉取映像、暖機與建立連線；等太久，可用副本不足的時間就會變長。這和<a href="../coordination-services/">協調服務與分散式鎖</a>篇談 Session 逾時的取捨相同：太短容易誤判，太長則恢復較慢。</p>
+  <p>無狀態服務可以縮短 Pod 的 <code>tolerationSeconds</code>，例如改成 30 秒，讓系統更早補上副本。代價是網路不穩時，也會更常重建 Pod。</p>
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">陷阱</span>節點失聯，不代表容器已經停止</div>
+    <p>如果 n2 只是斷網，舊容器可能還在執行，其他節點卻已經啟動新的 Pod，因此<strong>兩份可能同時運作</strong>。對無狀態的 <code>order-api</code> 影響通常較小；但如果是只能由一個執行者處理的結算工作，就不能只靠 <code>replicas: 1</code>。還要使用鎖，並讓被寫入的系統驗證 fencing token；原理見<a href="../coordination-services/">協調服務與分散式鎖</a>篇。StatefulSet 更重視固定身分，通常會等舊 Pod 從 API Server 移除，才建立同名的 Pod，因此可能恢復得更慢。</p>
+  </div>
+
+  <h3>事先降低影響</h3>
+  <ul>
+    <li><strong>分散副本</strong>：用 <code>topologySpreadConstraints</code> 把副本分散到不同節點與可用區，避免一台節點故障時全部受影響。</li>
+    <li><strong>預留空間</strong>：少一台節點後，其他節點中，至少要有一台同時有足夠的 CPU 與記憶體放新 Pod，不能只看總量（第 4 節的碎片）。</li>
+    <li><strong>處理計畫性維護</strong>：先用 <code>kubectl cordon</code> 停止排入新 Pod，再用 <code>kubectl drain</code> 驅逐現有的 Pod。<code>drain</code> 會遵守 <strong>PodDisruptionBudget（PDB）</strong>；如果驅逐會違反設定的可用性條件，就會等待並重試。但 PDB 無法阻止斷電等非自願中斷。</li>
+  </ul>
+  <div class="oneliner">
+    <b>一句話答法</b>容器崩潰由 kubelet 重啟，Pod 消失由 ReplicaSet 補上。節點失聯時，預設約 50 秒後停止送流量，約 350 秒後才開始補副本，因為控制平面無法分辨機器故障與網路中斷。
+  </div>
+</section>
+
+<section id="s7">
+  <div class="sec-head">
+    <span class="sec-num">07</span>
+    <h2>滾動更新：怎麼換成 v2</h2>
+  </div>
+  <p class="sec-sub">更新時要同時控制兩件事：Pod 總數不能太多，可用的 Pod 不能太少。</p>
+  <p>現在把映像改成 v2，再執行一次 <code>apply</code>。Deployment 控制器會建立 v2 的 ReplicaSet，逐步增加新的 Pod、減少舊的 Pod。這是預設的 <strong>RollingUpdate</strong>。另一種策略 <strong>Recreate</strong> 會先停止所有舊 Pod，再啟動新的，因此會中斷服務，適合新舊版本不能同時執行的情況。</p>
+
+  <h3>兩個數字決定更新速度</h3>
+  <ul>
+    <li><strong><code>maxSurge</code></strong>：更新時最多可以比期望多幾份。預設 25%，換算後<strong>無條件進位</strong>。</li>
+    <li><strong><code>maxUnavailable</code></strong>：更新時，可用份數最多可以比期望少幾份。預設 25%，換算後<strong>無條件捨去</strong>。</li>
+  </ul>
+  <div class="formula">Pod 總數 ≤ replicas + maxSurge<br>可用 Pod 數 ≥ replicas − maxUnavailable</div>
+  <p>這裡的總數不包含正在關閉的 Pod；可用數的限制，則是用來決定控制器能不能主動關閉舊 Pod，無法防止節點故障等意外。<code>order-api</code> 有 3 份時，<code>maxSurge</code> 是 ceil(0.75) = 1，<code>maxUnavailable</code> 是 floor(0.75) = 0。也就是<strong>最多 4 份，並維持 3 份可用</strong>，所以只能先增加 1 份 v2，等它可用後再關閉 1 份 v1。兩個值不能都設成 0，否則既不能增加，也不能減少。</p>
+  <p>新 Pod 變成 Ready 後，還要維持 <code>minReadySeconds</code> 設定的時間，才算可用；預設是 0 秒。設定幾秒，可以避免新 Pod 剛 Ready 就崩潰，卻已經被當成可用。</p>
+
+  <h3>更新為什麼會卡住</h3>
+  <ul>
+    <li><strong>v2 一直沒有 Ready</strong>：可用份數不足時，控制器不會繼續關閉健康的 v1。因此錯誤版本通常只影響部分副本，前提是 readiness 能發現問題。</li>
+    <li><strong>沒有空間放新的 Pod</strong>：<code>maxSurge</code> 多出的 Pod 也要經過第 4 節的排程。放不下時會停在 Pending；如果也不能先關閉 v1，更新就無法繼續。</li>
+  </ul>
+  <p>要判斷是哪一種，可以先看 v2 Pod 的狀態：<strong>Pending</strong> 就用 <code>kubectl describe pod</code> 檢查資源與其他排程條件；<strong>容器正在執行但沒有 Ready</strong>，就檢查應用程式日誌與 readiness probe；<strong>一直重啟</strong>，就檢查啟動錯誤、startup／liveness probe 與記憶體限制。</p>
+  <p>如果更新一直沒有進展，超過 <code>progressDeadlineSeconds</code>（預設 600 秒）後，Deployment 會回報 <code>ProgressDeadlineExceeded</code>。但 <strong>Kubernetes 不會自動回滾</strong>，要由你執行 <code>kubectl rollout undo</code>，或交給部署工具處理。</p>
+  <p>下面的模擬器依照 Deployment 控制器的規則逐輪計算。「額外位置」是指除了原本的 v1 之外，叢集還能放下幾個相同大小的 Pod：</p>
+  <div class="demo" id="demo-orch-roll">
+    <div class="demo-bar">
+      <span class="label">互動 · 滾動更新</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;letter-spacing:0;color:var(--text-2)">調整設定，重新計算每一輪的變化。</span>
+    </div>
+    <div class="demo-body">
+      <div class="orch-ctrl">
+        <label class="orch-field">
+          <span>replicas（期望份數）</span>
+          <b id="orch-rep-out">3</b>
+          <input id="orch-rep" type="range" min="1" max="6" step="1" value="3" aria-label="期望份數">
+        </label>
+        <label class="orch-field">
+          <span>額外位置</span>
+          <b id="orch-spare-out">2</b>
+          <input id="orch-spare" type="range" min="0" max="3" step="1" value="2" aria-label="額外位置">
+        </label>
+        <label class="orch-field">
+          <span>maxSurge（份）</span>
+          <b id="orch-surge-out">1</b>
+          <input id="orch-surge" type="range" min="0" max="3" step="1" value="1" aria-label="maxSurge">
+        </label>
+        <label class="orch-field">
+          <span>maxUnavailable（份）</span>
+          <b id="orch-unavail-out">0</b>
+          <input id="orch-unavail" type="range" min="0" max="3" step="1" value="0" aria-label="maxUnavailable">
+        </label>
+      </div>
+      <div class="orch-tools">
+        <div class="seg" role="group" aria-label="v2 能否通過 readiness">
+          <button type="button" data-healthy="1" aria-pressed="true">v2 正常</button>
+          <button type="button" data-healthy="0" aria-pressed="false">v2 一直不 Ready</button>
+        </div>
+        <button type="button" class="btn" id="orch-roll-reset">重置</button>
+      </div>
+      <div class="orch-rounds" id="orch-rounds"></div>
+      <div class="legend">
+        <span><i class="dot orch-old"></i>v1 可用</span>
+        <span><i class="dot orch-closing"></i>v1 關閉中</span>
+        <span><i class="dot orch-ready"></i>v2 可用</span>
+        <span><i class="dot orch-starting"></i>v2 未 Ready</span>
+        <span><i class="dot orch-waiting"></i>v2 Pending</span>
+      </div>
+      <div class="orch-read">
+        <div><strong id="orch-roll-result">—</strong><span>更新結果</span></div>
+        <div><strong id="orch-roll-count">0</strong><span>有變化的輪數</span></div>
+        <div><strong id="orch-roll-min">0</strong><span>最低可用份數</span></div>
+        <div><strong id="orch-roll-peak">0</strong><span>同時佔用位置的最大值</span></div>
+      </div>
+      <div class="status-line" id="orch-roll-note">調整設定，重新計算更新過程。</div>
+    </div>
+  </div>
+  <p class="cap">預設值對應 order-api：共 4 輪完成，始終有 3 份可用，但最多同時佔用 5 個位置。關閉中的 Pod 不計入 maxSurge，卻仍佔用節點空間，所以會比「3 + 1」更多。額外位置改成 1，要等舊 Pod 釋出空間，因此需要 6 輪；改成 0，第一個 v2 就會停在 Pending。若額外位置是 0，再把 maxUnavailable 改成 1，就能先關閉一份 v1 來騰出空間，但最低可用份數會降為 2。模型假設 v2 啟動與 v1 關閉各需一輪，Ready 後立即可用；實際時間取決於映像、程式與 probe。</p>
+
+  <h3>優雅關閉：避免更新時中斷請求</h3>
+  <p>就算可用份數始終足夠，更新時仍可能有請求失敗。Pod 開始關閉時，<strong>kubelet 的關閉流程與端點更新會同時進行，沒有固定的先後順序</strong>。如果程式一收到 SIGTERM 就停止接受連線，但有些節點還在使用舊名單，新連線就會失敗：</p>
+  <div class="orch-lane">
+    <div class="lh">時間</div>
+    <div class="lh">端點更新</div>
+    <div class="lh">沒有 preStop</div>
+    <div class="lh">preStop 等待 5 秒</div>
+    <div class="lt">開始關閉</div>
+    <div class="lc act">開始更新 EndpointSlice 與各節點的規則</div>
+    <div class="lc warn">收到 SIGTERM，立刻停止接受新連線</div>
+    <div class="lc ok">先執行 preStop，程式繼續處理請求</div>
+    <div class="lt">更新期間</div>
+    <div class="lc act">有些節點可能還在使用舊名單</div>
+    <div class="lc bad">仍有新連線進來，但遭到拒絕</div>
+    <div class="lc ok">仍可處理新進來的連線</div>
+    <div class="lt">約 5 秒後</div>
+    <div class="lc">若等待時間足夠，已不再有新流量</div>
+    <div class="lc">可能已經結束</div>
+    <div class="lc act">收到 SIGTERM，停止接受新連線，處理完剩下的請求後結束</div>
+  </div>
+  <p class="cap">比較「更新期間」這一列：preStop 讓程式多服務幾秒，等流量名單更新。5 秒只是例子，實際要依叢集與負載平衡器的更新時間調整。</p>
+  <pre><code>spec:
+  terminationGracePeriodSeconds: 30
+  containers:
+    - name: order-api
+      lifecycle:
+        preStop:
+          exec: { command: ["sleep", "5"] }   # 映像中必須有 sleep 指令</code></pre>
+  <ol>
+    <li><strong>先等名單更新</strong>：用 <code>preStop</code> 等待一小段時間，再讓程式收到 SIGTERM。</li>
+    <li><strong>處理 SIGTERM</strong>：停止接受新連線，處理完剩下的請求，再關閉資料庫連線並結束程式。</li>
+    <li><strong>預留足夠時間</strong>：<code>terminationGracePeriodSeconds</code> 預設為 30 秒，在 <code>preStop</code> 執行前就開始計時。因此它要涵蓋 <code>preStop</code>、剩餘請求與程式收尾的時間；時間到後仍未結束，通常會收到 SIGKILL。</li>
+  </ol>
+  <p>WebSocket 等長連線還需要更完整的排空流程，見<a href="../realtime-connection-scaling/">即時連線的水平擴充與可靠性</a>篇談 Graceful Drain 的那一節。</p>
+
+  <h3>ECS 的部署設定</h3>
+  <p>ECS 滾動部署用 <code>minimumHealthyPercent</code> 與 <code>maximumPercent</code>，控制最低與最高份數。一般的 replica Service 預設分別是 100%（無條件進位）與 200%（無條件捨去）。因此期望 3 份時，最低維持 3 份，最多可以到 6 份；資源足夠時，可以先啟動 3 份新 Task。</p>
+  <p>ECS 的 deployment circuit breaker 可以判定部署失敗，也能設定<strong>自動回滾到上一個成功的部署</strong>；Kubernetes Deployment 則沒有內建自動回滾。在 Linux 上停止 Task 時，ECS 預設先送 SIGTERM（映像可以用 <code>STOPSIGNAL</code> 改成其他訊號），等待 30 秒後仍未結束，再送 SIGKILL。</p>
+  <div class="oneliner">
+    <b>一句話答法</b>maxSurge 限制最多多開幾份，maxUnavailable 限制更新時最多少幾份可用。v2 不 Ready 或沒有空間，都可能讓更新停住，而且 Kubernetes 不會自動回滾。要減少請求中斷，還要處理關閉 Pod 與更新名單之間的時間差。
+  </div>
+</section>
+
+<section id="s8">
+  <div class="sec-head">
+    <span class="sec-num">08</span>
+    <h2>選型：要哪種 API，節點由誰管理</h2>
+  </div>
+  <p class="sec-sub">先決定要用 ECS 還是 Kubernetes API，再決定節點要自己管，還是交給雲端。</p>
+  <p>前面談的排程、健康檢查、故障處理與更新，各平台都要處理。選型時主要看兩件事：<strong>團隊要用哪種 API</strong>，以及<strong>節點由誰管理</strong>。</p>
+
+  <h3>決定一：ECS API 還是 Kubernetes API</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr><th></th><th>ECS</th><th>EKS</th><th>GKE</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>使用的 API</td><td>Task、Service、Cluster</td><td>Kubernetes API</td><td>Kubernetes API</td></tr>
+        <tr><td>控制平面</td><td>AWS 代管，編排功能不另外收費</td><td>AWS 代管，每個叢集按小時計費</td><td>Google 代管，另有叢集管理費</td></tr>
+        <tr><td>生態系與維護</td><td>概念較少，直接整合 IAM、ALB 等 AWS 服務</td><td>可使用 Helm、Operator 等工具，但要規劃版本升級與附加元件</td><td>可使用相同的生態系，也要規劃版本與附加元件的相容性</td></tr>
+        <tr><td>換到其他平台</td><td>Task Definition 與部署設定需要改寫</td><td>許多工作負載設定可以沿用，但儲存、權限與負載平衡仍與雲端有關</td><td>與 EKS 類似，雲端整合的部分仍要調整</td></tr>
+        <tr><td>適合的情況</td><td>主要使用 AWS，不需要 Kubernetes 生態系</td><td>在 AWS 上需要 Kubernetes，或團隊已有相關經驗</td><td>在 GCP 上需要 Kubernetes</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">先看團隊是否真的需要 Kubernetes API 與生態系，再依使用的雲端選擇 EKS 或 GKE。使用 Kubernetes，也不代表換雲時完全不用修改。</p>
+
+  <h3>決定二：節點由誰管理</h3>
+  <p>這不是只有「自己管」和 Fargate 兩種選擇。現在也可以使用由雲端代管的節點：</p>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr><th></th><th>自己規劃節點</th><th>雲端代管節點</th><th>Fargate</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>例子</td><td>ECS on EC2、EKS managed node group、GKE Standard</td><td>ECS Managed Instances、EKS Auto Mode、GKE Autopilot</td><td>ECS 或 EKS on Fargate</td></tr>
+        <tr><td>由誰維護</td><td>你規劃機型、容量與更新；部分服務可協助建立和更新節點</td><td>雲端負責主要的擴縮與修補工作。ECS Managed Instances 的節點在 14 天後開始排空；EKS Auto Mode 的節點最長使用 21 天</td><td>由 AWS 管理底層機器</td></tr>
+        <tr><td>主要計費方式</td><td>節點費用</td><td>AWS 的兩種服務收取 EC2 費用與每台管理費；GKE Autopilot 的一般 Pod 依 request 計費，指定特定硬體時可能改依節點計費</td><td>每個 Task 或 Pod 的規格與執行時間</td></tr>
+        <tr><td>沒用到的空間</td><td>由你負擔</td><td>依 EC2 計費時仍由你負擔，但平台會協助提高使用率；依 Pod 計費時，不必支付節點的剩餘空間</td><td>不必支付節點的剩餘空間，但規格進位後可能有用不到的資源</td></tr>
+        <tr><td>主要限制</td><td>要負責較多維護與容量規劃</td><td>節點可能定期更換，服務要能承受；Autopilot 還會限制特權容器與主機存取</td><td>不支援 GPU；EKS Fargate 不支援 DaemonSet（在符合條件的節點上各跑一份 Pod）與特權容器，ECS Fargate 不支援 DAEMON 排程策略</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">由左到右，需要自己管理的底層工作越來越少，但各平台的限制不同。GKE Autopilot 仍有節點，只是由 Google 管理，因此放在中間。</p>
+  <p>Fargate 沒有節點碎片，但規格仍可能進位。以 EKS on Fargate 為例，它會先替每個 Pod 加上 256 MB，再選擇能容納它的規格：</p>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr><th>Pod</th><th>原本的 request</th><th>加上 256 MB 後的記憶體</th><th>選用的規格</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>order-api</td><td>0.5 vCPU／1 GB</td><td>約 1.25 GB</td><td>0.5 vCPU／2 GB</td></tr>
+        <tr><td>cache</td><td>0.25 vCPU／4 GB</td><td>約 4.25 GB</td><td class="hl">1 vCPU／5 GB</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">為了方便計算，這裡以 GB 表示。0.5 vCPU 最多只能搭配 4 GB，因此 cache 只要求 0.25 vCPU，卻要使用 1 vCPU 的規格。節點上的碎片，在 Fargate 變成了單一 Pod 裡用不到的資源。</p>
+  <p>實際選擇時，可以照這個順序判斷：</p>
+  <ol>
+    <li><strong>先排除不支援的方案</strong>：例如需要 GPU，或在節點上部署 DaemonSet，就先排除 Fargate。</li>
+    <li><strong>再看團隊能力</strong>：如果不想處理節點的日常維護，可以先比較雲端代管節點與 Fargate。</li>
+    <li><strong>最後計算費用</strong>：流量穩定、節點使用率高時，節點方案可能較划算；流量起伏大且規格剛好適合時，Fargate 可能較合適。還要計入管理費、閒置空間與更新時需要的額外位置。</li>
+  </ol>
+  <p>VM、容器與 FaaS 的完整成本比較，見<a href="../compute-models-spectrum/">運算模型光譜</a>篇。</p>
+
+  <h3>用 order-api 整理面試答案</h3>
+  <ol>
+    <li><strong>機制</strong>：宣告需要 3 份，控制器持續比較期望與實際，再補上差距。</li>
+    <li><strong>排程</strong>：依實際用量設定 request，把副本分散到不同節點與可用區，並確認碎片不會讓新 Pod 放不下。</li>
+    <li><strong>流量</strong>：readiness 檢查單一 Pod 的狀態，liveness 只處理重啟能解決的問題；共用資料庫變慢時，交給逾時、熔斷與降級。</li>
+    <li><strong>故障</strong>：節點失聯後，預設要約 350 秒才開始補副本，因此剩下的 2 份要能撐住尖峰流量。</li>
+    <li><strong>更新</strong>：3 份使用預設設定時，會先增加 1 份，並維持 3 份可用；同時要預留空間、正確處理 SIGTERM，並準備回滾方式。</li>
+    <li><strong>選型</strong>：主要使用 AWS 且不需要 Kubernetes 生態系時，可先考慮 ECS；再依限制、維護能力與成本，決定由誰管理節點。</li>
+  </ol>
+
+  <div class="oneliner">
+    <b>一句話答法</b>先決定要使用 ECS 還是 Kubernetes API，再決定節點由誰管理。自己管節點時，要負擔碎片與較多維護工作；使用 Fargate 時，要接受功能限制與規格進位。雲端代管節點則介於兩者之間。
   </div>
 </section>
 
@@ -1808,24 +2292,37 @@ sequenceDiagram
   "use strict";
 
   /* (1) 常數與參數表 */
+  // CPU 以 0.25 vCPU、記憶體以 0.5 GiB 為一個整數單位，避免浮點誤差。
+  // 這兩種單位不能直接相加；比較大小與評分時，一律先換算成佔節點容量的比例。
   var PODS = [
-    { key: "web", cpu: 2, mem: 2 },
-    { key: "worker", cpu: 4, mem: 4 },
-    { key: "cache", cpu: 1, mem: 8 },
-    { key: "batch", cpu: 8, mem: 2 }
+    { key: "api", name: "order-api", cpu: 2, mem: 2 },
+    { key: "worker", name: "worker", cpu: 4, mem: 4 },
+    { key: "cache", name: "cache", cpu: 1, mem: 8 },
+    { key: "batch", name: "batch", cpu: 8, mem: 2 }
   ];
 
-  var BASE = {
+  var PACK_BASE = {
     nodes: 3,
     cpu: 12,
     mem: 8,
     policy: 0,
-    web: 2,
+    arrive: 0,
+    api: 3,
     worker: 1,
-    cache: 2,
+    cache: 1,
     batch: 1,
     cordon: 0
   };
+
+  var ROLL_BASE = {
+    replicas: 3,
+    surge: 1,
+    unavailable: 0,
+    spare: 2,
+    healthy: 1
+  };
+
+  var ROUND_LIMIT = 60;
 
   function clampInt(v, lo, hi) {
     var n = Math.round(Number(v));
@@ -1836,76 +2333,68 @@ sequenceDiagram
   }
 
   /* (2) compute* 純函式 */
+  // policy：0 = LeastAllocated，1 = MostAllocated。
+  // arrive：0 = 小的先到，1 = 大的先到；與 policy 各自獨立，切換策略時順序不變。
   // @probe fn       computeSchedule
-  // @probe baseline {"nodes":3,"cpu":12,"mem":8,"policy":0,"web":2,"worker":1,"cache":2,"batch":1,"cordon":0}
-  // @probe sweep    {"nodes":[2,4],"cpu":[8,16],"mem":[8,16],"policy":[0,1],"web":[0,4],"worker":[0,3],"cache":[0,3],"batch":[0,2],"cordon":[1,2]}
+  // @probe baseline {"nodes":3,"cpu":12,"mem":8,"policy":0,"arrive":0,"api":3,"worker":1,"cache":1,"batch":1,"cordon":0}
+  // @probe sweep    {"nodes":[2,4],"cpu":[8,16],"mem":[8,16],"policy":[0,1],"arrive":[0,1],"api":[0,6],"worker":[0,3],"cache":[0,3],"batch":[0,2],"cordon":[1,2]}
   function computeSchedule(p) {
-    var nNodes = clampInt(p.nodes, 1, 4);
+    var nodeCount = clampInt(p.nodes, 1, 4);
     var capCpu = clampInt(p.cpu, 4, 16);
     var capMem = clampInt(p.mem, 4, 16);
     var policy = clampInt(p.policy, 0, 1);
-    var cordon = clampInt(p.cordon, 0, 15) >>> 0;
-    var counts = {};
-    var pods = [];
+    var arrive = clampInt(p.arrive, 0, 1);
+    var cordon = clampInt(p.cordon, 0, 15);
     var i;
     var k;
-    for (i = 0; i < PODS.length; i++) {
-      counts[PODS[i].key] = clampInt(p[PODS[i].key], 0, 6);
-      for (k = 0; k < counts[PODS[i].key]; k++) {
-        pods.push({
-          key: PODS[i].key,
-          cpu: PODS[i].cpu,
-          mem: PODS[i].mem,
-          seq: pods.length
-        });
-      }
+
+    // cpu / capCpu + mem / capMem 通分後的分子。同一輪的節點容量相同，可以直接比較整數。
+    function shareOf(cpu, mem) {
+      return cpu * capMem + mem * capCpu;
     }
 
+    var queue = [];
+    var shapes = [];
+    for (i = 0; i < PODS.length; i++) {
+      var count = clampInt(p[PODS[i].key], 0, 6);
+      if (count > 0) shapes.push(PODS[i]);
+      for (k = 0; k < count; k++) {
+        queue.push({ key: PODS[i].key, cpu: PODS[i].cpu, mem: PODS[i].mem, seq: queue.length });
+      }
+    }
+    queue.sort(function (a, b) {
+      var d = shareOf(a.cpu, a.mem) - shareOf(b.cpu, b.mem);
+      if (d !== 0) return arrive === 0 ? d : -d;
+      return a.seq - b.seq;
+    });
+
     var nodes = [];
-    for (i = 0; i < nNodes; i++) {
-      var bit = (1 << i) >>> 0;
+    for (i = 0; i < nodeCount; i++) {
       nodes.push({
         id: i,
         capCpu: capCpu,
         capMem: capMem,
         freeCpu: capCpu,
         freeMem: capMem,
-        cordoned: (cordon & bit) !== 0,
+        cordoned: (cordon & (1 << i)) !== 0,
         pods: []
       });
     }
 
-    var order = pods.slice();
-    if (policy === 0) {
-      order.sort(function (a, b) {
-        var d = (b.cpu + b.mem) - (a.cpu + a.mem);
-        if (d !== 0) return d;
-        d = b.cpu - a.cpu;
-        if (d !== 0) return d;
-        return a.seq - b.seq;
-      });
-    }
-
     var waiting = [];
-    for (i = 0; i < order.length; i++) {
-      var pod = order[i];
+    for (i = 0; i < queue.length; i++) {
+      var pod = queue[i];
       var best = -1;
-      var bestSlack = 0;
-      var ni;
-      for (ni = 0; ni < nodes.length; ni++) {
-        var node = nodes[ni];
-        if (node.cordoned) continue;
-        if (node.freeCpu < pod.cpu || node.freeMem < pod.mem) continue;
-        var slack = node.freeCpu + node.freeMem;
-        if (best === -1) {
-          best = ni;
-          bestSlack = slack;
-          continue;
-        }
-        var tighter = policy === 0 ? slack < bestSlack : slack > bestSlack;
-        if (tighter || (slack === bestSlack && ni < best)) {
-          best = ni;
-          bestSlack = slack;
+      var bestFree = 0;
+      for (k = 0; k < nodes.length; k++) {
+        var node = nodes[k];
+        // Filter：節點可排程，且 CPU 與記憶體都放得下
+        if (node.cordoned || node.freeCpu < pod.cpu || node.freeMem < pod.mem) continue;
+        // Score：比較放上去之後的剩餘比例；嚴格比較，所以同分時保留編號較小的節點
+        var freeAfter = shareOf(node.freeCpu - pod.cpu, node.freeMem - pod.mem);
+        if (best === -1 || (policy === 0 ? freeAfter > bestFree : freeAfter < bestFree)) {
+          best = k;
+          bestFree = freeAfter;
         }
       }
       if (best === -1) {
@@ -1917,316 +2406,423 @@ sequenceDiagram
       nodes[best].pods.push({ key: pod.key, cpu: pod.cpu, mem: pod.mem });
     }
 
-    var placed = 0;
     var freeCpu = 0;
     var freeMem = 0;
-    var nodesUsed = 0;
+    var holeCpu = 0;
+    var holeMem = 0;
     var heldCpu = 0;
     var heldMem = 0;
-    var fullest = 0;
-    var haveMin = false;
-    var minCpu = 0;
-    var minMem = 0;
-    for (i = 0; i < PODS.length; i++) {
-      if (!counts[PODS[i].key]) continue;
-      if (!haveMin || (PODS[i].cpu + PODS[i].mem) < (minCpu + minMem)) {
-        haveMin = true;
-        minCpu = PODS[i].cpu;
-        minMem = PODS[i].mem;
-      }
-    }
-
-    var drawn = [];
+    var nodesUsed = 0;
     for (i = 0; i < nodes.length; i++) {
       var cur = nodes[i];
-      placed += cur.pods.length;
+      cur.freePct = Math.round((cur.freeCpu / cur.capCpu + cur.freeMem / cur.capMem) * 500) / 10;
       if (cur.cordoned) {
         heldCpu += cur.capCpu;
         heldMem += cur.capMem;
-      } else {
-        freeCpu += cur.freeCpu;
-        freeMem += cur.freeMem;
-        if (cur.pods.length) nodesUsed += 1;
-        var usedCpu = cur.capCpu - cur.freeCpu;
-        if (usedCpu > fullest) fullest = usedCpu;
+        continue;
       }
-      drawn.push({
-        id: cur.id,
-        capCpu: cur.capCpu,
-        capMem: cur.capMem,
-        freeCpu: cur.freeCpu,
-        freeMem: cur.freeMem,
-        cordoned: cur.cordoned,
-        pods: cur.pods
+      freeCpu += cur.freeCpu;
+      freeMem += cur.freeMem;
+      if (cur.pods.length) nodesUsed += 1;
+      var fitsAny = false;
+      for (k = 0; k < shapes.length; k++) {
+        if (cur.freeCpu >= shapes[k].cpu && cur.freeMem >= shapes[k].mem) fitsAny = true;
+      }
+      if (!fitsAny) {
+        holeCpu += cur.freeCpu;
+        holeMem += cur.freeMem;
+      }
+    }
+
+    var pendingBy = { api: 0, worker: 0, cache: 0, batch: 0 };
+    var fragmented = 0;
+    for (i = 0; i < waiting.length; i++) {
+      pendingBy[waiting[i].key] += 1;
+      if (freeCpu >= waiting[i].cpu && freeMem >= waiting[i].mem) fragmented += 1;
+    }
+
+    return {
+      placed: queue.length - waiting.length,
+      pending: waiting.length,
+      pendingBy: pendingBy,
+      fragmented: fragmented,
+      nodesUsed: nodesUsed,
+      freeCpu: freeCpu,
+      freeMem: freeMem,
+      holeCpu: holeCpu,
+      holeMem: holeMem,
+      heldCpu: heldCpu,
+      heldMem: heldMem,
+      nodes: nodes
+    };
+  }
+
+  // 每一輪依序：舊的關閉完成、啟動中的 v2 變成 Ready → 控制器反覆增減到無法再動 → Scheduler 分配位置。
+  // 增減規則對應 Kubernetes 的 NewRSNewReplicas 與 scaleDownOldReplicaSetsForRollingUpdate；模型裡的 v1 一律健康。
+  // @probe fn       computeRollout
+  // @probe baseline {"replicas":3,"surge":1,"unavailable":0,"spare":2,"healthy":1}
+  // @probe sweep    {"replicas":[1,6],"surge":[0,3],"unavailable":[0,3],"spare":[0,3],"healthy":[0,1]}
+  function computeRollout(p) {
+    var want = clampInt(p.replicas, 1, 10);
+    var surge = clampInt(p.surge, 0, 10);
+    var unavailable = Math.min(clampInt(p.unavailable, 0, 10), want);
+    var slots = want + clampInt(p.spare, 0, 10);
+    var healthy = clampInt(p.healthy, 0, 1) === 1;
+    var maxTotal = want + surge;
+    var minAvailable = want - unavailable;
+
+    var old = want;
+    var closing = 0;
+    var ready = 0;
+    var starting = 0;
+    var pending = 0;
+    var rows = [];
+
+    function pushRow(up, down, bound) {
+      rows.push({
+        old: old,
+        closing: closing,
+        ready: ready,
+        starting: starting,
+        pending: pending,
+        available: old + ready,
+        occupied: old + closing + ready + starting,
+        up: up,
+        down: down,
+        bound: bound
       });
     }
 
-    var aloneFit = 0;
-    var holeCpu = 0;
-    var holeMem = 0;
-    if (waiting.length === 0 && haveMin) {
-      for (i = 0; i < nodes.length; i++) {
-        if (nodes[i].cordoned) continue;
-        var fitsMin = nodes[i].freeCpu >= minCpu && nodes[i].freeMem >= minMem;
-        if (!fitsMin) {
-          holeCpu += nodes[i].freeCpu;
-          holeMem += nodes[i].freeMem;
+    function summarize(outcome, reason) {
+      var lowest = want;
+      var peak = 0;
+      var i;
+      for (i = 0; i < rows.length; i++) {
+        if (rows[i].available < lowest) lowest = rows[i].available;
+        if (rows[i].occupied > peak) peak = rows[i].occupied;
+      }
+      return {
+        outcome: outcome,
+        reason: reason,
+        rounds: rows.length - 1,
+        lowestAvailable: lowest,
+        peakOccupied: peak,
+        overLimit: Math.max(0, peak - maxTotal),
+        maxTotal: maxTotal,
+        minAvailable: minAvailable,
+        slots: slots,
+        rows: rows
+      };
+    }
+
+    pushRow(0, 0, 0);
+    if (surge === 0 && unavailable === 0) return summarize("rejected", "bothZero");
+
+    var round;
+    for (round = 1; round <= ROUND_LIMIT; round++) {
+      var released = closing;
+      var becameReady = healthy ? starting : 0;
+      closing = 0;
+      ready += becameReady;
+      starting -= becameReady;
+
+      var up = 0;
+      var down = 0;
+      var moved = true;
+      while (moved) {
+        moved = false;
+        var newCount = ready + starting + pending;
+        var add = Math.min(maxTotal - (old + newCount), want - newCount);
+        if (add > 0) {
+          pending += add;
+          up += add;
+          moved = true;
+          continue;
+        }
+        var cut = Math.min(old, old + ready - minAvailable);
+        if (cut > 0) {
+          old -= cut;
+          closing += cut;
+          down += cut;
+          moved = true;
         }
       }
-    }
-    for (i = 0; i < waiting.length; i++) {
-      if (freeCpu >= waiting[i].cpu && freeMem >= waiting[i].mem) aloneFit += 1;
-    }
 
-    var pendingBy = { web: 0, worker: 0, cache: 0, batch: 0 };
-    for (i = 0; i < waiting.length; i++) pendingBy[waiting[i].key] += 1;
+      var freeSlots = Math.max(0, slots - old - closing - ready - starting);
+      var bound = Math.min(pending, freeSlots);
+      pending -= bound;
+      starting += bound;
 
-    return {
-      placed: placed,
-      pending: waiting.length,
-      pendingBy: pendingBy,
-      freeCpu: freeCpu,
-      freeMem: freeMem,
-      nodesUsed: nodesUsed,
-      heldCpu: heldCpu,
-      heldMem: heldMem,
-      fullest: fullest,
-      aloneFit: aloneFit,
-      holeCpu: holeCpu,
-      holeMem: holeMem,
-      nodes: drawn
-    };
+      if (released + becameReady + up + down + bound === 0) {
+        if (pending > 0 && starting > 0) return summarize("stuck", "both");
+        return summarize("stuck", pending > 0 ? "capacity" : "notReady");
+      }
+      pushRow(up, down, bound);
+      if (old === 0 && ready === want) return summarize("done", "none");
+    }
+    return summarize("stuck", "roundLimit");
   }
 
   /* (3) DOM 參照與畫面常數 */
   var FILL = {
-    web: "#3f6188",
+    api: "#3f6188",
     worker: "#4d7d68",
     cache: "#a3743e",
     batch: "#6b7078"
   };
 
-  var state = {
-    nodes: BASE.nodes,
-    cpu: BASE.cpu,
-    mem: BASE.mem,
-    policy: BASE.policy,
-    web: BASE.web,
-    worker: BASE.worker,
-    cache: BASE.cache,
-    batch: BASE.batch,
-    cordon: BASE.cordon
+  var OUTCOME_TEXT = { done: "完成", stuck: "卡住", rejected: "設定無效" };
+
+  var PACK_INPUTS = {
+    nodes: "orch-nodes",
+    cpu: "orch-cpu",
+    mem: "orch-mem",
+    api: "orch-api",
+    worker: "orch-worker",
+    cache: "orch-cache",
+    batch: "orch-batch"
   };
 
+  var ROLL_INPUTS = {
+    replicas: "orch-rep",
+    surge: "orch-surge",
+    unavailable: "orch-unavail",
+    spare: "orch-spare"
+  };
+
+  var packRoot = document.getElementById("demo-orch-pack");
+  var rollRoot = document.getElementById("demo-orch-roll");
+  var yard = document.getElementById("orch-yard");
+  var roundList = document.getElementById("orch-rounds");
+
+  var pack = Object.assign({}, PACK_BASE);
+  var roll = Object.assign({}, ROLL_BASE);
+
   /* (4) render — 只把 compute 的結果畫出來 */
+  function setText(id, text) {
+    document.getElementById(id).textContent = text;
+  }
+
   function fmtCpu(units) {
-    var v = units / 4;
-    return (Math.round(v * 100) / 100) + " vCPU";
+    return units / 4 + " vCPU";
   }
 
   function fmtMem(units) {
-    var v = units / 2;
-    return (Math.round(v * 100) / 100) + " GiB";
+    return units / 2 + " GiB";
   }
 
-  function setText(id, text) {
-    var el = document.getElementById(id);
-    if (el) el.textContent = text;
+  function paintPressed(root, attr, value) {
+    root.querySelectorAll("[" + attr + "]").forEach(function (btn) {
+      btn.setAttribute("aria-pressed", Number(btn.getAttribute(attr)) === value ? "true" : "false");
+    });
   }
 
-  function pendingPhrase(by) {
-    var keys = ["web", "worker", "cache", "batch"];
-    var parts = [];
-    var i;
-    for (i = 0; i < keys.length; i++) {
-      if (by[keys[i]]) parts.push(keys[i] + " ×" + by[keys[i]]);
-    }
-    return parts.join("、");
-  }
-
-  function describe(r) {
-    if (r.placed + r.pending === 0) {
-      return "沒有 Pod 要排。加上任一形狀後，Binpack 與 Spread 會把同一批 request 放進不同節點。";
-    }
-    var msg = "已放置 " + r.placed + " 個";
+  function describeSchedule(r) {
+    if (r.placed + r.pending === 0) return "目前沒有 Pod。請先增加任一種 Pod 的數量。";
+    var msg = "已放置 " + r.placed + " 個 Pod";
     if (r.pending > 0) {
-      msg += "，Pending " + r.pending + " 個（" + pendingPhrase(r.pendingBy) + "）";
+      var names = PODS.filter(function (t) { return r.pendingBy[t.key] > 0; })
+        .map(function (t) { return t.name + " ×" + r.pendingBy[t.key]; });
+      msg += "，另有 " + r.pending + " 個 Pending（" + names.join("、") + "）";
     } else {
       msg += "，沒有 Pending";
     }
-    msg += "。可排程節點剩餘 " + fmtCpu(r.freeCpu) + " 與 " + fmtMem(r.freeMem) + "。";
-    if (r.aloneFit > 0) {
-      msg += r.aloneFit + " 個 Pending 單看自己的 request 沒有超過這份剩餘，但沒有節點同時容得下 CPU 與記憶體。";
+    msg += "。可排程的節點合計剩下 " + fmtCpu(r.freeCpu) + "／" + fmtMem(r.freeMem) + "。";
+    if (r.fragmented > 0) {
+      msg += "逐一判斷時，有 " + r.fragmented + " 個 Pending Pod 的 request 沒有超過剩餘總量，但沒有一台節點同時有足夠的 CPU 與記憶體，這就是碎片。";
     } else if (r.pending > 0) {
-      msg += "這些 Pending 的 request 已經大於叢集剩餘，不是只差形狀。";
+      msg += "每個 Pending Pod 都至少有一項 request 超過剩餘總量，所以問題不只是碎片。";
     } else if (r.holeCpu > 0 || r.holeMem > 0) {
-      msg += "全部放完後，還有 " + fmtCpu(r.holeCpu) + "／" + fmtMem(r.holeMem) + " 組不成這批裡最小 Pod 的空洞。";
-    } else if (r.freeCpu > 0 || r.freeMem > 0) {
-      msg += "剩餘空間還放得下另一個這批裡最小的 Pod。";
+      msg += "其中 " + fmtCpu(r.holeCpu) + "／" + fmtMem(r.holeMem) + " 分散在放不下任何一種現有 Pod 的節點上。";
     }
     if (r.heldCpu > 0) {
-      msg += " 不可排程的節點凍結 " + fmtCpu(r.heldCpu) + "／" + fmtMem(r.heldMem) + "。";
+      msg += "停止排程的節點另有 " + fmtCpu(r.heldCpu) + "／" + fmtMem(r.heldMem) + "，沒有計入剩餘容量。";
     }
     return msg;
   }
 
-  function barRects(x, y, w, h, cap, pods, dim, cordoned) {
-    var html = '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="4" fill="#fafaf9" stroke="#dedcd8"></rect>';
-    if (cordoned) {
-      html += '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="4" fill="#f6f0e7"></rect>';
-      return html;
-    }
+  function barSvg(x, y, w, h, node, dim) {
+    var cap = dim === "cpu" ? node.capCpu : node.capMem;
+    var html = '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="4" fill="' +
+      (node.cordoned ? "#f6f0e7" : "#fafaf9") + '" stroke="#dedcd8"></rect>';
     var cursor = x;
-    var i;
-    for (i = 0; i < pods.length; i++) {
-      var pw = (pods[i][dim] / cap) * w;
-      html += '<rect x="' + cursor + '" y="' + y + '" width="' + pw + '" height="' + h + '" fill="' + FILL[pods[i].key] + '"></rect>';
-      if (pw >= 44) {
-        html += '<text x="' + (cursor + 6) + '" y="' + (y + 15) + '" fill="#ffffff" font-size="11">' + pods[i].key + "</text>";
-      }
+    node.pods.forEach(function (pod) {
+      var pw = (pod[dim] / cap) * w;
+      html += '<rect x="' + cursor + '" y="' + y + '" width="' + pw + '" height="' + h +
+        '" fill="' + FILL[pod.key] + '" stroke="#ffffff"></rect>';
       cursor += pw;
-    }
+    });
     return html;
   }
 
   function paintYard(r) {
-    var svg = document.getElementById("orch-yard");
     var rowH = 100;
     var height = 12 + r.nodes.length * rowH;
-    svg.setAttribute("viewBox", "0 0 720 " + height);
-    var parts = ['<title>節點上的 CPU 與記憶體佔用</title>'];
-    parts.push('<rect x="0" y="0" width="720" height="' + height + '" fill="#ffffff"></rect>');
-    var i;
-    for (i = 0; i < r.nodes.length; i++) {
-      var node = r.nodes[i];
+    var parts = ["<title>各節點的 CPU 與記憶體分配</title>"];
+    r.nodes.forEach(function (node, i) {
       var y = 8 + i * rowH;
-      var remainCpu = node.cordoned ? "不排程" : ("剩 " + fmtCpu(node.freeCpu));
-      var remainMem = node.cordoned ? "容量仍在" : ("剩 " + fmtMem(node.freeMem));
       parts.push('<g data-node="' + node.id + '">');
-      parts.push('<rect x="0" y="' + y + '" width="720" height="92" rx="8" fill="#ffffff" stroke="#ecebe8"></rect>');
-      parts.push('<text x="12" y="' + (y + 28) + '" fill="#262a2f" font-size="13">n' + (node.id + 1) + "</text>");
-      parts.push('<text x="12" y="' + (y + 48) + '" fill="#6b7078" font-size="11">CPU</text>');
-      parts.push('<text x="12" y="' + (y + 74) + '" fill="#6b7078" font-size="11">MEM</text>');
-      parts.push(barRects(78, y + 16, 500, 20, node.capCpu, node.pods, "cpu", node.cordoned));
-      parts.push(barRects(78, y + 58, 500, 20, node.capMem, node.pods, "mem", node.cordoned));
-      parts.push('<text x="588" y="' + (y + 30) + '" fill="#6b7078" font-size="11">' + remainCpu + "</text>");
-      parts.push('<text x="588" y="' + (y + 72) + '" fill="#6b7078" font-size="11">' + remainMem + "</text>");
+      parts.push('<rect x="1" y="' + y + '" width="718" height="92" rx="8" fill="#ffffff" stroke="#ecebe8"></rect>');
+      parts.push('<text x="12" y="' + (y + 22) + '" fill="#262a2f" font-size="13">n' + (node.id + 1) + "</text>");
+      parts.push('<text x="12" y="' + (y + 46) + '" fill="#6b7078" font-size="11">CPU</text>');
+      parts.push('<text x="12" y="' + (y + 78) + '" fill="#6b7078" font-size="11">記憶體</text>');
+      parts.push(barSvg(78, y + 30, 500, 20, node, "cpu"));
+      parts.push(barSvg(78, y + 62, 500, 20, node, "mem"));
+      parts.push('<text x="78" y="' + (y + 22) + '" fill="#6b7078" font-size="11">' +
+        (node.cordoned ? "停止排程" : "平均剩餘 " + node.freePct + "%") + "</text>");
+      if (!node.cordoned) {
+        parts.push('<text x="588" y="' + (y + 45) + '" fill="#6b7078" font-size="11">剩 ' + fmtCpu(node.freeCpu) + "</text>");
+        parts.push('<text x="588" y="' + (y + 77) + '" fill="#6b7078" font-size="11">剩 ' + fmtMem(node.freeMem) + "</text>");
+      }
       parts.push("</g>");
+    });
+    yard.setAttribute("viewBox", "0 0 720 " + height);
+    yard.innerHTML = parts.join("");
+  }
+
+  function renderPack() {
+    var r = computeSchedule(pack);
+    Object.keys(PACK_INPUTS).forEach(function (key) {
+      document.getElementById(PACK_INPUTS[key]).value = String(pack[key]);
+    });
+    setText("orch-nodes-out", pack.nodes + " 台");
+    setText("orch-cpu-out", fmtCpu(pack.cpu));
+    setText("orch-mem-out", fmtMem(pack.mem));
+    setText("orch-api-out", "×" + pack.api);
+    setText("orch-worker-out", "×" + pack.worker);
+    setText("orch-cache-out", "×" + pack.cache);
+    setText("orch-batch-out", "×" + pack.batch);
+    paintPressed(packRoot, "data-policy", pack.policy);
+    paintPressed(packRoot, "data-arrive", pack.arrive);
+    paintYard(r);
+    setText("orch-placed", String(r.placed));
+    setText("orch-pending", String(r.pending));
+    setText("orch-alone", String(r.fragmented));
+    setText("orch-used", String(r.nodesUsed));
+    setText("orch-note", describeSchedule(r));
+  }
+
+  function cellsHtml(cls, count, label) {
+    var html = "";
+    var i;
+    for (i = 0; i < count; i++) html += '<i class="orch-cell ' + cls + '" title="' + label + '"></i>';
+    return html;
+  }
+
+  function describeRound(row, index) {
+    if (index === 0) return "更新前";
+    var parts = [];
+    if (row.up) parts.push("新增 v2 ×" + row.up);
+    if (row.down) parts.push("關閉 v1 ×" + row.down);
+    if (row.bound) parts.push("開始啟動 v2 ×" + row.bound);
+    if (!parts.length) parts.push(row.old === 0 && row.pending + row.starting === 0 ? "v2 全部可用" : "等待狀態更新");
+    return parts.join("、");
+  }
+
+  function describeRollout(r) {
+    var last = r.rows[r.rows.length - 1];
+    if (r.outcome === "rejected") {
+      return "maxSurge 與 maxUnavailable 不能同時為 0，否則既不能增加 Pod，也不能減少可用的 Pod。API Server 會拒絕這個設定。";
     }
-    svg.innerHTML = parts.join("");
+    if (r.outcome === "done") {
+      var msg = "共 " + r.rounds + " 輪完成，最低有 " + r.lowestAvailable + " 份可用，最多同時佔用 " + r.peakOccupied + " 個位置。";
+      if (r.overLimit > 0) {
+        msg += "這比 replicas + maxSurge（" + r.maxTotal + "）多 " + r.overLimit + " 個，因為關閉中的 Pod 不計入 maxSurge，但仍佔用位置。";
+      }
+      return msg;
+    }
+    if (r.reason === "roundLimit") return "已達模擬上限，尚未完成更新。";
+    var head = "更新停在第 " + r.rounds + " 輪，目前有 " + last.available + " 份可用（下限是 " + r.minAvailable + " 份）。";
+    var why = "";
+    if (r.reason !== "notReady") {
+      why += "還有 " + last.pending + " 份 v2 在 Pending，但 " + r.slots + " 個位置都已用完。";
+    }
+    if (r.reason !== "capacity") {
+      why += "有 " + last.starting + " 份 v2 一直沒有 Ready，" +
+        (last.old > 0 ? "因此控制器不會再關閉 v1。" : "但 v1 已經全部關閉，所以沒有可用的 Pod。");
+    }
+    return head + why + "超過 progressDeadlineSeconds 後，Deployment 會回報失敗，但不會自動回滾。";
   }
 
-  function paintLabels() {
-    setText("orch-nodes-out", state.nodes + " 台");
-    setText("orch-cpu-out", fmtCpu(state.cpu));
-    setText("orch-mem-out", fmtMem(state.mem));
-    setText("orch-web-out", "×" + state.web);
-    setText("orch-worker-out", "×" + state.worker);
-    setText("orch-cache-out", "×" + state.cache);
-    setText("orch-batch-out", "×" + state.batch);
-  }
-
-  function render() {
-    var result = computeSchedule(state);
-    paintLabels();
-    paintYard(result);
-    setText("orch-placed", String(result.placed));
-    setText("orch-pending", String(result.pending));
-    setText("orch-alone", String(result.aloneFit));
-    setText("orch-used", String(result.nodesUsed));
-    setText("orch-note", describe(result));
+  function renderRoll() {
+    var r = computeRollout(roll);
+    Object.keys(ROLL_INPUTS).forEach(function (key) {
+      document.getElementById(ROLL_INPUTS[key]).value = String(roll[key]);
+    });
+    setText("orch-rep-out", String(roll.replicas));
+    setText("orch-surge-out", String(roll.surge));
+    setText("orch-unavail-out", String(roll.unavailable));
+    setText("orch-spare-out", String(roll.spare));
+    paintPressed(rollRoot, "data-healthy", roll.healthy);
+    roundList.innerHTML = r.rows.map(function (row, i) {
+      return '<div class="orch-round"><span class="rk">' + (i === 0 ? "開始" : "第 " + i + " 輪") + "</span>" +
+        '<span class="cells">' +
+        cellsHtml("orch-old", row.old, "v1 可用") +
+        cellsHtml("orch-closing", row.closing, "v1 關閉中") +
+        cellsHtml("orch-ready", row.ready, "v2 可用") +
+        cellsHtml("orch-starting", row.starting, "v2 未 Ready") +
+        cellsHtml("orch-waiting", row.pending, "v2 Pending") +
+        '</span><span class="av">可用 ' + row.available + '</span><span class="act">' + describeRound(row, i) + "</span></div>";
+    }).join("");
+    setText("orch-roll-result", OUTCOME_TEXT[r.outcome]);
+    setText("orch-roll-count", String(r.rounds));
+    setText("orch-roll-min", String(r.lowestAvailable));
+    setText("orch-roll-peak", String(r.peakOccupied));
+    setText("orch-roll-note", describeRollout(r));
   }
 
   /* (5) 事件綁定 */
-  function pullSliders() {
-    state.nodes = Number(document.getElementById("orch-nodes").value);
-    state.cpu = Number(document.getElementById("orch-cpu").value);
-    state.mem = Number(document.getElementById("orch-mem").value);
-    state.web = Number(document.getElementById("orch-web").value);
-    state.worker = Number(document.getElementById("orch-worker").value);
-    state.cache = Number(document.getElementById("orch-cache").value);
-    state.batch = Number(document.getElementById("orch-batch").value);
-    var bits = ((1 << state.nodes) - 1) >>> 0;
-    state.cordon = (state.cordon & bits) >>> 0;
-  }
-
-  function pushSliders() {
-    document.getElementById("orch-nodes").value = String(state.nodes);
-    document.getElementById("orch-cpu").value = String(state.cpu);
-    document.getElementById("orch-mem").value = String(state.mem);
-    document.getElementById("orch-web").value = String(state.web);
-    document.getElementById("orch-worker").value = String(state.worker);
-    document.getElementById("orch-cache").value = String(state.cache);
-    document.getElementById("orch-batch").value = String(state.batch);
-  }
-
-  function setPolicyPressed() {
-    var buttons = document.querySelectorAll("#demo-orch-pack .seg button");
-    var i;
-    for (i = 0; i < buttons.length; i++) {
-      var on = Number(buttons[i].getAttribute("data-policy")) === state.policy;
-      buttons[i].setAttribute("aria-pressed", on ? "true" : "false");
-    }
-  }
-
-  function bindRange(id) {
-    document.getElementById(id).addEventListener("input", function () {
-      pullSliders();
-      render();
+  Object.keys(PACK_INPUTS).forEach(function (key) {
+    document.getElementById(PACK_INPUTS[key]).addEventListener("input", function (ev) {
+      pack[key] = Number(ev.target.value);
+      // 減少節點時，一併清掉已不存在的節點的停止排程標記
+      pack.cordon = pack.cordon & ((1 << pack.nodes) - 1);
+      renderPack();
     });
-  }
+  });
 
-  bindRange("orch-nodes");
-  bindRange("orch-cpu");
-  bindRange("orch-mem");
-  bindRange("orch-web");
-  bindRange("orch-worker");
-  bindRange("orch-cache");
-  bindRange("orch-batch");
+  packRoot.addEventListener("click", function (ev) {
+    var btn = ev.target.closest("button");
+    if (!btn) return;
+    if (btn.hasAttribute("data-policy")) pack.policy = Number(btn.getAttribute("data-policy"));
+    else if (btn.hasAttribute("data-arrive")) pack.arrive = Number(btn.getAttribute("data-arrive"));
+    else return;
+    renderPack();
+  });
 
-  var policyButtons = document.querySelectorAll("#demo-orch-pack .seg button");
-  var pi;
-  for (pi = 0; pi < policyButtons.length; pi++) {
-    policyButtons[pi].addEventListener("click", function (ev) {
-      state.policy = Number(ev.currentTarget.getAttribute("data-policy"));
-      setPolicyPressed();
-      render();
-    });
-  }
-
-  document.getElementById("orch-yard").addEventListener("click", function (ev) {
-    var t = ev.target;
-    while (t && t !== this) {
-      if (t.getAttribute && t.getAttribute("data-node") !== null) {
-        var id = Number(t.getAttribute("data-node"));
-        var bit = (1 << id) >>> 0;
-        state.cordon = (state.cordon ^ bit) >>> 0;
-        render();
-        return;
-      }
-      t = t.parentNode;
-    }
+  yard.addEventListener("click", function (ev) {
+    var group = ev.target.closest("[data-node]");
+    if (!group) return;
+    pack.cordon = pack.cordon ^ (1 << Number(group.getAttribute("data-node")));
+    renderPack();
   });
 
   document.getElementById("orch-reset").addEventListener("click", function () {
-    state = {
-      nodes: BASE.nodes,
-      cpu: BASE.cpu,
-      mem: BASE.mem,
-      policy: BASE.policy,
-      web: BASE.web,
-      worker: BASE.worker,
-      cache: BASE.cache,
-      batch: BASE.batch,
-      cordon: BASE.cordon
-    };
-    pushSliders();
-    setPolicyPressed();
-    render();
+    pack = Object.assign({}, PACK_BASE);
+    renderPack();
   });
 
-  setPolicyPressed();
-  render();
+  Object.keys(ROLL_INPUTS).forEach(function (key) {
+    document.getElementById(ROLL_INPUTS[key]).addEventListener("input", function (ev) {
+      roll[key] = Number(ev.target.value);
+      renderRoll();
+    });
+  });
+
+  rollRoot.addEventListener("click", function (ev) {
+    var btn = ev.target.closest("[data-healthy]");
+    if (!btn) return;
+    roll.healthy = Number(btn.getAttribute("data-healthy"));
+    renderRoll();
+  });
+
+  document.getElementById("orch-roll-reset").addEventListener("click", function () {
+    roll = Object.assign({}, ROLL_BASE);
+    renderRoll();
+  });
+
+  renderPack();
+  renderRoll();
 })();
 </script>
 
