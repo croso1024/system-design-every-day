@@ -1,0 +1,1003 @@
+<script>
+(function () {
+  "use strict";
+
+  /* (1) 常數與參數表 */
+  var INITIAL_SHADOW_STATE = {
+    reportInterval: 60,
+    logLevel: "warn",
+    debugMode: true
+  };
+
+  var PLATFORM_QUOTAS = {
+    aws: { label: "AWS Classic Shadow 文件配額 (8,192 B)", bytes: 8192 },
+    azure: { label: "Azure Device Twin desired 配額 (32,768 B)", bytes: 32768 }
+  };
+
+  var REGION_ENDPOINTS = {
+    "us-east": "mqtt.us-east-1.iot.example",
+    "eu-central": "mqtt.eu-central-1.iot.example",
+    "ap-northeast": "mqtt.ap-northeast-1.iot.example"
+  };
+
+  var DEVICE_REPORTED_BASELINE = {
+    reportIntervalSec: 60,
+    logLevel: "warn",
+    ingestEndpoint: "mqtt.us-east-1.iot.example",
+    tlsMinVersion: "1.2",
+    batchMax: 50,
+    ruleCount: 0
+  };
+
+  var LOG_CYCLE = ["info", "debug", "error", "warn"];
+  var RULE_ENTRY_BYTES = 54;
+
+  /* (2) compute* 純函式 */
+  function cloneShallow(obj) {
+    var out = {};
+    var keys = Object.keys(obj);
+    for (var i = 0; i < keys.length; i += 1) {
+      out[keys[i]] = obj[keys[i]];
+    }
+    return out;
+  }
+
+  function mergePatch(target, patch) {
+    var next = cloneShallow(target);
+    var keys = Object.keys(patch);
+    for (var i = 0; i < keys.length; i += 1) {
+      var k = keys[i];
+      if (patch[k] === null) {
+        delete next[k];
+      } else {
+        next[k] = patch[k];
+      }
+    }
+    return next;
+  }
+
+  function diffDelta(desired, reported) {
+    var delta = {};
+    var keys = Object.keys(desired);
+    for (var i = 0; i < keys.length; i += 1) {
+      var k = keys[i];
+      if (!Object.prototype.hasOwnProperty.call(reported, k) || desired[k] !== reported[k]) {
+        delta[k] = desired[k];
+      }
+    }
+    return delta;
+  }
+
+  function buildEventQueue(p) {
+    var targetInt = Number.isFinite(Number(p.targetInterval)) ? Number(p.targetInterval) : 15;
+    var midInt = targetInt >= 35 ? Math.max(10, targetInt - 15) : Math.min(60, targetInt + 15);
+    var queue = [
+      { kind: "init", title: "初始收斂", sub: "v=1" }
+    ];
+    if (p.offlineWindow) {
+      queue.push({ kind: "disconnect", title: "裝置斷線", sub: "進入離線" });
+    }
+    queue.push({
+      kind: "cloud_update",
+      title: "雲端寫入 #1",
+      sub: "interval=" + midInt,
+      patch: { reportInterval: midInt },
+      expectedVer: 1,
+      writer: "排程服務"
+    });
+    queue.push({
+      kind: "cloud_update",
+      title: "雲端寫入 #2",
+      sub: "interval=" + targetInt,
+      patch: { reportInterval: targetInt },
+      expectedVer: 2,
+      writer: "維運平台"
+    });
+    if (p.injectStale) {
+      queue.push({
+        kind: "stale_write",
+        title: "過期並發寫入",
+        sub: "帶舊版 v=1",
+        patch: { reportInterval: 45, logLevel: "info" },
+        expectedVer: 1,
+        writer: "延遲排程"
+      });
+    }
+    if (p.offlineWindow) {
+      queue.push({ kind: "reconnect", title: "裝置重連", sub: "訂閱後 /get" });
+    }
+    queue.push({ kind: "device_report", title: "裝置套用回報", sub: "回寫 reported" });
+
+    var extras = Array.isArray(p.extraEvents) ? p.extraEvents : [];
+    for (var i = 0; i < extras.length; i += 1) {
+      var ex = extras[i];
+      if (!ex || !ex.kind) continue;
+      if (ex.kind === "cloud_log") {
+        var nextLog = LOG_CYCLE[(ex.seq || 0) % LOG_CYCLE.length];
+        queue.push({
+          kind: "cloud_live",
+          title: "自訂雲端更新",
+          sub: "log=" + nextLog,
+          patch: { logLevel: nextLog },
+          writer: "手動操作"
+        });
+      } else if (ex.kind === "stale_write") {
+        queue.push({
+          kind: "stale_write",
+          title: "自訂過期寫入",
+          sub: "帶舊版 v=1",
+          patch: { reportInterval: 55, logLevel: "warn" },
+          expectedVer: 1,
+          writer: "舊版客戶端"
+        });
+      } else if (ex.kind === "device_report") {
+        queue.push({ kind: "device_report", title: "自訂裝置回報", sub: "同步 reported" });
+      } else if (ex.kind === "toggle_conn") {
+        queue.push({ kind: "toggle_conn", title: "切換連線狀態", sub: "斷線/重連" });
+      } else if (ex.kind === "clear_debug") {
+        queue.push({
+          kind: "cloud_live",
+          title: "清除 debug 鍵",
+          sub: "debug=null",
+          patch: { debugMode: null },
+          writer: "清理任務"
+        });
+      }
+    }
+    return queue;
+  }
+
+  // @probe fn       computeShadowTimeline
+  // @probe baseline {"optimisticLock":true,"offlineWindow":true,"injectStale":true,"targetInterval":15,"step":6}
+  // @probe sweep    {"optimisticLock":[true,false],"offlineWindow":[true,false],"injectStale":[true,false],"targetInterval":[10,60],"step":[0,3,6]}
+  function computeShadowTimeline(p) {
+    var queue = buildEventQueue(p);
+    var totalEvents = queue.length;
+    var rawStep = Number.isFinite(Number(p.step)) ? Math.floor(Number(p.step)) : 0;
+    var curIdx = Math.max(0, Math.min(totalEvents - 1, rawStep));
+
+    var desired = cloneShallow(INITIAL_SHADOW_STATE);
+    var reported = cloneShallow(INITIAL_SHADOW_STATE);
+    var version = 1;
+    var lastAppliedVersion = 1;
+    var online = true;
+    var rejectedCount = 0;
+    var lostUpdateCount = 0;
+    var coalescedCount = 0;
+    var offlinePending = 0;
+    var changedKeys = [];
+    var currentTone = "idle";
+    var currentSummary = "";
+    var timeline = [];
+
+    for (var i = 0; i < totalEvents; i += 1) {
+      var ev = queue[i];
+      var isExecuted = i <= curIdx;
+      var tone = "idle";
+      var tag = "待執行";
+      var summary = "";
+      var stepChanged = [];
+
+      if (isExecuted) {
+        if (ev.kind === "init") {
+          tone = "ok";
+          tag = "v1 收斂";
+          summary = "初始狀態：desired 與 reported 完全對齊（v1），delta 為空，裝置在線待命。";
+        } else if (ev.kind === "disconnect") {
+          online = false;
+          offlinePending = 0;
+          tone = "bad";
+          tag = "離線";
+          summary = "裝置進入訊號盲區離線；雲端仍可持續寫入 Shadow，但即時 delta 推播無法送達。";
+        } else if (ev.kind === "reconnect") {
+          online = true;
+          var dNow = diffDelta(desired, reported);
+          var dKeys = Object.keys(dNow);
+          offlinePending = 0;
+          tone = dKeys.length ? "wait" : "ok";
+          tag = dKeys.length ? "拉取 " + dKeys.length + " 鍵" : "無差異";
+          summary = dKeys.length
+            ? "裝置重連：先訂閱 /update/delta 再發 /get，取得 v" + version + " 合併後的 " + dKeys.length + " 個差異欄位（" + dKeys.join(", ") + "）。"
+            : "裝置重連並發 /get 檢查 v" + version + "，desired 與 reported 已一致，無需套用。";
+        } else if (ev.kind === "toggle_conn") {
+          online = !online;
+          if (!online) {
+            offlinePending = 0;
+            tone = "bad";
+            tag = "離線";
+            summary = "裝置切換為離線；後續雲端寫入將在 Shadow 原地合併等待重連。";
+          } else {
+            offlinePending = 0;
+            var dRe = Object.keys(diffDelta(desired, reported));
+            tone = dRe.length ? "wait" : "ok";
+            tag = "重連";
+            summary = "裝置恢復在線並拉取 v" + version + "，目前待收斂 Delta 共 " + dRe.length + " 鍵。";
+          }
+        } else if (ev.kind === "cloud_update" || ev.kind === "cloud_live" || ev.kind === "stale_write") {
+          var isStale = ev.kind === "stale_write" && ev.expectedVer !== version;
+          if (isStale) {
+            if (p.optimisticLock) {
+              rejectedCount += 1;
+              tone = "ok";
+              tag = "409 攔截";
+              summary = "保護生效：" + ev.writer + " 帶著過期 expectedVersion=v" + ev.expectedVer + "（當前 v" + version + "）嘗試寫入，被樂觀鎖以 409 Conflict 擋下，desired 未遭汙染。";
+            } else {
+              desired = mergePatch(desired, ev.patch);
+              version += 1;
+              lostUpdateCount += 1;
+              stepChanged = Object.keys(ev.patch);
+              if (!online) {
+                offlinePending += 1;
+                if (offlinePending >= 2) coalescedCount += 1;
+              }
+              tone = "bad";
+              tag = "覆蓋事故";
+              summary = "靜默遺失更新：未啟用樂觀鎖，" + ev.writer + " 以過期快照覆蓋 desired（v" + version + "），先前的較新設定已被蓋掉！";
+            }
+          } else {
+            desired = mergePatch(desired, ev.patch);
+            version += 1;
+            stepChanged = Object.keys(ev.patch);
+            if (!online) {
+              offlinePending += 1;
+              if (offlinePending >= 2) coalescedCount += 1;
+              tone = "lock";
+              tag = offlinePending >= 2 ? "合併 v" + version : "暫存 v" + version;
+              summary = ev.writer + " 更新 desired（v" + version + "，欄位 " + stepChanged.join(", ") + "）；裝置離線中，變更留在雲端" + (offlinePending >= 2 ? "並自動與前次未送達更新合併。" : "等待重連拉取。");
+            } else {
+              tone = "wait";
+              tag = "寫入 v" + version;
+              summary = ev.writer + " 以正確版本提交 desired（v" + version + "，欄位 " + stepChanged.join(", ") + "），Shadow Service 立即推播新 delta 給在線裝置。";
+            }
+          }
+        } else if (ev.kind === "device_report") {
+          if (!online) {
+            tone = "bad";
+            tag = "離線失敗";
+            summary = "裝置目前離線，無法送出 reported 回報；請先讓裝置重連再同步。";
+          } else {
+            var curD = diffDelta(desired, reported);
+            var curDKeys = Object.keys(curD);
+            if (curDKeys.length === 0) {
+              tone = "ok";
+              tag = "已收斂";
+              summary = "裝置檢查 delta 為空，無新設定需套用，系統維持收斂（v" + version + "）。";
+            } else {
+              reported = mergePatch(reported, curD);
+              lastAppliedVersion = version;
+              version += 1;
+              stepChanged = curDKeys;
+              tone = "ok";
+              tag = "收斂 v" + version;
+              summary = "裝置套用 " + curDKeys.length + " 個欄位（" + curDKeys.join(", ") + "）、持久化 lastAppliedVersion=" + lastAppliedVersion + " 並回寫 reported；Shadow 遞增至 v" + version + " 且 delta 清空。";
+            }
+          }
+        }
+
+        if (i === curIdx) {
+          changedKeys = stepChanged;
+          currentTone = tone;
+          currentSummary = summary;
+        }
+      }
+
+      timeline.push({
+        index: i,
+        title: ev.title,
+        sub: ev.sub,
+        tag: tag,
+        tone: tone,
+        executed: isExecuted,
+        isCurrent: i === curIdx
+      });
+    }
+
+    var finalDelta = diffDelta(desired, reported);
+    var finalDeltaKeys = Object.keys(finalDelta);
+
+    return {
+      version: version,
+      lastAppliedVersion: lastAppliedVersion,
+      online: online,
+      desired: desired,
+      reported: reported,
+      delta: finalDelta,
+      deltaCount: finalDeltaKeys.length,
+      converged: finalDeltaKeys.length === 0,
+      rejectedCount: rejectedCount,
+      lostUpdateCount: lostUpdateCount,
+      coalescedCount: coalescedCount,
+      totalEvents: totalEvents,
+      changedKeys: changedKeys,
+      currentTone: currentTone,
+      currentSummary: currentSummary,
+      timeline: timeline
+    };
+  }
+
+  // @probe fn       computeLayeredConfig
+  // @probe baseline {"platform":"aws","baseInterval":60,"baseLog":"warn","regEndpoint":"eu-central","regTlsPin":true,"grpInterval":"15","grpBatch":80,"devLog":"debug","devTls":"1.2","devRules":10}
+  // @probe sweep    {"platform":["aws","azure"],"baseInterval":[10,120],"baseLog":["warn","debug"],"regEndpoint":["us-east","ap-northeast"],"regTlsPin":[true,false],"grpInterval":["inherit","5"],"grpBatch":[10,200],"devLog":["inherit","error"],"devTls":["inherit","1.2"],"devRules":[0,180]}
+  function computeLayeredConfig(p) {
+    var quota = PLATFORM_QUOTAS[p.platform] || PLATFORM_QUOTAS.aws;
+    var baseInt = Number.isFinite(Number(p.baseInterval)) ? Number(p.baseInterval) : 60;
+    var baseLog = p.baseLog || "warn";
+    var regEpKey = p.regEndpoint || "eu-central";
+    var regEpVal = REGION_ENDPOINTS[regEpKey] || REGION_ENDPOINTS["eu-central"];
+    var regPin = Boolean(p.regTlsPin);
+    var grpBatch = Number.isFinite(Number(p.grpBatch)) ? Number(p.grpBatch) : 80;
+    var devRules = Number.isFinite(Number(p.devRules)) ? Math.max(0, Math.floor(Number(p.devRules))) : 0;
+
+    var rows = [];
+    var shadowedOrBlocked = 0;
+    var policyBlocked = 0;
+
+    /* 1. reportIntervalSec: Base -> Group */
+    var effInt = baseInt;
+    var intSrc = "Base";
+    var intClass = "l-base";
+    var intNote = "沿用 Base 預設值";
+    if (p.grpInterval && p.grpInterval !== "inherit") {
+      var gInt = Number(p.grpInterval);
+      effInt = gInt;
+      intSrc = "Group";
+      intClass = "l-group";
+      if (gInt === baseInt) {
+        intNote = "Group 設 " + gInt + "s，與 Base (" + baseInt + "s) 相同（冗餘覆寫）";
+      } else {
+        shadowedOrBlocked += 1;
+        intNote = "Group 覆寫 Base (" + baseInt + "s → " + gInt + "s)";
+      }
+    }
+    rows.push({
+      key: "reportIntervalSec",
+      value: effInt,
+      source: intSrc,
+      srcClass: intClass,
+      note: intNote,
+      isDelta: effInt !== DEVICE_REPORTED_BASELINE.reportIntervalSec
+    });
+
+    /* 2. logLevel: Base -> Device */
+    var effLog = baseLog;
+    var logSrc = "Base";
+    var logClass = "l-base";
+    var logNote = "沿用 Base 預設值";
+    if (p.devLog && p.devLog !== "inherit") {
+      effLog = p.devLog;
+      logSrc = "Device";
+      logClass = "l-device";
+      if (p.devLog === baseLog) {
+        logNote = "Device 設 " + p.devLog + "，與 Base 相同（冗餘覆寫）";
+      } else {
+        shadowedOrBlocked += 1;
+        logNote = "Device 覆寫 Base (" + baseLog + " → " + p.devLog + ")";
+      }
+    }
+    rows.push({
+      key: "logLevel",
+      value: effLog,
+      source: logSrc,
+      srcClass: logClass,
+      note: logNote,
+      isDelta: effLog !== DEVICE_REPORTED_BASELINE.logLevel
+    });
+
+    /* 3. ingestEndpoint: Base -> Region */
+    shadowedOrBlocked += 1;
+    rows.push({
+      key: "ingestEndpoint",
+      value: regEpVal,
+      source: "Region",
+      srcClass: "l-region",
+      note: "Region (" + regEpKey + ") 指定資料落地端點",
+      isDelta: regEpVal !== DEVICE_REPORTED_BASELINE.ingestEndpoint
+    });
+
+    /* 4. tlsMinVersion: Base(1.2) -> Region(LOCK 1.3) -> Device */
+    var effTls = "1.2";
+    var tlsSrc = "Base";
+    var tlsClass = "l-base";
+    var tlsNote = "沿用 Base 最低 TLS 1.2";
+    if (regPin) {
+      effTls = "1.3";
+      tlsSrc = "Region LOCK";
+      tlsClass = "l-lock";
+      if (p.devTls && p.devTls !== "inherit" && p.devTls !== "1.3") {
+        shadowedOrBlocked += 1;
+        policyBlocked += 1;
+        tlsNote = "合規鎖定生效：攔截 Device 降級至 TLS " + p.devTls;
+      } else {
+        shadowedOrBlocked += 1;
+        tlsNote = "Region 強制鎖定 TLS 1.3（覆寫 Base 1.2）";
+      }
+    } else if (p.devTls && p.devTls !== "inherit") {
+      effTls = p.devTls;
+      tlsSrc = "Device";
+      tlsClass = "l-device";
+      if (p.devTls !== "1.2") {
+        shadowedOrBlocked += 1;
+        tlsNote = "Device 覆寫 Base (1.2 → " + p.devTls + ")";
+      } else {
+        tlsNote = "Device 指定 1.2（與 Base 相同）";
+      }
+    }
+    rows.push({
+      key: "tlsMinVersion",
+      value: effTls,
+      source: tlsSrc,
+      srcClass: tlsClass,
+      note: tlsNote,
+      isDelta: effTls !== DEVICE_REPORTED_BASELINE.tlsMinVersion
+    });
+
+    /* 5. batchMax: Base(50) -> Group */
+    var batchSrc = grpBatch === 50 ? "Base" : "Group";
+    var batchClass = grpBatch === 50 ? "l-base" : "l-group";
+    var batchNote = grpBatch === 50 ? "與 Base 預設 50 相同" : "Group 覆寫 Base (50 → " + grpBatch + ")";
+    if (grpBatch !== 50) shadowedOrBlocked += 1;
+    rows.push({
+      key: "batchMax",
+      value: grpBatch,
+      source: batchSrc,
+      srcClass: batchClass,
+      note: batchNote,
+      isDelta: grpBatch !== DEVICE_REPORTED_BASELINE.batchMax
+    });
+
+    /* 6. ruleCount: Base(0) -> Device */
+    var ruleSrc = devRules > 0 ? "Device" : "Base";
+    var ruleClass = devRules > 0 ? "l-device" : "l-base";
+    var ruleNote = devRules > 0 ? "Device 內嵌 " + devRules + " 條白名單規則" : "無額外內嵌規則";
+    if (devRules > 0) shadowedOrBlocked += 1;
+    rows.push({
+      key: "inlineRules",
+      value: devRules + " entries",
+      source: ruleSrc,
+      srcClass: ruleClass,
+      note: ruleNote,
+      isDelta: devRules !== DEVICE_REPORTED_BASELINE.ruleCount
+    });
+
+    var desiredDoc = {
+      reportIntervalSec: effInt,
+      logLevel: effLog,
+      ingestEndpoint: regEpVal,
+      tlsMinVersion: effTls,
+      batchMax: grpBatch,
+      inlineRulesCount: devRules
+    };
+
+    var sampleRules = {};
+    var previewCount = Math.min(devRules, 2);
+    for (var r = 0; r < previewCount; r += 1) {
+      sampleRules["r_00" + (r + 1)] = { geo: regEpKey, maxTemp: 8, act: "alert" };
+    }
+    if (devRules > 0) {
+      desiredDoc.inlineRules = sampleRules;
+    }
+
+    var envelopeStr = JSON.stringify({ state: { desired: desiredDoc } }, null, 2);
+    var extraRuleBytes = Math.max(0, devRules - previewCount) * RULE_ENTRY_BYTES;
+    var payloadBytes = envelopeStr.length + extraRuleBytes;
+    var quotaPct = Math.round((payloadBytes / quota.bytes) * 1000) / 10;
+    var quotaStatus = quotaPct > 100 ? "bad" : (quotaPct >= 80 ? "warn" : "ok");
+
+    var overriddenFields = 0;
+    var deltaKeysCount = 0;
+    for (var j = 0; j < rows.length; j += 1) {
+      if (rows[j].source !== "Base") overriddenFields += 1;
+      if (rows[j].isDelta) deltaKeysCount += 1;
+    }
+    var overrideSharePct = Math.round((overriddenFields / rows.length) * 100);
+
+    var summaryText = "物化完成：" + overriddenFields + "/" + rows.length + " 個欄位來自覆寫層，" +
+      deltaKeysCount + " 個欄位與裝置 Reported 不同而進入 Delta。" +
+      (policyBlocked > 0 ? " Region 合規鎖定已擋下 " + policyBlocked + " 筆單機降級。" : "") +
+      (quotaStatus === "bad"
+        ? " 警告：預估體積 " + payloadBytes + " B 超過 " + quota.label + "，寫入將被拒絕（413），應改用 URL＋SHA-256 指標模式。"
+        : (quotaStatus === "warn"
+          ? " 注意：體積已達上限 " + quotaPct + "%，建議拆分 Named Shadow 或外移大型規則表。"
+          : " 體積 " + payloadBytes + " B 位於安全配額內（" + quotaPct + "%）。"));
+
+    return {
+      rows: rows,
+      desiredJson: envelopeStr + (devRules > previewCount ? "\n/* ...另有 " + (devRules - previewCount) + " 條規則（共約 " + payloadBytes + " Bytes）*/" : ""),
+      payloadBytes: payloadBytes,
+      quotaLabel: quota.label,
+      quotaLimitBytes: quota.bytes,
+      quotaPct: quotaPct,
+      quotaStatus: quotaStatus,
+      overrideSharePct: overrideSharePct,
+      shadowedOrBlockedCount: shadowedOrBlocked,
+      policyBlockedCount: policyBlocked,
+      deltaKeysCount: deltaKeysCount,
+      summaryText: summaryText
+    };
+  }
+
+  /* (3) DOM 參照 */
+  var dom = {
+    lockSeg: document.getElementById("ds-lock-seg"),
+    offlineChk: document.getElementById("ds-offline-chk"),
+    staleChk: document.getElementById("ds-stale-chk"),
+    targetInterval: document.getElementById("ds-target-interval"),
+    targetIntervalVal: document.getElementById("ds-target-interval-val"),
+    prevBtn: document.getElementById("ds-prev"),
+    nextBtn: document.getElementById("ds-next"),
+    resetBtn: document.getElementById("ds-reset"),
+    injectWrap: document.getElementById("ds-inject-wrap"),
+    rail: document.getElementById("ds-rail"),
+    desiredBadge: document.getElementById("ds-desired-badge"),
+    desiredList: document.getElementById("ds-desired-list"),
+    reportedBadge: document.getElementById("ds-reported-badge"),
+    reportedList: document.getElementById("ds-reported-list"),
+    deltaBadge: document.getElementById("ds-delta-badge"),
+    deltaList: document.getElementById("ds-delta-list"),
+    kpiVer: document.getElementById("ds-kpi-ver"),
+    kpiRejCard: document.getElementById("ds-kpi-rej-card"),
+    kpiRej: document.getElementById("ds-kpi-rej"),
+    kpiLostCard: document.getElementById("ds-kpi-lost-card"),
+    kpiLost: document.getElementById("ds-kpi-lost"),
+    kpiCoal: document.getElementById("ds-kpi-coal"),
+    kpiDeltaCard: document.getElementById("ds-kpi-delta-card"),
+    kpiDelta: document.getElementById("ds-kpi-delta"),
+    smStatus: document.getElementById("ds-sm-status"),
+
+    platSeg: document.getElementById("ds-plat-seg"),
+    cfgResetBtn: document.getElementById("ds-cfg-reset"),
+    baseInterval: document.getElementById("ds-base-interval"),
+    baseIntervalVal: document.getElementById("ds-base-interval-val"),
+    baseLog: document.getElementById("ds-base-log"),
+    regEndpoint: document.getElementById("ds-reg-endpoint"),
+    regTlsPin: document.getElementById("ds-reg-tlspin"),
+    grpInterval: document.getElementById("ds-grp-interval"),
+    grpBatch: document.getElementById("ds-grp-batch"),
+    grpBatchVal: document.getElementById("ds-grp-batch-val"),
+    devLog: document.getElementById("ds-dev-log"),
+    devTls: document.getElementById("ds-dev-tls"),
+    devRules: document.getElementById("ds-dev-rules"),
+    devRulesVal: document.getElementById("ds-dev-rules-val"),
+    cfgOverridden: document.getElementById("ds-cfg-overridden"),
+    cfgShadowed: document.getElementById("ds-cfg-shadowed"),
+    cfgDeltaCnt: document.getElementById("ds-cfg-delta-cnt"),
+    cfgBytesCard: document.getElementById("ds-cfg-bytes-card"),
+    cfgBytes: document.getElementById("ds-cfg-bytes"),
+    quotaLabel: document.getElementById("ds-quota-label"),
+    quotaPct: document.getElementById("ds-quota-pct"),
+    quotaFill: document.getElementById("ds-quota-fill"),
+    provTbody: document.getElementById("ds-prov-tbody"),
+    cfgJson: document.getElementById("ds-cfg-json"),
+    cfgStatus: document.getElementById("ds-cfg-status")
+  };
+
+  var smState = {
+    optimisticLock: true,
+    offlineWindow: true,
+    injectStale: true,
+    targetInterval: 15,
+    step: 0,
+    extraEvents: [],
+    injectSeq: 0
+  };
+
+  var cfgState = {
+    platform: "aws",
+    baseInterval: 60,
+    baseLog: "warn",
+    regEndpoint: "eu-central",
+    regTlsPin: true,
+    grpInterval: "15",
+    grpBatch: 80,
+    devLog: "debug",
+    devTls: "1.2",
+    devRules: 10
+  };
+
+  /* (4) render */
+  function formatVal(v) {
+    if (typeof v === "string") return '"' + v + '"';
+    return String(v);
+  }
+
+  function renderKvList(container, obj, highlightKeys, isDeltaMode) {
+    if (!container) return;
+    container.textContent = "";
+    var keys = Object.keys(obj);
+    if (!keys.length) {
+      var empty = document.createElement("div");
+      empty.className = "ds-doc-empty";
+      empty.textContent = isDeltaMode ? "{}（完全收斂）" : "{}";
+      container.appendChild(empty);
+      return;
+    }
+    for (var i = 0; i < keys.length; i += 1) {
+      var k = keys[i];
+      var row = document.createElement("div");
+      var cls = "ds-kv-item";
+      if (isDeltaMode) cls += " delta-hit";
+      else if (highlightKeys && highlightKeys.indexOf(k) !== -1) cls += " changed";
+      row.className = cls;
+
+      var kSpan = document.createElement("span");
+      kSpan.className = "ds-kv-key";
+      kSpan.textContent = k;
+
+      var vSpan = document.createElement("span");
+      vSpan.className = "ds-kv-val";
+      vSpan.textContent = formatVal(obj[k]);
+
+      row.appendChild(kSpan);
+      row.appendChild(vSpan);
+      container.appendChild(row);
+    }
+  }
+
+  function applyCardTone(card, tone) {
+    if (!card) return;
+    card.className = tone ? "ds-kpi-card " + tone : "ds-kpi-card";
+  }
+
+  function syncPressedGroup(container, attrName, activeValue) {
+    if (!container) return;
+    var btns = container.querySelectorAll("button[" + attrName + "]");
+    for (var i = 0; i < btns.length; i += 1) {
+      var match = btns[i].getAttribute(attrName) === activeValue;
+      btns[i].setAttribute("aria-pressed", match ? "true" : "false");
+    }
+  }
+
+  function renderShadowDemo() {
+    var out = computeShadowTimeline(smState);
+    if (smState.step >= out.totalEvents) {
+      smState.step = out.totalEvents - 1;
+      out = computeShadowTimeline(smState);
+    }
+
+    syncPressedGroup(dom.lockSeg, "data-lock", smState.optimisticLock ? "on" : "off");
+    if (dom.offlineChk) dom.offlineChk.checked = smState.offlineWindow;
+    if (dom.staleChk) dom.staleChk.checked = smState.injectStale;
+    if (dom.targetInterval) dom.targetInterval.value = String(smState.targetInterval);
+    if (dom.targetIntervalVal) dom.targetIntervalVal.textContent = smState.targetInterval + "s";
+
+    if (dom.prevBtn) dom.prevBtn.disabled = smState.step <= 0;
+    if (dom.nextBtn) dom.nextBtn.disabled = smState.step >= out.totalEvents - 1;
+
+    if (dom.rail) {
+      dom.rail.textContent = "";
+      for (var i = 0; i < out.timeline.length; i += 1) {
+        var ev = out.timeline[i];
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.setAttribute("data-ev-idx", String(ev.index));
+        var cls = "ds-ev-btn ns-" + ev.tone;
+        if (ev.isCurrent) cls += " is-cur";
+        if (!ev.executed) cls += " is-future";
+        btn.className = cls;
+
+        var top = document.createElement("span");
+        top.className = "ds-ev-top";
+        var idxTxt = document.createElement("span");
+        idxTxt.textContent = "E" + (ev.index + 1);
+        var tagTxt = document.createElement("span");
+        tagTxt.className = "ds-ev-tag";
+        tagTxt.textContent = ev.tag;
+        top.appendChild(idxTxt);
+        top.appendChild(tagTxt);
+
+        var title = document.createElement("span");
+        title.className = "ds-ev-title";
+        title.textContent = ev.title;
+
+        var sub = document.createElement("span");
+        sub.className = "ds-ev-sub";
+        sub.textContent = ev.sub;
+
+        btn.appendChild(top);
+        btn.appendChild(title);
+        btn.appendChild(sub);
+        dom.rail.appendChild(btn);
+      }
+    }
+
+    renderKvList(dom.desiredList, out.desired, out.changedKeys, false);
+    renderKvList(dom.reportedList, out.reported, out.changedKeys, false);
+    renderKvList(dom.deltaList, out.delta, out.changedKeys, true);
+
+    if (dom.desiredBadge) {
+      dom.desiredBadge.textContent = "v" + out.version;
+      dom.desiredBadge.className = "ds-doc-badge wait";
+    }
+    if (dom.reportedBadge) {
+      dom.reportedBadge.textContent = out.online ? "在線 · applied v" + out.lastAppliedVersion : "離線中";
+      dom.reportedBadge.className = "ds-doc-badge " + (out.online ? "ok" : "bad");
+    }
+    if (dom.deltaBadge) {
+      dom.deltaBadge.textContent = out.converged ? "已收斂" : out.deltaCount + " 鍵待套用";
+      dom.deltaBadge.className = "ds-doc-badge " + (out.converged ? "ok" : "warn");
+    }
+
+    if (dom.kpiVer) dom.kpiVer.textContent = "v" + out.version;
+    if (dom.kpiRej) dom.kpiRej.textContent = String(out.rejectedCount);
+    applyCardTone(dom.kpiRejCard, out.rejectedCount > 0 ? "ok" : "");
+
+    if (dom.kpiLost) dom.kpiLost.textContent = String(out.lostUpdateCount);
+    applyCardTone(dom.kpiLostCard, out.lostUpdateCount > 0 ? "bad" : "");
+
+    if (dom.kpiCoal) dom.kpiCoal.textContent = String(out.coalescedCount);
+    if (dom.kpiDelta) dom.kpiDelta.textContent = String(out.deltaCount);
+    applyCardTone(dom.kpiDeltaCard, out.converged ? "ok" : "warn");
+
+    if (dom.smStatus) {
+      dom.smStatus.textContent = out.currentSummary;
+    }
+  }
+
+  function renderLayeredDemo() {
+    var out = computeLayeredConfig(cfgState);
+
+    syncPressedGroup(dom.platSeg, "data-plat", cfgState.platform);
+    if (dom.baseInterval) dom.baseInterval.value = String(cfgState.baseInterval);
+    if (dom.baseIntervalVal) dom.baseIntervalVal.textContent = cfgState.baseInterval + "s";
+    if (dom.baseLog) dom.baseLog.value = cfgState.baseLog;
+    if (dom.regEndpoint) dom.regEndpoint.value = cfgState.regEndpoint;
+    if (dom.regTlsPin) dom.regTlsPin.checked = cfgState.regTlsPin;
+    if (dom.grpInterval) dom.grpInterval.value = cfgState.grpInterval;
+    if (dom.grpBatch) dom.grpBatch.value = String(cfgState.grpBatch);
+    if (dom.grpBatchVal) dom.grpBatchVal.textContent = String(cfgState.grpBatch);
+    if (dom.devLog) dom.devLog.value = cfgState.devLog;
+    if (dom.devTls) dom.devTls.value = cfgState.devTls;
+    if (dom.devRules) dom.devRules.value = String(cfgState.devRules);
+    if (dom.devRulesVal) dom.devRulesVal.textContent = String(cfgState.devRules);
+
+    if (dom.cfgOverridden) dom.cfgOverridden.textContent = out.overrideSharePct + "%";
+    if (dom.cfgShadowed) dom.cfgShadowed.textContent = String(out.shadowedOrBlockedCount);
+    if (dom.cfgDeltaCnt) dom.cfgDeltaCnt.textContent = String(out.deltaKeysCount);
+    if (dom.cfgBytes) dom.cfgBytes.textContent = out.payloadBytes.toLocaleString() + " B";
+    applyCardTone(dom.cfgBytesCard, out.quotaStatus === "ok" ? "" : out.quotaStatus);
+
+    if (dom.quotaLabel) dom.quotaLabel.textContent = out.quotaLabel;
+    if (dom.quotaPct) dom.quotaPct.textContent = out.quotaPct + "% (" + out.payloadBytes.toLocaleString() + " / " + out.quotaLimitBytes.toLocaleString() + " B)";
+    if (dom.quotaFill) {
+      dom.quotaFill.style.width = Math.min(100, out.quotaPct) + "%";
+      dom.quotaFill.className = "ds-quota-fill" + (out.quotaStatus === "ok" ? "" : " " + out.quotaStatus);
+    }
+
+    if (dom.provTbody) {
+      dom.provTbody.textContent = "";
+      for (var i = 0; i < out.rows.length; i += 1) {
+        var r = out.rows[i];
+        var tr = document.createElement("tr");
+
+        var tdKey = document.createElement("td");
+        var codeKey = document.createElement("code");
+        codeKey.textContent = r.key;
+        tdKey.appendChild(codeKey);
+
+        var tdVal = document.createElement("td");
+        tdVal.style.fontFamily = "var(--mono)";
+        tdVal.style.fontWeight = "700";
+        tdVal.textContent = String(r.value);
+
+        var tdSrc = document.createElement("td");
+        var pill = document.createElement("span");
+        pill.className = "ds-src-pill " + r.srcClass;
+        pill.textContent = r.source;
+        tdSrc.appendChild(pill);
+
+        var tdNote = document.createElement("td");
+        tdNote.textContent = r.note;
+
+        var tdDelta = document.createElement("td");
+        var dBadge = document.createElement("span");
+        dBadge.className = "ds-doc-badge " + (r.isDelta ? "warn" : "ok");
+        dBadge.textContent = r.isDelta ? "進 Delta" : "已對齊";
+        tdDelta.appendChild(dBadge);
+
+        tr.appendChild(tdKey);
+        tr.appendChild(tdVal);
+        tr.appendChild(tdSrc);
+        tr.appendChild(tdNote);
+        tr.appendChild(tdDelta);
+        dom.provTbody.appendChild(tr);
+      }
+    }
+
+    if (dom.cfgJson) dom.cfgJson.textContent = out.desiredJson;
+    if (dom.cfgStatus) dom.cfgStatus.textContent = out.summaryText;
+  }
+
+  /* (5) 事件綁定 */
+  function targetElement(e) {
+    var t = e && e.target;
+    if (!t) return null;
+    return t.nodeType === 1 ? t : t.parentElement;
+  }
+
+  if (dom.lockSeg) {
+    dom.lockSeg.addEventListener("click", function (e) {
+      var el = targetElement(e);
+      var btn = el ? el.closest("button[data-lock]") : null;
+      if (!btn) return;
+      smState.optimisticLock = btn.getAttribute("data-lock") === "on";
+      renderShadowDemo();
+    });
+  }
+
+  if (dom.offlineChk) {
+    dom.offlineChk.addEventListener("change", function () {
+      smState.offlineWindow = dom.offlineChk.checked;
+      renderShadowDemo();
+    });
+  }
+
+  if (dom.staleChk) {
+    dom.staleChk.addEventListener("change", function () {
+      smState.injectStale = dom.staleChk.checked;
+      renderShadowDemo();
+    });
+  }
+
+  if (dom.targetInterval) {
+    dom.targetInterval.addEventListener("input", function () {
+      smState.targetInterval = Number(dom.targetInterval.value);
+      renderShadowDemo();
+    });
+  }
+
+  if (dom.prevBtn) {
+    dom.prevBtn.addEventListener("click", function () {
+      if (smState.step > 0) {
+        smState.step -= 1;
+        renderShadowDemo();
+      }
+    });
+  }
+
+  if (dom.nextBtn) {
+    dom.nextBtn.addEventListener("click", function () {
+      var preview = computeShadowTimeline(smState);
+      if (smState.step < preview.totalEvents - 1) {
+        smState.step += 1;
+        renderShadowDemo();
+      }
+    });
+  }
+
+  if (dom.resetBtn) {
+    dom.resetBtn.addEventListener("click", function () {
+      smState.optimisticLock = true;
+      smState.offlineWindow = true;
+      smState.injectStale = true;
+      smState.targetInterval = 15;
+      smState.step = 0;
+      smState.extraEvents = [];
+      smState.injectSeq = 0;
+      renderShadowDemo();
+    });
+  }
+
+  if (dom.injectWrap) {
+    dom.injectWrap.addEventListener("click", function (e) {
+      var el = targetElement(e);
+      var btn = el ? el.closest("button[data-inject]") : null;
+      if (!btn) return;
+      var kind = btn.getAttribute("data-inject");
+      if (!kind) return;
+      if (smState.extraEvents.length >= 6) {
+        smState.extraEvents.shift();
+      }
+      smState.extraEvents.push({ kind: kind, seq: smState.injectSeq });
+      smState.injectSeq += 1;
+      var nextOut = computeShadowTimeline(smState);
+      smState.step = nextOut.totalEvents - 1;
+      renderShadowDemo();
+    });
+  }
+
+  if (dom.rail) {
+    dom.rail.addEventListener("click", function (e) {
+      var el = targetElement(e);
+      var btn = el ? el.closest("button[data-ev-idx]") : null;
+      if (!btn) return;
+      var idx = Number(btn.getAttribute("data-ev-idx"));
+      if (Number.isFinite(idx)) {
+        smState.step = idx;
+        renderShadowDemo();
+      }
+    });
+  }
+
+  if (dom.platSeg) {
+    dom.platSeg.addEventListener("click", function (e) {
+      var el = targetElement(e);
+      var btn = el ? el.closest("button[data-plat]") : null;
+      if (!btn) return;
+      cfgState.platform = btn.getAttribute("data-plat") || "aws";
+      renderLayeredDemo();
+    });
+  }
+
+  if (dom.baseInterval) {
+    dom.baseInterval.addEventListener("input", function () {
+      cfgState.baseInterval = Number(dom.baseInterval.value);
+      renderLayeredDemo();
+    });
+  }
+
+  if (dom.baseLog) {
+    dom.baseLog.addEventListener("change", function () {
+      cfgState.baseLog = dom.baseLog.value;
+      renderLayeredDemo();
+    });
+  }
+
+  if (dom.regEndpoint) {
+    dom.regEndpoint.addEventListener("change", function () {
+      cfgState.regEndpoint = dom.regEndpoint.value;
+      renderLayeredDemo();
+    });
+  }
+
+  if (dom.regTlsPin) {
+    dom.regTlsPin.addEventListener("change", function () {
+      cfgState.regTlsPin = dom.regTlsPin.checked;
+      renderLayeredDemo();
+    });
+  }
+
+  if (dom.grpInterval) {
+    dom.grpInterval.addEventListener("change", function () {
+      cfgState.grpInterval = dom.grpInterval.value;
+      renderLayeredDemo();
+    });
+  }
+
+  if (dom.grpBatch) {
+    dom.grpBatch.addEventListener("input", function () {
+      cfgState.grpBatch = Number(dom.grpBatch.value);
+      renderLayeredDemo();
+    });
+  }
+
+  if (dom.devLog) {
+    dom.devLog.addEventListener("change", function () {
+      cfgState.devLog = dom.devLog.value;
+      renderLayeredDemo();
+    });
+  }
+
+  if (dom.devTls) {
+    dom.devTls.addEventListener("change", function () {
+      cfgState.devTls = dom.devTls.value;
+      renderLayeredDemo();
+    });
+  }
+
+  if (dom.devRules) {
+    dom.devRules.addEventListener("input", function () {
+      cfgState.devRules = Number(dom.devRules.value);
+      renderLayeredDemo();
+    });
+  }
+
+  if (dom.cfgResetBtn) {
+    dom.cfgResetBtn.addEventListener("click", function () {
+      cfgState.platform = "aws";
+      cfgState.baseInterval = 60;
+      cfgState.baseLog = "warn";
+      cfgState.regEndpoint = "eu-central";
+      cfgState.regTlsPin = true;
+      cfgState.grpInterval = "15";
+      cfgState.grpBatch = 80;
+      cfgState.devLog = "debug";
+      cfgState.devTls = "1.2";
+      cfgState.devRules = 10;
+      renderLayeredDemo();
+    });
+  }
+
+  renderShadowDemo();
+  renderLayeredDemo();
+})();
+</script>

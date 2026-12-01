@@ -1,0 +1,1212 @@
+<!-- demo-archetype: A｜時序推進（主，第 4 節「離線與重連收斂」）＋B｜參數掃描（次，第 6 節「分層設定解析器」） —
+     主 demo 讓讀者切換版本樂觀鎖、離線視窗、過期並發寫入與目標頻率，並可注入自訂事件，由狀態機逐步算出 Desired／Reported／Delta、
+     版本號、409 攔截數、遺失更新數與離線合併數；選 A 是因為 Shadow 收斂與版本衝突本質上就是跨離線視窗的狀態機演進。
+     次 demo 讓讀者調整 Base／Region／Group／Device 四層覆寫、合規鎖定與平台配額，即時重算最終有效設定、來源層與配額佔用率。 -->
+<style>
+  /* === 圖表：ds-row（靜態拓樸）=== */
+  .ds-row {
+    display: flex; flex-wrap: wrap; gap: 10px;
+    align-items: stretch; justify-content: center;
+    margin: 14px 0 0;
+  }
+  .ds-node {
+    border: 1px solid var(--border-strong); border-radius: 8px;
+    background: var(--bg); padding: 10px 12px;
+    min-width: 120px; max-width: 175px; flex: 1 1 130px; text-align: center;
+  }
+  .ds-node .nn { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--text); }
+  .ds-node .ns { font-size: 11.5px; color: var(--text-2); margin-top: 4px; line-height: 1.45; }
+  .ds-node.accent { border-top: 3px solid var(--accent); }
+  .ds-node.ok     { border-top: 3px solid var(--ok); }
+  .ds-node.warn   { border-top: 3px solid var(--warn); }
+  .ds-arrow {
+    display: flex; align-items: center;
+    font-family: var(--mono); font-size: 12px; color: var(--text-3);
+    white-space: nowrap;
+  }
+
+  /* === 圖表：ds-split（三態推導對照）=== */
+  .ds-split {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 14px;
+    margin: 14px 0 0;
+  }
+  .ds-split-card {
+    border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    background: var(--bg); overflow: hidden;
+  }
+  .ds-split-head {
+    background: var(--bg-soft); border-bottom: 1px solid var(--border);
+    padding: 8px 12px; font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--text);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .ds-split-body { padding: 10px 12px; font-family: var(--mono); font-size: 12px; line-height: 1.65; }
+  .ds-diff-item {
+    display: flex; justify-content: space-between; gap: 8px;
+    padding: 5px 8px; border-radius: 5px; margin-bottom: 6px;
+    border: 1px solid var(--border); background: var(--bg-soft);
+  }
+  .ds-diff-item:last-child { margin-bottom: 0; }
+  .ds-diff-item.is-delta { background: var(--warn-soft); border-color: var(--warn); }
+  .ds-diff-item.is-match { background: var(--ok-soft); border-color: var(--ok); }
+  .ds-diff-item.is-del   { background: var(--bad-soft); border-color: var(--bad); }
+  .ds-diff-note { font-family: var(--sans); font-size: 11px; color: var(--text-2); }
+
+  /* === 圖表：ds-lane（離線重連時序 Swimlane）=== */
+  .ds-lane {
+    display: grid; grid-template-columns: 48px repeat(3, 1fr); gap: 1px;
+    background: var(--border); border: 1px solid var(--border);
+    border-radius: 8px; overflow: hidden; margin: 14px 0 0;
+  }
+  .ds-lane > div { background: var(--bg); padding: 8px 10px; font-size: 12.5px; line-height: 1.5; }
+  .ds-lane .lh {
+    background: var(--bg-soft); font-family: var(--mono); font-size: 11px;
+    font-weight: 700; color: var(--text-2);
+  }
+  .ds-lane .lt { background: var(--bg-soft); font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+  .ds-lane .lc.act  { background: var(--accent-soft); }
+  .ds-lane .lc.ok   { background: var(--ok-soft); }
+  .ds-lane .lc.warn { background: var(--warn-soft); }
+  .ds-lane .lc.bad  { background: var(--bad-soft); }
+
+  /* === 圖表：inline SVG 容器 === */
+  .ds-svg-box {
+    border: 1px solid var(--border); border-radius: var(--radius);
+    background: var(--bg-soft); padding: 12px; margin: 14px 0 0;
+  }
+  .ds-svg-box svg { display: block; width: 100%; height: auto; }
+
+  /* === Demo 1：Shadow 狀態機模擬器 === */
+  .ds-controls {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px;
+    padding-bottom: 14px; border-bottom: 1px solid var(--border); margin-bottom: 14px;
+  }
+  .ds-check {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12.5px; color: var(--text); cursor: pointer;
+  }
+  .ds-check input { accent-color: var(--accent); width: 15px; height: 15px; }
+  .ds-range-field {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-size: 12.5px; color: var(--text-2);
+  }
+  .ds-range-field input[type="range"] { width: 110px; accent-color: var(--accent); }
+  .ds-range-val {
+    font-family: var(--mono); font-size: 12px; font-weight: 700;
+    color: var(--accent); min-width: 34px;
+  }
+  .ds-action-line {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 14px;
+  }
+  .ds-nav-btns, .ds-inject-btns {
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  }
+  .ds-inject-label {
+    font-family: var(--mono); font-size: 11px; color: var(--text-3); margin-right: 2px;
+  }
+  .btn.ds-sm { font-size: 12px; padding: 5px 10px; }
+
+  .ds-rail {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+    gap: 7px; margin-bottom: 16px;
+  }
+  .ds-ev-btn {
+    text-align: left; padding: 8px 9px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong); background: var(--bg);
+    cursor: pointer; transition: border-color .15s, background .15s, transform .1s;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .ds-ev-btn:hover { border-color: var(--accent); }
+  .ds-ev-btn.is-cur { box-shadow: 0 0 0 2px var(--accent); border-color: var(--accent); }
+  .ds-ev-btn.is-future { opacity: .48; border-style: dashed; }
+  .ds-ev-top {
+    display: flex; justify-content: space-between; align-items: center;
+    font-family: var(--mono); font-size: 10.5px; color: var(--text-3);
+  }
+  .ds-ev-tag {
+    font-family: var(--mono); font-size: 10px; padding: 1px 5px;
+    border-radius: 4px; border: 1px solid var(--border-strong); color: var(--text-2);
+    background: var(--bg);
+  }
+  .ds-ev-title { font-size: 12px; font-weight: 600; color: var(--text); line-height: 1.35; }
+  .ds-ev-sub   { font-family: var(--mono); font-size: 10.5px; color: var(--text-2); }
+
+  .ds-triad {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px; margin-bottom: 14px;
+  }
+  .ds-doc-card {
+    border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    background: var(--bg); overflow: hidden; display: flex; flex-direction: column;
+  }
+  .ds-doc-head {
+    background: var(--bg-soft); border-bottom: 1px solid var(--border);
+    padding: 7px 10px; display: flex; justify-content: space-between; align-items: center; gap: 6px;
+  }
+  .ds-doc-name { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--text); }
+  .ds-doc-badge {
+    font-family: var(--mono); font-size: 10.5px; padding: 1px 6px;
+    border-radius: 999px; border: 1px solid var(--border-strong);
+    background: var(--bg); color: var(--text-2);
+  }
+  .ds-doc-badge.ok   { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+  .ds-doc-badge.warn { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); }
+  .ds-doc-badge.bad  { background: var(--bad-soft); border-color: var(--bad); color: var(--bad); }
+  .ds-doc-badge.wait { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .ds-doc-list { padding: 8px 10px; display: flex; flex-direction: column; gap: 5px; font-family: var(--mono); font-size: 12px; }
+  .ds-kv-item {
+    display: flex; justify-content: space-between; gap: 6px;
+    padding: 4px 6px; border-radius: 5px; background: var(--bg-soft);
+  }
+  .ds-kv-item.changed { background: var(--accent-soft); }
+  .ds-kv-item.delta-hit { background: var(--warn-soft); }
+  .ds-kv-key { color: var(--text-2); }
+  .ds-kv-val { font-weight: 700; color: var(--text); }
+  .ds-doc-empty { font-size: 12px; color: var(--text-3); padding: 6px 2px; font-family: var(--mono); }
+
+  .ds-summary-grid {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .ds-kpi-card {
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    background: var(--bg-soft); padding: 8px 10px;
+  }
+  .ds-kpi-card.ok   { background: var(--ok-soft); border-color: var(--ok); }
+  .ds-kpi-card.warn { background: var(--warn-soft); border-color: var(--warn); }
+  .ds-kpi-card.bad  { background: var(--bad-soft); border-color: var(--bad); }
+  .ds-kpi-label { font-size: 11px; color: var(--text-2); line-height: 1.3; }
+  .ds-kpi-val { font-family: var(--mono); font-size: 17px; font-weight: 700; color: var(--text); margin-top: 3px; }
+
+  /* === Demo 2：分層設定覆寫與來源層解析器 === */
+  .ds-layer-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px; margin-bottom: 14px;
+  }
+  .ds-layer-card {
+    border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    background: var(--bg-soft); padding: 11px 12px;
+  }
+  .ds-layer-head {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 9px; padding-bottom: 6px; border-bottom: 1px solid var(--border);
+  }
+  .ds-layer-title { font-weight: 700; font-size: 13px; color: var(--text); }
+  .ds-layer-prio  { font-family: var(--mono); font-size: 10.5px; color: var(--text-3); }
+  .ds-field {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; margin-bottom: 8px; font-size: 12.5px; color: var(--text-2);
+  }
+  .ds-field:last-child { margin-bottom: 0; }
+  .ds-field select {
+    font: inherit; font-family: var(--mono); font-size: 12px; color: var(--text);
+    border: 1px solid var(--border-strong); border-radius: 6px;
+    background: var(--bg); padding: 3px 7px;
+  }
+  .ds-field input[type="range"] { width: 105px; accent-color: var(--accent); }
+  .ds-field-ctrl { display: inline-flex; align-items: center; gap: 6px; }
+
+  .ds-quota-box {
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    background: var(--bg-soft); padding: 10px 12px; margin-bottom: 14px;
+  }
+  .ds-quota-meta {
+    display: flex; justify-content: space-between; align-items: baseline;
+    gap: 8px; flex-wrap: wrap; font-size: 12.5px; margin-bottom: 7px;
+  }
+  .ds-quota-track {
+    height: 10px; border-radius: 999px; background: var(--border);
+    overflow: hidden;
+  }
+  .ds-quota-fill {
+    height: 100%; width: 0; border-radius: 999px;
+    background: var(--ok); transition: width .2s ease, background .2s ease;
+  }
+  .ds-quota-fill.warn { background: var(--warn); }
+  .ds-quota-fill.bad  { background: var(--bad); }
+
+  .ds-cfg-kpis {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px; margin-bottom: 14px;
+  }
+  .ds-src-pill {
+    display: inline-block; font-family: var(--mono); font-size: 11px;
+    padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border-strong);
+    background: var(--bg-soft); color: var(--text-2);
+  }
+  .ds-src-pill.l-base   { background: var(--bg-soft); border-color: var(--border-strong); color: var(--text-2); }
+  .ds-src-pill.l-region { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .ds-src-pill.l-group  { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); }
+  .ds-src-pill.l-device { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+  .ds-src-pill.l-lock   { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); font-weight: 700; }
+
+  .ds-json-box {
+    margin: 12px 0 0; padding: 12px 14px; font-size: 12px; line-height: 1.55;
+    max-height: 210px; overflow: auto;
+  }
+
+  @media (max-width: 720px) {
+    .ds-split, .ds-triad, .ds-layer-grid { grid-template-columns: 1fr; }
+    .ds-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .ds-cfg-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .ds-lane { grid-template-columns: 42px repeat(3, minmax(0, 1fr)); font-size: 11px; }
+  }
+</style>
+
+<div class="hero">
+  <div class="eyebrow">System Design Handbook · IoT Device Platform</div>
+  <h1>Device Shadow 與遠端設定同步</h1>
+  <p class="lede">
+    當現場裝置隨時會斷線、深度休眠、重啟或收到亂序封包，雲端無法靠即時 RPC 下達指令。
+    本篇拆解 Desired／Reported／Delta 三態模型、版本號樂觀鎖、離線重連收斂與分層設定物化，
+    並對照 AWS IoT Device Shadow 與 Azure IoT Hub Device Twin 的實作取捨。
+  </p>
+  <div class="meta">
+    <span class="tag">Device Shadow / Twin</span>
+    <span class="tag">Desired · Reported · Delta</span>
+    <span class="tag">Optimistic Locking</span>
+    <span class="tag">Layered Config</span>
+  </div>
+</div>
+
+<section id="s1">
+  <div class="sec-head">
+    <span class="sec-num">01</span>
+    <h2>為什麼遠端改設定不能直接呼叫裝置？</h2>
+  </div>
+  <p class="sec-sub">從命令式推送轉向宣告式狀態收斂：在不可靠網路中解耦雲端意圖與裝置實體。</p>
+  <p>
+    在傳統微服務裡，想更改某台伺服器的設定，通常直接發一次同步 RPC 或 HTTP 請求，等對方回傳 <code>200 OK</code> 就算完成。
+    但把這套命令式（Imperative）做法搬到 IoT 現場，幾乎每一層前提都會失效：
+  </p>
+  <ul>
+    <li><strong>間歇性斷網與深度休眠</strong>：電池供電的 NB-IoT 或冷鏈感測器每天可能只在整點醒來 10 秒，雲端發出請求的當下裝置根本不在線上。</li>
+    <li><strong>NAT 與單向連線</strong>：現場裝置藏在電信商 CGNAT 或工廠防火牆後方，沒有固定公網 IP，雲端無法主動建立入站 TCP 連線。</li>
+    <li><strong>讀取最新狀態的頻寬與電量成本</strong>：手機 App 開啟儀表板時，總共有十個使用者在看同一台冷氣的溫度設定；如果每次查詢都直接喚醒裝置，電池很快耗盡。</li>
+    <li><strong>中途斷電與重試歧義</strong>：設定套用到一半裝置斷電，雲端收不到回應，重發指令可能造成重複副作用或覆蓋後來的新設定。</li>
+  </ul>
+
+  <h3>核心轉向：以「宣告式影子文件」解耦讀寫兩端</h3>
+  <p>
+    <strong>Device Shadow（裝置影子，Azure 稱 Device Twin）</strong> 的本質，是在雲端為每一台裝置維護一份持久化的 JSON 狀態文件，
+    把「<em>雲端想要的目標狀態</em>」與「<em>裝置回報的實際狀態</em>」拆開保存。
+    應用程式永遠只對 Shadow 讀寫——即使裝置離線三天，App 仍可即時查到最後已知狀態，並寫下新設定；
+    等裝置恢復連線後，再自行拉取差異、套用到硬體並回報結果，最終達成<strong>最終一致（Eventual Convergence）</strong>。
+  </p>
+
+  <div class="ds-row">
+    <div class="ds-node">
+      <div class="nn">App / Control Plane</div>
+      <div class="ns">讀寫 Desired、查詢最新 Reported</div>
+    </div>
+    <span class="ds-arrow">──HTTPS/API──▸</span>
+    <div class="ds-node accent">
+      <div class="nn">Shadow Service</div>
+      <div class="ns">持久化 JSON、版本鎖與 Delta 推導</div>
+    </div>
+    <span class="ds-arrow">◂──MQTT/Broker──▸</span>
+    <div class="ds-node warn">
+      <div class="nn">Message Broker</div>
+      <div class="ns">主題路由與在線派送通道</div>
+    </div>
+    <span class="ds-arrow">◂──連線/休眠──▸</span>
+    <div class="ds-node ok">
+      <div class="nn">Edge Device</div>
+      <div class="ns">套用 Delta、持久化版本並回報</div>
+    </div>
+  </div>
+  <p class="cap">Shadow Service 扮演雲端與現場裝置之間的有狀態緩衝層：App 只跟 Shadow 互動，永遠不必等待裝置在線。</p>
+
+  <div class="callout accent">
+    <div class="c-title"><span class="ic">邊界</span>本篇在 IoT 平台中的責任切分</div>
+    <p>
+      一個完整的 IoT 平台會將三種流量明確分層：底層傳輸的 QoS、Retained Message 與 Persistent Session 由 <strong>MQTT 與 IoT 訊息協定篇</strong> 負責；
+      高頻感測數據的寫入管線、批次壓縮與斷網補傳由 <strong>IoT Telemetry 寫入管線篇</strong> 負責；
+      二進位映像檔下載、簽章驗證與 A/B 分區回滾則屬於 <strong>OTA 韌體更新篇</strong> 的範疇。
+      本篇聚焦在<strong>低頻、結構化的設定與狀態同步</strong>——也就是 Shadow 如何讓雲端與裝置在不可靠網路下穩定收斂。
+    </p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>Device Shadow 用雲端持久化狀態文件把「下發設定」從同步 RPC 轉為非同步狀態收斂，讓 App 隨時可讀寫、裝置上線後自動對齊。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s2">
+  <div class="sec-head">
+    <span class="sec-num">02</span>
+    <h2>Desired、Reported 與 Delta 三態模型</h2>
+  </div>
+  <p class="sec-sub">一份 JSON 文件如何同時承載雲端意圖、裝置現況與自動推導的差異集合。</p>
+  <p>
+    一份標準的 Device Shadow 文件由三個核心狀態區塊加上系統維護的元資料組成。
+    關鍵不在「存了一段 JSON」，而在於<strong>寫入權限的單向隔離</strong>與<strong>差異集合的不對稱計算</strong>：
+  </p>
+  <ul>
+    <li><strong><code>state.desired</code>（期望狀態）</strong>：由雲端應用或維運控制面寫入，代表「希望裝置變成什麼樣子」。裝置不應主動修改 <code>desired</code>（除非在特定確認清理模式中將已處理的鍵設為 <code>null</code>）。</li>
+    <li><strong><code>state.reported</code>（回報狀態）</strong>：僅由現場裝置寫入，代表「裝置實際生效並觀測到的現況」，例如目前的取樣間隔、硬體錯誤碼或網路訊號品質。</li>
+    <li><strong><code>state.delta</code>（差異狀態）</strong>：<strong>唯讀、由 Shadow Service 自動計算</strong>。只要 <code>desired</code> 中存在某個鍵，且它在 <code>reported</code> 裡不存在或值不相等，就會進入 <code>delta</code>；一旦裝置套用並回報相同的值，該鍵便自動從 <code>delta</code> 消失。</li>
+    <li><strong><code>metadata</code> 與 <code>version</code></strong>：Shadow Service 為 <code>desired</code> 與 <code>reported</code> 中的每個葉節點欄位各自記錄最後更新的 Unix 時間戳，並為整份文件維護單調遞增的整數 <code>version</code>。</li>
+  </ul>
+
+  <div class="formula">delta(k) = desired(k)   iff   k ∈ desired  &amp;&amp;  desired(k) ≠ reported(k)</div>
+
+  <p>
+    注意這條公式的<strong>不對稱性</strong>：若某個鍵只存在於 <code>reported</code> 而不在 <code>desired</code>（例如 <code>batteryPct: 82</code> 或 <code>firmwareRev: "2.4.1"</code>），
+    它<strong>不會</strong>出現在 <code>delta</code> 裡。這讓裝置能自由在 <code>reported</code> 中回報唯讀的觀測屬性，而不會觸發無意義的設定同步事件。
+  </p>
+
+  <div class="ds-split">
+    <div class="ds-split-card">
+      <div class="ds-split-head">
+        <span>輸入：state.desired vs state.reported</span>
+        <span style="color:var(--text-3)">v = 12</span>
+      </div>
+      <div class="ds-split-body">
+        <div class="ds-diff-item is-delta">
+          <span>reportInterval: 15 vs 60</span>
+          <span class="ds-diff-note">值不同 → 進 Delta</span>
+        </div>
+        <div class="ds-diff-item is-match">
+          <span>logLevel: "info" vs "info"</span>
+          <span class="ds-diff-note">已對齊 → 不進 Delta</span>
+        </div>
+        <div class="ds-diff-item">
+          <span>batteryPct: (無) vs 82</span>
+          <span class="ds-diff-note">僅 Reported → 不進 Delta</span>
+        </div>
+        <div class="ds-diff-item is-del">
+          <span>debugMode: null vs true</span>
+          <span class="ds-diff-note">null 刪除 desired 鍵</span>
+        </div>
+      </div>
+    </div>
+    <div class="ds-split-card">
+      <div class="ds-split-head">
+        <span>輸出：伺服器自動推導的 state.delta</span>
+        <span style="color:var(--warn)">1 key pending</span>
+      </div>
+      <div class="ds-split-body">
+        <div class="ds-diff-item is-delta">
+          <span>"reportInterval": 15</span>
+          <span class="ds-diff-note">推播給裝置套用</span>
+        </div>
+        <p style="font-family:var(--sans);font-size:12.5px;color:var(--text-2);margin:10px 0 0;line-height:1.55;">
+          只有 <code>reportInterval</code> 進入 <code>delta</code>。
+          <code>debugMode: null</code> 把該鍵從 <code>desired</code> 抹除後，雲端不再對該欄位表達意圖，因此不會產生 <code>delta</code>；
+          若要關閉裝置上的除錯模式，應寫 <code>"debugMode": false</code> 而非 <code>null</code>。
+        </p>
+      </div>
+    </div>
+  </div>
+  <p class="cap">Delta 只從 desired 單向比對 reported：未列在 desired 的回報欄位會被忽略，設為 null 則是移除該欄位的雲端意圖。</p>
+
+  <h3>局部更新（JSON Merge Patch）與 <code>null</code> 的雙重陷阱</h3>
+  <p>
+    更新 Shadow 時不需整份文件重寫，標準實作多採用類似 <strong>RFC 7396 JSON Merge Patch</strong> 的語意：
+    送入 <code>{"state":{"desired":{"reportInterval":15}}}</code> 時，Shadow Service 只會遞迴合併物件中的 <code>reportInterval</code>，
+    保留同層的 <code>logLevel</code> 與其他設定不動。然而這套語意有兩個在系統設計中極常踩坑的規則：
+  </p>
+  <ol>
+    <li><strong><code>null</code> 代表刪除鍵，而非賦值</strong>：將某個鍵設為 <code>null</code> 會把它從文件中移除（例如 <code>{"desired":{"tempOverride":null}}</code> 用於取消單機臨時覆寫）。若某個設定鍵在業務語意上需要「停用」或「清空」，必須改用明確的 <code>false</code>、<code>""</code> 或 <code>"disabled"</code>。</li>
+    <li><strong>陣列無法局部合併，一律整包覆寫</strong>：JSON Merge Patch 只對 JSON Object 遞迴合併；一旦欄位值是陣列（例如 <code>allowList: ["A","B"]</code>），局部寫入 <code>["C"]</code> 會把整個陣列換成 <code>["C"]</code>。多方並發修改同一個陣列時若沒配樂觀鎖，極容易把別人的元素覆蓋掉——實務上常把可獨立開關的陣列改成 Map 結構（<code>{"ruleA":true,"ruleB":true}</code>）來換取鍵級合併能力。</li>
+  </ol>
+
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">陷阱</span>把「刪除 desired 鍵」誤當成「把裝置恢復預設值」</div>
+    <p>
+      將 <code>desired.debugMode</code> 設成 <code>null</code> 只會讓該鍵從 <code>desired</code> 消失，不會通知裝置把它關掉；
+      裝置上的 <code>reported.debugMode</code> 仍維持 <code>true</code>。
+      正確做法是先下發明確值（<code>false</code>）等裝置回報收斂，或在分層設定架構中於物化階段自動填回下層預設值（詳見第 5 節）。
+    </p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>Desired 存雲端意圖、Reported 存裝置事實、Delta 是伺服器單向比對出的待執行差集；Merge Patch 中物件遞迴合併、陣列整包覆寫、null 等於刪鍵。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s3">
+  <div class="sec-head">
+    <span class="sec-num">03</span>
+    <h2>版本號、樂觀鎖與亂序訊息防禦</h2>
+  </div>
+  <p class="sec-sub">並發寫入與延遲封包為何不能靠時間戳解決，以及 CAS 如何把競態變成可控重試。</p>
+  <p>
+    一份 Shadow 往往同時被多個角色修改：手機 App 使用者手動調整溫度、後台排程任務套用夜間節能策略、現場裝置回報最新硬體狀態，
+    再加上行動網路的封包重傳與延遲抵達。如果 Shadow Service 採用「誰最後到達就寫入誰（Last-Write-Wins, LWW）」而不做版本檢查，
+    就會出現兩種致命事故：
+  </p>
+  <ul>
+    <li><strong>雲端並發的遺失更新（Lost Update）</strong>：維運人員 A 與排程服務 B 同時讀到 <code>v=5</code>；A 把 <code>reportInterval</code> 改成 <code>15</code> 並寫入成功；B 基於舊快照把一份舊設定覆寫上去，A 的修改被靜默抹除。</li>
+    <li><strong>亂序封包的狀態回退（Stale Regression）</strong>：雲端先發 <code>v=6</code>（<code>interval=30</code>），兩秒後改發 <code>v=7</code>（<code>interval=15</code>）；網路抖動讓 <code>v=7</code> 先到裝置並套用完成，延遲的 <code>v=6</code> 隨後抵達，如果裝置沒驗版本，就會把剛更新好的設定倒退回 <code>30</code>。</li>
+  </ul>
+
+  <h3>為什麼不能依賴客戶端時間戳？</h3>
+  <p>
+    許多初學者會直覺想用「比較請求裡帶的 <code>updatedAt</code> 時間戳，較新者勝出」來解亂序。
+    這在 IoT 場景幾乎必然出事：低成本 MCU 沒有電池供電的 RTC，斷電重啟後時鐘常歸零到 1970 年或漂移數十分鐘；
+    即使在雲端微服務之間，跨主機 NTP 校時也有數十毫秒誤差。
+    因此唯一可靠的順序來源，是 <strong>Shadow Service 單點維護的單調遞增整數 <code>version</code></strong>（每成功提交一次寫入即 <var>v</var> &rarr; <var>v + 1</var>）。
+  </p>
+
+  <h3>兩端防線：雲端 CAS 樂觀鎖 ＋ 裝置端高水位門檻</h3>
+  <p>
+    完整的並發與亂序防禦由兩條對稱規則組成：
+  </p>
+  <ol>
+    <li><strong>雲端寫入端（Optimistic Locking / CAS）</strong>：寫入者在請求中帶上讀到的 <code>version</code>（AWS）或 HTTP <code>If-Match: ETag</code>（Azure）。Shadow Service 以原子條件更新（如資料庫條件寫入 <code>WHERE version = expectedVersion</code>）檢驗；吻合才寫入並遞增版本，不吻合直接回傳 <code>409 Conflict</code>，迫使寫入者重讀最新版本、合併後再重試。</li>
+    <li><strong>裝置接收端（Monotonic High-Water Mark）</strong>：裝置在非揮發性記憶體（Flash / NVS）保存 <code>lastAppliedVersion</code>。每次收到 <code>delta</code> 訊息先檢查 <code>msg.version &gt; lastAppliedVersion</code>；若收到較舊版本則直接丟棄，絕不讓設定倒退。</li>
+  </ol>
+
+  <pre class="mermaid">
+sequenceDiagram
+    participant A as 維運人員 A
+    participant B as 排程服務 B
+    participant S as Shadow 服務
+    A->>S: GET shadow (v=5)
+    B->>S: GET shadow (v=5)
+    A->>S: UPDATE desired (expect v=5)
+    S-->>A: 200 OK (v=6)
+    B->>S: UPDATE desired (expect v=5)
+    S-->>B: 409 Conflict (now v=6)
+    B->>S: GET shadow (v=6)
+    B->>S: UPDATE merged (expect v=6)
+    S-->>B: 200 OK (v=7)
+  </pre>
+  <p class="cap">樂觀鎖把靜默覆蓋轉成顯式的 409 Conflict：衝突的寫入者重讀 v=6、確認未與 A 互斥後再以 expect v=6 重試提交。</p>
+
+  <div class="callout accent">
+    <div class="c-title"><span class="ic">關鍵</span>409 Conflict 是保護生效，不是系統故障</div>
+    <p>
+      在監控與設計上，應將「被樂觀鎖擋下的過期寫入」視為正確性不變量發揮作用的證據；真正可怕的是關掉版本檢查後「全部回 200 OK，但線上設定悄悄回退」的靜默資料損毀。
+      唯一的例外是「強制覆蓋型」單一寫手（例如只有一個權威控制面負責寫某個 Named Shadow），這類場景才允許省略 <code>expectedVersion</code>。
+    </p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>放棄不可靠的客戶端時間戳，改以 Shadow Service 單調遞增版本號搭配雲端 CAS 樂觀鎖（409 重試）與裝置端高水位過濾，同時防堵並發覆寫與亂序回退。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s4">
+  <div class="sec-head">
+    <span class="sec-num">04</span>
+    <h2>離線與重連收斂：狀態機與互動模擬</h2>
+  </div>
+  <p class="sec-sub">離線期間多次改設定為何自動合併，以及重連時的訂閱順序與硬體套用失敗處理。</p>
+  <p>
+    裝置離線期間如果雲端連續修改了三次取樣間隔（<code>60s → 30s → 20s → 15s</code>），裝置重新連網時需要把這三個中間版本依序跑完嗎？
+    答案是<strong>不需要</strong>。因為 Device Shadow 是<strong>狀態驅動（Level-Triggered）</strong>而非事件佇列（Edge-Triggered）：
+    離線期間的多次更新都在雲端 Shadow 文件上原地合併（Coalescing），最後只留下最新的一份 <code>desired</code> 與對應的單一 <code>delta</code>。
+    這對頻寬昂貴、電量緊繃的現場裝置至關重要——它只需要套用一次最終目標，就能直接跨過所有過期中間態。
+  </p>
+
+  <h3>重連同步的關鍵細節：先訂閱，再拉取（Subscribe-Before-Get）</h3>
+  <p>
+    裝置從斷網或深度休眠醒來後，同步流程有一個極容易忽略的競態視窗：如果裝置先發 <code>/shadow/get</code> 取得完整文件，再訂閱 <code>/shadow/update/delta</code>，
+    那在「發 <code>get</code> 到完成訂閱」這幾百毫秒之間雲端寫入的新設定就會漏掉。因此標準的重連順序必須是：
+  </p>
+  <ol>
+    <li><strong>建立連線並先訂閱主題</strong>：依序訂閱 <code>/update/delta</code>、<code>/get/accepted</code>、<code>/update/accepted</code>、<code>/update/rejected</code>（確認 SUBACK 完成）。</li>
+    <li><strong>主動拉取最新 Shadow（<code>/get</code>）</strong>：拿回最新的 <code>desired</code>、<code>reported</code>（或 <code>delta</code>）與 <code>version</code>。注意：裝置在離線期間錯過了即時推播的 <code>/update/delta</code> 事件，因此<strong>重連時絕不能只等推播</strong>，必須主動發一次 <code>/get</code> 補齊狀態。</li>
+    <li><strong>驗證、套用與原子持久化</strong>：檢查 <code>version &gt; lastAppliedVersion</code>，驗證數值在硬體安全範圍內，套用設定並把新設定與版本號寫入非揮發性儲存。</li>
+    <li><strong>回報實際生效值到 <code>reported</code></strong>：即使某欄位套用失敗，也必須回報「實際生效值＋失敗原因碼」，絕不能為了消掉 <code>delta</code> 而謊報成功。</li>
+  </ol>
+
+  <div class="ds-lane">
+    <div class="lh">時刻</div><div class="lh">雲端應用</div><div class="lh">Shadow 服務</div><div class="lh">現場裝置</div>
+    <div class="lt">t1</div>
+    <div class="lc">—</div>
+    <div class="lc">v=1，desired=reported (interval:60)</div>
+    <div class="lc bad">進入地下室，網路中斷</div>
+    <div class="lt">t2</div>
+    <div class="lc act">改 interval=30，再改 interval=15</div>
+    <div class="lc warn">合併成 v=3，delta={interval:15}（暫無在線推播）</div>
+    <div class="lc">離線中（不知情）</div>
+    <div class="lt">t3</div>
+    <div class="lc">—</div>
+    <div class="lc">收到 SUBACK 後回覆 /get (v=3)</div>
+    <div class="lc act">重連：先訂閱 delta，再發 /get</div>
+    <div class="lt">t4</div>
+    <div class="lc">—</div>
+    <div class="lc">v=3 等待裝置回報</div>
+    <div class="lc ok">直接套用 interval=15，存 lastVersion=3</div>
+    <div class="lt">t5</div>
+    <div class="lc ok">查詢已見最新 reported</div>
+    <div class="lc ok">v=4，delta 清空為 {}（收斂）</div>
+    <div class="lc ok">回報 reported.interval=15</div>
+  </div>
+  <p class="cap">離線期間的兩次雲端更新（30 與 15）自動合併為單一 delta；裝置重連後先訂閱再 /get，跳過中間態直接收斂到 15。</p>
+  <div class="demo" id="demo-shadow-sm">
+    <div class="demo-bar">
+      <span class="label">互動 · Device Shadow 狀態機與樂觀鎖模擬器</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;color:var(--text-2)">切換鎖定策略、離線視窗或注入自訂事件，觀察三態與版本號如何演進</span>
+    </div>
+    <div class="demo-body">
+      <div class="ds-controls">
+        <div class="seg" id="ds-lock-seg" role="group" aria-label="版本樂觀鎖模式">
+          <button type="button" data-lock="on" aria-pressed="true">啟用樂觀鎖 (CAS)</button>
+          <button type="button" data-lock="off" aria-pressed="false">無鎖直接覆寫</button>
+        </div>
+        <label class="ds-check">
+          <input type="checkbox" id="ds-offline-chk" checked>
+          <span>雲端改設定時裝置離線</span>
+        </label>
+        <label class="ds-check">
+          <input type="checkbox" id="ds-stale-chk" checked>
+          <span>注入延遲過期寫入</span>
+        </label>
+        <label class="ds-range-field">
+          <span>目標頻率</span>
+          <input type="range" id="ds-target-interval" min="10" max="60" step="5" value="15">
+          <span class="ds-range-val" id="ds-target-interval-val">15s</span>
+        </label>
+      </div>
+
+      <div class="ds-action-line">
+        <div class="ds-nav-btns">
+          <button type="button" class="btn" id="ds-prev">上一步</button>
+          <button type="button" class="btn primary" id="ds-next">下一步</button>
+          <button type="button" class="btn" id="ds-reset">重置</button>
+        </div>
+        <div class="ds-inject-btns" id="ds-inject-wrap">
+          <span class="ds-inject-label">自訂注入：</span>
+          <button type="button" class="btn ds-sm" data-inject="cloud_log">+ 雲端改 logLevel</button>
+          <button type="button" class="btn ds-sm" data-inject="stale_write">+ 過期寫入</button>
+          <button type="button" class="btn ds-sm" data-inject="device_report">+ 裝置回報</button>
+          <button type="button" class="btn ds-sm" data-inject="toggle_conn">+ 斷線/重連</button>
+          <button type="button" class="btn ds-sm" data-inject="clear_debug">+ 清除 debug 鍵</button>
+        </div>
+      </div>
+
+      <div class="ds-rail" id="ds-rail" aria-label="事件時間軸"></div>
+
+      <div class="ds-triad">
+        <div class="ds-doc-card">
+          <div class="ds-doc-head">
+            <span class="ds-doc-name">state.desired</span>
+            <span class="ds-doc-badge wait" id="ds-desired-badge">雲端意圖</span>
+          </div>
+          <div class="ds-doc-list" id="ds-desired-list"></div>
+        </div>
+        <div class="ds-doc-card">
+          <div class="ds-doc-head">
+            <span class="ds-doc-name">state.reported</span>
+            <span class="ds-doc-badge ok" id="ds-reported-badge">在線</span>
+          </div>
+          <div class="ds-doc-list" id="ds-reported-list"></div>
+        </div>
+        <div class="ds-doc-card">
+          <div class="ds-doc-head">
+            <span class="ds-doc-name">state.delta</span>
+            <span class="ds-doc-badge ok" id="ds-delta-badge">已收斂</span>
+          </div>
+          <div class="ds-doc-list" id="ds-delta-list"></div>
+        </div>
+      </div>
+
+      <div class="ds-summary-grid">
+        <div class="ds-kpi-card">
+          <div class="ds-kpi-label">文件版本</div>
+          <div class="ds-kpi-val" id="ds-kpi-ver">v1</div>
+        </div>
+        <div class="ds-kpi-card" id="ds-kpi-rej-card">
+          <div class="ds-kpi-label">409 攔截（保護）</div>
+          <div class="ds-kpi-val" id="ds-kpi-rej">0</div>
+        </div>
+        <div class="ds-kpi-card" id="ds-kpi-lost-card">
+          <div class="ds-kpi-label">靜默覆蓋（事故）</div>
+          <div class="ds-kpi-val" id="ds-kpi-lost">0</div>
+        </div>
+        <div class="ds-kpi-card">
+          <div class="ds-kpi-label">離線合併次數</div>
+          <div class="ds-kpi-val" id="ds-kpi-coal">0</div>
+        </div>
+        <div class="ds-kpi-card" id="ds-kpi-delta-card">
+          <div class="ds-kpi-label">待收斂 Delta 鍵</div>
+          <div class="ds-kpi-val" id="ds-kpi-delta">0</div>
+        </div>
+      </div>
+
+      <div class="status-line" id="ds-sm-status">載入狀態機中…</div>
+
+      <div class="legend">
+        <span><i class="dot ns-idle"></i>尚未執行 / 初始</span>
+        <span><i class="dot ns-wait"></i>雲端更新待套用</span>
+        <span><i class="dot ns-lock"></i>離線合併暫存</span>
+        <span><i class="dot ns-ok"></i>已收斂 / 409 攔截成功</span>
+        <span><i class="dot ns-bad"></i>斷線 / 無鎖覆蓋事故</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>Shadow 是狀態驅動而非事件佇列：離線期間多次寫入在雲端自動合併，裝置重連後採「先訂閱 delta、再 /get 拉取、驗證套用後回報 reported」完成收斂。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s5">
+  <div class="sec-head">
+    <span class="sec-num">05</span>
+    <h2>分層設定模型與百萬裝置物化</h2>
+  </div>
+  <p class="sec-sub">用 Base／Region／Group／Device 四層覆寫管理異質車隊，並安全扇出到每台裝置的 Shadow。</p>
+  <p>
+    只有十台裝置時，工程師可以直接手動更新每台裝置的 Shadow。但當平台管理 50 萬台跨區域、跨硬體世代、不同電池規格的異質裝置時，
+    「逐台寫 Shadow」與「全部共用一份設定」都行不通：前者維護成本爆炸，後者無法處理區域合規（例如歐盟 GDPR 端點）、機型差異（太陽能低功耗 vs 插電版）與單機除錯需求。
+  </p>
+
+  <h3>四層繼承與覆寫優先序</h3>
+  <p>
+    實務上大型 IoT 平台會在 Shadow 上方建立一層<strong>分層設定模型（Layered Configuration）</strong>，把設定拆成四個由泛到專的層級，
+    預設遵守「<strong>越具體的層優先權越高</strong>」的繼承規則：
+  </p>
+  <ol>
+    <li><strong>Base（全域基礎層）</strong>：所有裝置的保守安全預設值（例如 <code>reportIntervalSec: 60</code>、<code>logLevel: "warn"</code>），保證新出廠裝置即使未綁定任何群組也有合法設定。</li>
+    <li><strong>Region（區域／合規層）</strong>：依部署地理區域覆寫端點 URL、時區、加密規範（例如歐盟區強制 <code>tlsMinVersion: "1.3"</code>）。此層常支援<strong>合規鎖定（Policy Lock / Pin）</strong>，標記為鎖定的欄位禁止下層（Group 或 Device）降級或覆寫。</li>
+    <li><strong>Group / Fleet（裝置群組層）</strong>：依硬體型號、客戶租戶或業務角色分群（例如「冷鏈高精度車隊」將取樣間隔壓到 15 秒、「偏鄉太陽能站」放大批次量以省電）。</li>
+    <li><strong>Device Override（單機覆寫層）</strong>：僅針對單一故障裝置暫時打開 <code>logLevel: "debug"</code> 或注入感測器校準偏移量。<strong>強烈建議為單機覆寫附上 TTL（過期時間）</strong>，到期自動退回繼承上層設定，避免累積永久性的設定漂移（Config Drift）。</li>
+  </ol>
+
+  <div class="ds-svg-box">
+    <svg viewBox="0 0 720 278" style="width:100%; height:auto" role="img" aria-labelledby="ds-layer-svg-title">
+      <title id="ds-layer-svg-title">四層分層設定繼承、合規鎖定與雲端物化至 Device Shadow 流程圖</title>
+      <defs>
+        <marker id="ds-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#6b7078"/>
+        </marker>
+        <marker id="ds-arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#4d7d68"/>
+        </marker>
+        <marker id="ds-arr-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#3f6188"/>
+        </marker>
+      </defs>
+
+      <!-- Background panel -->
+      <rect x="0" y="0" width="720" height="278" rx="8" fill="#fafaf9"/>
+
+      <!-- Layer 0: Base -->
+      <rect x="18" y="18" width="210" height="50" rx="7" fill="#ffffff" stroke="#dedcd8" stroke-width="1.2"/>
+      <text x="30" y="38" font-family="var(--mono)" font-size="12" font-weight="700" fill="#262a2f">L0 · Base 全域預設</text>
+      <text x="30" y="56" font-family="var(--mono)" font-size="11" fill="#6b7078">interval:60  log:"warn"  tls:1.2</text>
+
+      <!-- Layer 1: Region -->
+      <rect x="18" y="82" width="210" height="54" rx="7" fill="#eef2f7" stroke="#3f6188" stroke-width="1.4"/>
+      <text x="30" y="102" font-family="var(--mono)" font-size="12" font-weight="700" fill="#3f6188">L1 · Region (eu-central)</text>
+      <text x="30" y="121" font-family="var(--mono)" font-size="11" fill="#262a2f">endpoint:eu  tls:1.3 [LOCK]</text>
+
+      <!-- Layer 2: Group -->
+      <rect x="18" y="150" width="210" height="50" rx="7" fill="#f6f0e7" stroke="#a3743e" stroke-width="1.4"/>
+      <text x="30" y="170" font-family="var(--mono)" font-size="12" font-weight="700" fill="#a3743e">L2 · Group (cold-chain)</text>
+      <text x="30" y="188" font-family="var(--mono)" font-size="11" fill="#262a2f">interval:15  batchMax:80</text>
+
+      <!-- Layer 3: Device -->
+      <rect x="18" y="214" width="210" height="50" rx="7" fill="#eef4f1" stroke="#4d7d68" stroke-width="1.4"/>
+      <text x="30" y="234" font-family="var(--mono)" font-size="12" font-weight="700" fill="#4d7d68">L3 · Device (#dev-4091)</text>
+      <text x="30" y="252" font-family="var(--mono)" font-size="11" fill="#262a2f">log:"debug" (TTL 24h)  tls:1.2?</text>
+
+      <!-- Arrows into Merger -->
+      <line x1="228" y1="43" x2="294" y2="120" stroke="#6b7078" stroke-width="1.3" marker-end="url(#ds-arr)"/>
+      <line x1="228" y1="109" x2="294" y2="132" stroke="#3f6188" stroke-width="1.5" marker-end="url(#ds-arr-acc)"/>
+      <line x1="228" y1="175" x2="294" y2="148" stroke="#6b7078" stroke-width="1.3" marker-end="url(#ds-arr)"/>
+      <line x1="228" y1="239" x2="294" y2="162" stroke="#4d7d68" stroke-width="1.3" marker-end="url(#ds-arr-ok)"/>
+
+      <!-- Cloud Materializer Box -->
+      <rect x="300" y="92" width="152" height="96" rx="8" fill="#ffffff" stroke="#3f6188" stroke-width="1.8"/>
+      <text x="376" y="118" text-anchor="middle" font-family="var(--mono)" font-size="12" font-weight="700" fill="#262a2f">Cloud Materializer</text>
+      <text x="376" y="138" text-anchor="middle" font-family="var(--sans)" font-size="11" fill="#6b7078">1. L3 &gt; L2 &gt; L1 &gt; L0</text>
+      <text x="376" y="156" text-anchor="middle" font-family="var(--sans)" font-size="11" fill="#4d7d68">2. 套用 LOCK 攔截降級</text>
+      <text x="376" y="174" text-anchor="middle" font-family="var(--sans)" font-size="11" fill="#6b7078">3. 批次限流寫入 Shadow</text>
+
+      <!-- Arrow to Shadow -->
+      <line x1="452" y1="140" x2="496" y2="140" stroke="#3f6188" stroke-width="1.8" marker-end="url(#ds-arr-acc)"/>
+
+      <!-- Materialized Shadow Output -->
+      <rect x="504" y="42" width="198" height="196" rx="8" fill="#ffffff" stroke="#dedcd8" stroke-width="1.4"/>
+      <rect x="504" y="42" width="198" height="30" rx="8" fill="#eef2f7"/>
+      <text x="516" y="62" font-family="var(--mono)" font-size="12" font-weight="700" fill="#3f6188">Shadow desired (#4091)</text>
+
+      <text x="516" y="96" font-family="var(--mono)" font-size="11.5" fill="#262a2f">interval: 15</text>
+      <text x="690" y="96" text-anchor="end" font-family="var(--mono)" font-size="11" fill="#a3743e">← Group</text>
+
+      <text x="516" y="122" font-family="var(--mono)" font-size="11.5" fill="#262a2f">logLevel: "debug"</text>
+      <text x="690" y="122" text-anchor="end" font-family="var(--mono)" font-size="11" fill="#4d7d68">← Device</text>
+
+      <text x="516" y="148" font-family="var(--mono)" font-size="11.5" fill="#262a2f">endpoint: "eu"</text>
+      <text x="690" y="148" text-anchor="end" font-family="var(--mono)" font-size="11" fill="#3f6188">← Region</text>
+
+      <text x="516" y="174" font-family="var(--mono)" font-size="11.5" fill="#4d7d68" font-weight="700">tlsMin: "1.3"</text>
+      <text x="690" y="174" text-anchor="end" font-family="var(--mono)" font-size="11" fill="#4d7d68">← LOCKED</text>
+
+      <text x="516" y="200" font-family="var(--mono)" font-size="11.5" fill="#262a2f">batchMax: 80</text>
+      <text x="690" y="200" text-anchor="end" font-family="var(--mono)" font-size="11" fill="#a3743e">← Group</text>
+
+      <text x="516" y="224" font-family="var(--sans)" font-size="11" fill="#6b7078">裝置只讀單一扁平文件，免合併</text>
+    </svg>
+  </div>
+  <p class="cap">雲端物化器在寫入 Shadow 前完成四層合併與合規鎖定檢驗（例如 Region 鎖住 TLS 1.3 攔截單機降級），現場裝置只需消費單一扁平 desired。</p>
+
+  <h3>物化（Materialization）該在雲端做，還是裝置端做？</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>比較維度</th>
+          <th>雲端物化（Cloud Materialization）</th>
+          <th>裝置端合併（Device-side Merge）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>裝置端複雜度</td>
+          <td class="hl">極低：只讀一份扁平 Shadow，適合 RAM &lt; 256 KB 的 MCU</td>
+          <td>高：裝置需訂閱多份層級文件並實作合併與鎖定邏輯</td>
+        </tr>
+        <tr>
+          <td>稽核與可視性</td>
+          <td class="hl">單一真相來源：雲端直接查 Shadow 就知道最終生效值</td>
+          <td>難除錯：需在雲端重演與韌體同版的合併演算法才能推算</td>
+        </tr>
+        <tr>
+          <td>群組變更扇出成本</td>
+          <td>高：修改 Base 影響 50 萬台時，必須背景批次寫入 50 萬份 Shadow</td>
+          <td class="hl">低：只改一份群組設定檔，裝置輪詢或訂閱群組主題即可</td>
+        </tr>
+        <tr>
+          <td>漸進推出（Canary）</td>
+          <td class="hl">天然支援：Rollout Worker 依 1% → 10% → 100% 寫入目標 Shadow</td>
+          <td>需額外設計版本路由或分批切換群組標籤</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">大多數企業 IoT 平台採「雲端物化＋非同步分批 Rollout」：用背景扇出佇列的寫入延遲，換取裝置端極簡、可稽核且能金絲雀發布的設定系統。</p>
+
+  <h3>防堵扇出風暴（Fan-out Throttling）</h3>
+  <p>
+    採用雲端物化時，絕對不能在 API 請求裡用同步迴圈改寫 50 萬台裝置的 Shadow：那不只會立刻打爆 Shadow Service 的寫入 TPS 配額，
+    更會讓 50 萬台在線裝置在同一秒收到 <code>delta</code> 並同時回報 <code>reported</code>，引發自我造成的 DDoS。
+    正確架構是把「層級設定版本更新」交給<strong>非同步 Rollout Controller</strong>：
+    先針對 1% 金絲雀群組物化並觀察 <code>reported</code> 收斂率與錯誤率，確認健康後再以 Token Bucket 限速（例如每秒 2,000 筆 Shadow Update）逐波推進。
+  </p>
+
+  <div class="oneliner">
+    <b>一句話答法</b>分層設定把異質車隊抽象成 Base／Region／Group／Device 四層覆寫（配 Policy Lock 與單機 TTL），再由雲端 Rollout Controller 限流金絲雀物化到各裝置的 Shadow。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s6">
+  <div class="sec-head">
+    <span class="sec-num">06</span>
+    <h2>分層覆寫解析器與配額試算</h2>
+  </div>
+  <p class="sec-sub">動手調整各層參數、合規鎖定與規則條目數，即時驗證來源層歸屬與文件上限。</p>
+  <p>
+    分層設定在實務上最常出問題的兩個環節，分別是<strong>來源層覆蓋不透明</strong>（不知道某台裝置為何跑到這個值，尤其遇到 Region 合規鎖定時）
+    與<strong>文件體積配額爆表</strong>（AWS Classic Shadow 上限為 <strong>8 KB</strong>，Azure Device Twin 的 <code>desired</code> 區塊上限為 <strong>32 KB</strong>）。
+    一旦有人把動態白名單或數百條規則塞進 Shadow，單一文件的 JSON 體積很快就會突破上限導致 <code>413 Payload Too Large</code>。
+  </p>
+  <p>
+    下方模擬器實作了完整的四層合併引擎：你可以切換目標平台上限、編輯每一層的設定與合規鎖定、並拉動單機規則條目數，
+    即時檢視每個欄位的來源層（Provenance）、被遮蔽或攔截的覆寫數、與裝置現況（預設 <code>reported</code>）相比的待下發 Delta 鍵數，以及 Shadow 配額佔用率。
+  </p>
+  <div class="demo" id="demo-layered-cfg">
+    <div class="demo-bar">
+      <span class="label">互動 · 分層設定覆寫與來源層解析器</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;color:var(--text-2)">編輯四層覆寫與合規鎖定，即時重算最終 Desired、來源層與配額壓力</span>
+    </div>
+    <div class="demo-body">
+      <div class="ds-controls">
+        <div class="seg" id="ds-plat-seg" role="group" aria-label="目標平台文件配額">
+          <button type="button" data-plat="aws" aria-pressed="true">AWS Classic Shadow (8 KB)</button>
+          <button type="button" data-plat="azure" aria-pressed="false">Azure Device Twin (32 KB)</button>
+        </div>
+        <button type="button" class="btn" id="ds-cfg-reset">重置預設分層</button>
+      </div>
+
+      <div class="ds-layer-grid">
+        <div class="ds-layer-card">
+          <div class="ds-layer-head">
+            <span class="ds-layer-title">L0 · Base 全域基礎層</span>
+            <span class="ds-layer-prio">優先序 1（最低）</span>
+          </div>
+          <label class="ds-field">
+            <span>reportIntervalSec</span>
+            <span class="ds-field-ctrl">
+              <input type="range" id="ds-base-interval" min="10" max="120" step="5" value="60">
+              <span class="ds-range-val" id="ds-base-interval-val">60s</span>
+            </span>
+          </label>
+          <label class="ds-field">
+            <span>logLevel</span>
+            <select id="ds-base-log">
+              <option value="warn" selected>"warn"</option>
+              <option value="info">"info"</option>
+              <option value="debug">"debug"</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="ds-layer-card">
+          <div class="ds-layer-head">
+            <span class="ds-layer-title">L1 · Region 區域合規層</span>
+            <span class="ds-layer-prio">優先序 2（可鎖定）</span>
+          </div>
+          <label class="ds-field">
+            <span>ingestEndpoint</span>
+            <select id="ds-reg-endpoint">
+              <option value="us-east">us-east-1</option>
+              <option value="eu-central" selected>eu-central-1</option>
+              <option value="ap-northeast">ap-northeast-1</option>
+            </select>
+          </label>
+          <label class="ds-field">
+            <span>合規鎖定 tlsMinVersion = 1.3</span>
+            <input type="checkbox" id="ds-reg-tlspin" checked>
+          </label>
+        </div>
+
+        <div class="ds-layer-card">
+          <div class="ds-layer-head">
+            <span class="ds-layer-title">L2 · Group 裝置群組層</span>
+            <span class="ds-layer-prio">優先序 3</span>
+          </div>
+          <label class="ds-field">
+            <span>reportIntervalSec</span>
+            <select id="ds-grp-interval">
+              <option value="inherit">繼承 (null)</option>
+              <option value="30">30s</option>
+              <option value="15" selected>15s</option>
+              <option value="5">5s</option>
+            </select>
+          </label>
+          <label class="ds-field">
+            <span>batchMax</span>
+            <span class="ds-field-ctrl">
+              <input type="range" id="ds-grp-batch" min="10" max="200" step="10" value="80">
+              <span class="ds-range-val" id="ds-grp-batch-val">80</span>
+            </span>
+          </label>
+        </div>
+
+        <div class="ds-layer-card">
+          <div class="ds-layer-head">
+            <span class="ds-layer-title">L3 · Device 單機覆寫層</span>
+            <span class="ds-layer-prio">優先序 4（最高）</span>
+          </div>
+          <label class="ds-field">
+            <span>logLevel</span>
+            <select id="ds-dev-log">
+              <option value="inherit">繼承 (null)</option>
+              <option value="debug" selected>"debug" (除錯)</option>
+              <option value="error">"error"</option>
+            </select>
+          </label>
+          <label class="ds-field">
+            <span>嘗試覆寫 tlsMinVersion</span>
+            <select id="ds-dev-tls">
+              <option value="inherit">繼承 (null)</option>
+              <option value="1.2" selected>"1.2" (降級測試)</option>
+              <option value="1.3">"1.3"</option>
+            </select>
+          </label>
+          <label class="ds-field">
+            <span>內嵌規則條目數</span>
+            <span class="ds-field-ctrl">
+              <input type="range" id="ds-dev-rules" min="0" max="180" step="10" value="10">
+              <span class="ds-range-val" id="ds-dev-rules-val">10</span>
+            </span>
+          </label>
+        </div>
+      </div>
+
+      <div class="ds-cfg-kpis">
+        <div class="ds-kpi-card">
+          <div class="ds-kpi-label">覆寫層來源佔比</div>
+          <div class="ds-kpi-val" id="ds-cfg-overridden">0%</div>
+        </div>
+        <div class="ds-kpi-card">
+          <div class="ds-kpi-label">遮蔽／鎖定攔截數</div>
+          <div class="ds-kpi-val" id="ds-cfg-shadowed">0</div>
+        </div>
+        <div class="ds-kpi-card">
+          <div class="ds-kpi-label">待下發 Delta 鍵數</div>
+          <div class="ds-kpi-val" id="ds-cfg-delta-cnt">0</div>
+        </div>
+        <div class="ds-kpi-card" id="ds-cfg-bytes-card">
+          <div class="ds-kpi-label">預估 Shadow 體積</div>
+          <div class="ds-kpi-val" id="ds-cfg-bytes">0 B</div>
+        </div>
+      </div>
+
+      <div class="ds-quota-box">
+        <div class="ds-quota-meta">
+          <span id="ds-quota-label">AWS Classic Shadow 文件配額 (8,192 B)</span>
+          <strong style="font-family:var(--mono)" id="ds-quota-pct">0%</strong>
+        </div>
+        <div class="ds-quota-track">
+          <div class="ds-quota-fill" id="ds-quota-fill"></div>
+        </div>
+      </div>
+
+      <div class="tbl-wrap" style="margin-bottom:12px;">
+        <table>
+          <thead>
+            <tr>
+              <th>設定欄位</th>
+              <th>最終生效值</th>
+              <th>來源層</th>
+              <th>覆寫／鎖定脈絡</th>
+              <th>對比 Reported</th>
+            </tr>
+          </thead>
+          <tbody id="ds-prov-tbody"></tbody>
+        </table>
+      </div>
+
+      <pre class="ds-json-box"><code id="ds-cfg-json">{}</code></pre>
+
+      <div class="status-line" id="ds-cfg-status">載入分層解析結果中…</div>
+    </div>
+  </div>
+
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">架構</span>超過 Shadow 配額時，用 Claim Check 指標模式</div>
+    <p>
+      把上面模擬器的「內嵌規則條目數」拉高，很快就會看到 AWS Classic Shadow 衝破 8 KB 上限。
+      當設定檔包含大型白名單、地理圍籬多邊形或模型權重表時，正確模式是<strong>指標分離（Claim Check Pattern）</strong>：
+      Shadow 的 <code>desired</code> 只存 <code>{"rulesUrl":"https://.../v12.json","rulesSha256":"9f86..."}</code>（不到 200 Bytes），
+      由裝置下載並驗完 SHA-256 後再回報 <code>reported.rulesSha256</code>。或者將不同生命週期的設定拆成多份 Named Shadows。
+    </p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>分層設定必須讓每個欄位都能追溯來源層與合規鎖定狀態；當內嵌資料逼近 8 KB／32 KB 文件上限時，改以 URL＋雜湊指標或 Named Shadow 拆分。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s7">
+  <div class="sec-head">
+    <span class="sec-num">07</span>
+    <h2>實作對照：AWS Device Shadow vs Azure Device Twin</h2>
+  </div>
+  <p class="sec-sub">兩大雲端平台在 Delta 機制、並發控制、雲端標籤與多文件拆分上的設計取捨。</p>
+  <p>
+    雖然 AWS IoT Core 與 Azure IoT Hub 都圍繞「雲端持久狀態文件＋非同步收斂」的核心理念打造，但兩者在 Delta 計算位置、並發控制機制、雲端私有標籤與多文件拆分上有相當鮮明的設計取捨。
+    理解這些差異，在面試中被問到「如果自建 Shadow Service 要選哪一邊的語意」時能給出非常有說服力的判斷。
+  </p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>比較面向</th>
+          <th>AWS IoT Device Shadow</th>
+          <th>Azure IoT Hub Device Twin</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>文件結構</td>
+          <td><code>state.desired</code>、<code>state.reported</code>、<code>state.delta</code> + <code>metadata</code></td>
+          <td><code>properties.desired</code>、<code>properties.reported</code> + <code>tags</code>（雲端專用）</td>
+        </tr>
+        <tr>
+          <td>Delta 計算機制</td>
+          <td class="hl">伺服器端自動比對 <code>desired</code> 與 <code>reported</code>，並推播精簡 <code>/update/delta</code> 主題</td>
+          <td>無內建 Delta 主題；裝置訂閱 <code>$iothub/twin/PATCH/properties/desired/#</code> 收增量 patch，並於本地比對差異</td>
+        </tr>
+        <tr>
+          <td>並發樂觀鎖</td>
+          <td>文件級單調遞增整數 <code>version</code>（帶於 JSON payload 中檢驗，不符回 409）</td>
+          <td>整份文件以 HTTP <code>ETag</code>＋<code>If-Match</code> 控制；<code>desired</code> 與 <code>reported</code> 另各自維護 <code>$version</code></td>
+        </tr>
+        <tr>
+          <td>雲端私有中繼資料</td>
+          <td>Shadow 本體不含私有欄；群組與屬性另存於 Thing Registry／Billing Group</td>
+          <td class="hl">內建 <code>tags</code> 區塊（例如客戶 ID、維修站、金絲雀環），僅雲端可見可查，裝置永遠讀不到</td>
+        </tr>
+        <tr>
+          <td>單一文件體積上限</td>
+          <td>Classic 與每份 Named Shadow 預設 <strong>8 KB</strong>（Classic 可申請調高至 32 KB）</td>
+          <td class="hl"><code>tags</code>、<code>desired</code>、<code>reported</code> 各獨立 <strong>32 KB</strong></td>
+        </tr>
+        <tr>
+          <td>多模組／多文件拆分</td>
+          <td><strong>Named Shadows</strong>：單一 Thing 可掛多份獨立命名的 Shadow（各自獨立版本號與 IAM 權限）</td>
+          <td><strong>Module Twins</strong>：每台裝置下可為不同 Edge 模組建立獨立 Twin，隔離各容器設定</td>
+        </tr>
+        <tr>
+          <td>大規模查詢與派送</td>
+          <td>Fleet Indexing 搜尋 Shadow 欄位 ＋ AWS IoT Jobs 批次派發</td>
+          <td>SQL-like Twin Queries ＋ Automatic Device Management（依 <code>tags</code> 條件自動收斂）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">AWS 偏向極簡裝置端（伺服器幫算 Delta、體積小而拆 Named Shadows）；Azure 偏向雲端整合（內建 tags 查詢與 32 KB 寬鬆配額）。</p>
+
+  <h3>關鍵取捨一：伺服器算 Delta vs 裝置收 Desired Patch</h3>
+  <ul>
+    <li><strong>AWS 模式（Server-side Delta）</strong>：好處是極低規格的 MCU 根本不需要把整份 <code>desired</code> 與 <code>reported</code> 緩存在 RAM 裡做遞迴比對，收到 <code>/update/delta</code> 直接逐欄套用即可。代價是寫入 Shadow 時伺服器每次都要跑一次 diff，且若裝置回報的欄位型別與 <code>desired</code> 不一致（例如 <code>"15"</code> vs <code>15</code>），會造成 Delta 永遠消不掉。</li>
+    <li><strong>Azure 模式（Desired Patch + <code>$version</code>）</strong>：伺服器在 <code>desired</code> 更新時只把「本次改動的 patch 與新的 <code>$version</code>」推給裝置，裝置回報 <code>reported</code> 時常依慣例附上 <code>ac</code>（狀態碼 200/400）、<code>av</code>（對應的 desired <code>$version</code>）與 <code>ad</code>（說明文字）。這種結構讓雲端能精準區分「裝置尚未收到」與「裝置收到了但拒絕套用」，而不必把所有拒絕資訊硬塞進自訂欄位。</li>
+  </ul>
+
+  <h3>關鍵取捨二：單一巨型 Shadow vs Named Shadows／Module Twins</h3>
+  <p>
+    當同一台裝置（例如智慧充電樁或工業閘道器）同時由三個團隊維護——「網路連線組」調整 Wi-Fi/APN、「營運計費組」即時切換費率與啟用狀態、「診斷維運組」開關除錯日誌——把所有欄位塞在同一份 Classic Shadow 會有三個痛點：
+  </p>
+  <ol>
+    <li><strong>跨團隊寫入衝突（False 409）</strong>：計費組高頻寫入把文件 <code>version</code> 推升，導致診斷組的 CAS 寫入頻頻收到 409 Conflict，即使兩邊改的根本是互不相干的欄位。</li>
+    <li><strong>權限無法最小化</strong>：所有服務都要拿到同一份文件的寫入權，計費服務理論上可能誤改網路 APN 設定。</li>
+    <li><strong>無關流量與配額擠壓</strong>：單一文件容易觸頂 8 KB，且重連 <code>/get</code> 時被迫下載所有團隊的欄位。</li>
+  </ol>
+
+  <div class="callout accent">
+    <div class="c-title"><span class="ic">原則</span>何時該拆分 Named Shadow？</div>
+    <p>
+      經驗法則是依<strong>變更頻率、所屬團隊權限邊界、以及是否屬於不同硬體子模組</strong>來切分。
+      只要兩組設定的寫入頻率相差超過一個數量級（例如每分鐘變動的營業狀態 vs 每季變動的感測器校準），就應拆成獨立的 Named Shadow（如 <code>ops-state</code> 與 <code>calibration</code>），同時降低 409 衝突率、流量成本與爆炸半徑。
+    </p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>AWS 靠伺服器計算 Delta 與 Named Shadows 換取裝置端極簡與寫入隔離，Azure 靠內建 tags、32 KB 配額與 desired version 回執簡化車隊管理；多團隊共用裝置時必按頻率與權限拆檔。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s8">
+  <div class="sec-head">
+    <span class="sec-num">08</span>
+    <h2>生產環境陷阱與面試高頻考題</h2>
+  </div>
+  <p class="sec-sub">從 Delta 死循環、把 Shadow 當遙測庫，到百萬裝置重連風暴的實戰防禦。</p>
+  <h3>五個最常見的生產環境反模式</h3>
+
+  <div class="trap">
+    <span class="tn">陷阱 01</span>
+    <div>
+      <strong>Delta 死循環（Infinite Delta Loop）</strong>：雲端下發了一個超出硬體能力的設定（例如把感測器取樣頻率設成 1 Hz，但舊版硬體最快只支援 5 Hz）。如果裝置單純拒絕套用並持續回報 <code>reported.interval = 5</code>，雲端看 <code>desired (1) ≠ reported (5)</code> 就會在每次重連時無限重送同一個 Delta。
+      <br><em>解法</em>：裝置在 <code>reported</code> 回報實際值同時附上拒絕結構（如 <code>ackVersion</code>、<code>status: "rejected"</code>、<code>reason</code>），雲端控制面監聽到拒絕事件後中止重試並告警或退回合法值。
+    </div>
+  </div>
+
+  <div class="trap">
+    <span class="tn">陷阱 02</span>
+    <div>
+      <strong>把高頻遙測資料寫進 <code>reported</code>（Shadow Abuse）</strong>：每 5 秒把溫度、GPS 與電流讀數寫進 Shadow，讓每台裝置每天產生 17,280 次 Shadow Update。這會讓版本號暴衝、觸發大量 409 衝突、打爆 Shadow 寫入計費並阻塞真正重要的設定變更。
+      <br><em>解法</em>：高頻時間序列一律走 <strong>IoT Telemetry 寫入管線篇</strong> 的資料通道；Shadow 只放「需要查詢最新快照或參與設定收斂」的低頻屬性（例如最後連線版本、設定生效值、告警開關）。
+    </div>
+  </div>
+
+  <div class="trap">
+    <span class="tn">陷阱 03</span>
+    <div>
+      <strong>區域斷網恢復後的重連風暴（Thundering Herd）</strong>：電信商基地台或雲端區域短暫故障 5 分鐘，20 萬台裝置同時恢復連線並立刻發 <code>/shadow/get</code>，瞬間把 Shadow Service 讀寫容量打滿。
+      <br><em>解法</em>：裝置重連加入<strong>截斷指數退避＋隨機 Jitter</strong>（分散在數十秒至數分鐘內），並在連線握手或輕量摘要端點先比對 <code>version</code>，版本未變就不拉整份文件。
+    </div>
+  </div>
+
+  <div class="trap">
+    <span class="tn">陷阱 04</span>
+    <div>
+      <strong>沒有過期機制的單機覆寫債務（Stale Override Debt）</strong>：值班工程師為了查線上問題把 30 台裝置的單機覆寫改成 <code>logLevel: "debug"</code>，半年後沒人記得清，導致這些裝置永遠吃不到 Group 層的新政策且持續多付十倍日誌費用。
+      <br><em>解法</em>：單機覆寫強制要求填寫 <code>expiresAt</code> TTL 與原因工單號，到期自動刪除該層鍵值並觸發重新物化，並建立每週 Config Drift 稽核報表。
+    </div>
+  </div>
+
+  <div class="trap">
+    <span class="tn">陷阱 05</span>
+    <div>
+      <strong>誤把 Shadow 當成韌體傳輸層</strong>：試圖透過 Shadow 下發大型二進位檔或寫出複雜的韌體升級狀態機。Shadow 只能充當宣告「目標韌體版本號」的控制面訊號；真正的分塊下載、斷點續傳、簽章驗證與失敗自動回滾，必須交給 <strong>OTA 韌體更新篇</strong> 的專用服務。
+    </div>
+  </div>
+
+  <h3>面試高頻追問（點擊展開參考答法）</h3>
+
+  <details class="faq">
+    <summary>
+      <span><span class="q">Q1</span> 如果要自建支援 500 萬台裝置的 Device Shadow Service，底層儲存與寫入路徑該怎麼設計？</span>
+      <span class="chev">▸</span>
+    </summary>
+    <div class="ans">
+      <p>
+        每台裝置的 Shadow 都是嚴格依 <code>(tenantId, deviceId, shadowName)</code> 定位的單鍵文件（≤ 32 KB），幾乎沒有跨裝置的 ACID 交易需求，
+        因此非常適合以 <strong>Key-Value / Document Store（如 DynamoDB、Cassandra 配 LWT 或 Sharded PostgreSQL）</strong> 依 <code>deviceId</code> 雜湊分片儲存。
+      </p>
+      <p>
+        寫入路徑核心是<strong>單鍵原子條件寫入（Conditional Put / Update）</strong>：讀取當前文件 → 在無狀態 Shadow Worker 記憶體內執行 JSON Merge Patch 與 Delta 計算 → 以 <code>WHERE version = oldVersion</code> 條件提交並遞增 <code>version</code>。
+        提交成功後透過 Outbox 或 DynamoDB Streams 非同步發佈 <code>/update/accepted</code> 與 <code>/update/delta</code> 到 Message Broker，確保「狀態持久化」與「Delta 通知派送」不會雙寫不一致。
+      </p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary>
+      <span><span class="q">Q2</span> 裝置收到 Delta 後，設定套用到一半突然斷電重啟，系統會如何恢復一致？</span>
+      <span class="chev">▸</span>
+    </summary>
+    <div class="ans">
+      <p>
+        因為 Shadow 是狀態收斂模型，只要裝置遵守<strong>「先寫入本地持久化設定＋更新 <code>lastAppliedVersion</code>，最後才回報 <code>reported</code>」</strong>的順序，就能在兩種斷電時機下都保持安全：
+      </p>
+      <p>
+        <strong>時機 A（套用前或套用中斷電）</strong>：裝置還沒回報 <code>reported</code>，因此雲端 <code>delta</code> 仍在。重啟連網後執行「先訂閱再 <code>/get</code>」，會再次看到未收斂的 <code>delta</code> 並重試套用（要求設定套用本身具冪等性）。<br>
+        <strong>時機 B（本地已生效、但回報 <code>reported</code> 封包還沒送出就斷電）</strong>：重啟連網後裝置發 <code>/get</code> 或主動把本地實際設定上報到 <code>reported</code>，伺服器比對發現與 <code>desired</code> 相等後立刻清空 <code>delta</code>，不會重複觸發硬體重設。
+      </p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary>
+      <span><span class="q">Q3</span> 為什麼已經有 MQTT Retained Message，還需要獨立的 Device Shadow 服務？</span>
+      <span class="chev">▸</span>
+    </summary>
+    <div class="ans">
+      <p>
+        MQTT Retained Message（細節見 <strong>MQTT 與 IoT 訊息協定篇</strong>）只能為一個 Topic 保留「最後一條發佈的完整 Payload」，無法解決遠端設定同步的四個核心需求：
+        第一，它沒有 <code>desired</code> 與 <code>reported</code> 的雙向對照與 <code>delta</code> 差集計算；
+        第二，它不支援局部鍵級合併（Merge Patch），改一個欄位就必須覆寫整包，並發寫入必掉資料；
+        第三，Broker 不提供 CAS 版本樂觀鎖（409 Conflict）；
+        第四，無法對百萬台裝置的設定欄位做雲端查詢（例如查出全車隊有多少台尚未收斂到 <code>interval=15</code>）。
+      </p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary>
+      <span><span class="q">Q4</span> 區域層設定改動會影響 20 萬台裝置，如何設計安全的漸進式推出（Rollout）？</span>
+      <span class="chev">▸</span>
+    </summary>
+    <div class="ans">
+      <p>
+        將「設定定義變更」與「物化寫入各裝置 Shadow」解耦：變更先產生一個不可變的 Config Revision（如 <code>rev-42</code>），
+        再由 Rollout Controller 依波次篩選裝置（例如先 0.5% 內部測試機 → 5% 金絲雀 → 25% → 100%）。
+      </p>
+      <p>
+        每一波同時執行兩項防禦：<strong>寫入速率上限</strong>（避免打爆 Shadow DB 與 Broker）與<strong>自動熔斷條件</strong>（監控 <code>reported</code> 回傳的拒絕率、斷線率或重啟率；超過門檻自動暫停並切換回上一個 Revision 重新物化）。
+        離線裝置則不需要阻塞波次完成，只要其 Shadow 的 <code>desired</code> 已更新，未來上線時即自動收斂。
+      </p>
+    </div>
+  </details>
+
+  <div class="oneliner">
+    <b>一句話答法</b>生產級 Shadow 系統的核心紀律是：只存低頻設定不塞遙測、用回執打破 Delta 死循環、重連必加 Jitter、單機覆寫必設 TTL，並以漸進式 Rollout 保護大規模物化。
+  </div>
+</section>
