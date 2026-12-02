@@ -1,0 +1,810 @@
+<script>
+(function () {
+  "use strict";
+
+  /* (1) 常數與參數表 */
+    var PC_DEFAULT = { mode: "ab_watchdog", stage: 5, imageMB: 16, chunkKB: 64 };
+  var RO_DEFAULT = {
+    strategy: "exponential",
+    fleetSize: 10000,
+    batchPct: 2,
+    failRatePct: 6,
+    abortThresholdPct: 5,
+    ratePerMin: 200,
+    minSamples: 300
+  };
+
+  var PC_STAGES = [
+    { id: 0, code: "P0", name: "正常完成", progress: 1.0 },
+    { id: 1, code: "P1", name: "下載至 40%", progress: 0.40 },
+    { id: 2, code: "P2", name: "寫入 Flash 65%", progress: 0.65 },
+    { id: 3, code: "P3", name: "驗簽前斷電", progress: 1.0 },
+    { id: 4, code: "P4", name: "切 Boot Flag 瞬間", progress: 1.0 },
+    { id: 5, code: "P5", name: "試開機自檢崩潰", progress: 1.0 },
+    { id: 6, code: "P6", name: "Confirm 後斷電", progress: 1.0 }
+  ];
+
+  var ROLLOUT_SOAK_MIN = 15;
+  var ROLLOUT_IMG_MB = 8;
+  var DOWNLINK_KBPS = 512;
+  var WATCHDOG_TIMEOUT_SEC = 90;
+  var REBOOT_BASE_SEC = 18;
+
+  /* (2) compute* 純函式 */
+    function clampNum(v, lo, hi, fallback) {
+    var n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    if (n < lo) return lo;
+    if (n > hi) return hi;
+    return n;
+  }
+
+  function evalSinglePowerCut(mode, stage, imageKB, chunkKB) {
+    var info = PC_STAGES[stage] || PC_STAGES[0];
+    var writtenKB = Math.round(imageKB * info.progress);
+    var remainingKB = Math.max(0, imageKB - writtenKB);
+    var oneChunkLoss = Math.min(chunkKB, imageKB);
+    var resumeSec = Math.ceil((remainingKB * 8) / DOWNLINK_KBPS);
+
+    if (stage === 0 || stage === 6) {
+      return {
+        stageId: stage,
+        bootSlot: mode === "single" ? "主分區 (v1.5)" : "Slot B (v1.5)",
+        outcomeCode: "updated_new",
+        tagText: "新版運行",
+        tone: "ns-ok",
+        bricked: false,
+        rollbackTriggered: false,
+        wasteKB: 0,
+        downtimeSec: stage === 0 ? REBOOT_BASE_SEC : REBOOT_BASE_SEC + 6,
+        slotABadge: mode === "single" ? "已覆寫 v1.5" : "備份 v1.4",
+        slotATone: mode === "single" ? "ns-ok" : "ns-idle",
+        slotADesc: mode === "single"
+          ? "單分區已完成寫入並通過啟動，舊版 v1.4 已不復存在。"
+          : "舊版 v1.4 仍保留於此槽，作為下次更新的寫入目標。",
+        slotBBadge: mode === "single" ? "無獨立 Slot B" : "CONFIRMED v1.5",
+        slotBTone: mode === "single" ? "ns-idle" : "ns-ok",
+        slotBDesc: mode === "single"
+          ? "單分區架構未配置第二槽位。"
+          : "v1.5 已通過連雲自檢並鎖定為正式開機槽位。",
+        metaBadge: mode === "single" ? "直接開機" : "CONFIRMED (B)",
+        metaTone: "ns-ok",
+        metaDesc: stage === 0
+          ? "正常完成更新並確認提交，裝置穩定運行 v1.5。"
+          : "斷電發生在 Confirm 之後，Metadata 已永久指向 Slot B，復電直接以 v1.5 開機。",
+        summaryText: stage === 0
+          ? "無斷電干擾：完整寫入與自檢皆通過，裝置正常切換至 v1.5。"
+          : "Confirm 後才斷電：Boot Metadata 已鎖定新版，復電後直接從 v1.5 開機，無任何資料損失。"
+      };
+    }
+
+    if (mode === "single") {
+      if (stage === 1) {
+        return {
+          stageId: stage,
+          bootSlot: "主分區 (v1.4)",
+          outcomeCode: "safe_old",
+          tagText: "可續傳",
+          tone: "ns-wait",
+          bricked: false,
+          rollbackTriggered: false,
+          wasteKB: oneChunkLoss,
+          downtimeSec: REBOOT_BASE_SEC + resumeSec,
+          slotABadge: "運行 v1.4",
+          slotATone: "ns-ok",
+          slotADesc: "尚未開始覆寫主分區，暫存於外部緩衝的下載進度停在 40%。",
+          slotBBadge: "無獨立 Slot B",
+          slotBTone: "ns-idle",
+          slotBDesc: "單分區模式沒有第二槽，只能依賴暫存區續傳。",
+          metaBadge: "未切換",
+          metaTone: "ns-wait",
+          metaDesc: "復電後依 offset 續傳剩餘區塊，最多重抓最後一個未落盤區塊。",
+          summaryText: "下載階段斷電：尚未擦除主分區，復電後以 v1.4 開機並續傳，僅損失 " + oneChunkLoss + " KB。"
+        };
+      }
+      if (stage === 2 || stage === 3 || stage === 4) {
+        return {
+          stageId: stage,
+          bootSlot: "無法開機 (硬磚)",
+          outcomeCode: "bricked_hard",
+          tagText: "硬磚",
+          tone: "ns-bad",
+          bricked: true,
+          rollbackTriggered: false,
+          wasteKB: imageKB,
+          downtimeSec: 86400,
+          slotABadge: "損毀 / 半寫入",
+          slotATone: "ns-bad",
+          slotADesc: "主分區已被擦除並寫入部分 v1.5 位元組，復電後校驗失敗且無任何舊槽退路。",
+          slotBBadge: "無獨立 Slot B",
+          slotBTone: "ns-idle",
+          slotBDesc: "缺乏備援槽位，Bootloader 無法切回 v1.4。",
+          metaBadge: "損毀無效",
+          metaTone: "ns-bad",
+          metaDesc: "主分區映像不完整或未通過簽章驗證，必須派員拆機以燒錄器救磚。",
+          summaryText: "致命事故：單分區原地覆寫中途斷電，主分區已被破壞且沒有退路，裝置成為永久硬磚（需現場派車維修）。"
+        };
+      }
+      return {
+        stageId: stage,
+        bootSlot: "主分區 (軟磚失聯)",
+        outcomeCode: "bricked_soft",
+        tagText: "軟磚",
+        tone: "ns-bad",
+        bricked: true,
+        rollbackTriggered: false,
+        wasteKB: imageKB,
+        downtimeSec: 86400,
+        slotABadge: "崩潰 v1.5",
+        slotATone: "ns-bad",
+        slotADesc: "舊版 v1.4 已被蓋掉，新版 v1.5 開機自檢崩潰或無法連雲，陷入反覆重啟。",
+        slotBBadge: "無獨立 Slot B",
+        slotBTone: "ns-idle",
+        slotBDesc: "沒有舊版槽位可供回滾。",
+        metaBadge: "無回滾退路",
+        metaTone: "ns-bad",
+        metaDesc: "即使 Watchdog 重啟裝置，仍只能再次跳進壞掉的 v1.5。",
+        summaryText: "致命事故：單分區無舊版退路，新版自檢崩潰後裝置永遠失聯，只能人工現場刷機。"
+      };
+    }
+
+    if (stage === 1 || stage === 2 || stage === 3) {
+      var stageWaste = stage === 3 ? 0 : oneChunkLoss;
+      var stageNote = stage === 3
+        ? "寫入已完成但尚未驗簽，復電後直接補跑 SHA-256 與驗簽，不需重抓任何區塊。"
+        : "Slot A 完好無缺，復電後由 v1.4 開機並從最後落盤的 checkpoint 續傳，最多損失 " + stageWaste + " KB。";
+      return {
+        stageId: stage,
+        bootSlot: "Slot A (v1.4)",
+        outcomeCode: "safe_old",
+        tagText: "安全續傳",
+        tone: "ns-ok",
+        bricked: false,
+        rollbackTriggered: false,
+        wasteKB: stageWaste,
+        downtimeSec: REBOOT_BASE_SEC + resumeSec,
+        slotABadge: "Active · v1.4",
+        slotATone: "ns-ok",
+        slotADesc: "更新全程未觸碰 Slot A，復電後立即以已知良品 v1.4 恢復服務。",
+        slotBBadge: stage === 3 ? "待驗簽 (100%)" : "半寫入 (" + Math.round(info.progress * 100) + "%)",
+        slotBTone: "ns-lock",
+        slotBDesc: "非作用槽保存已寫入的完整區塊與 offset，未驗簽前不會被設為開機目標。",
+        metaBadge: "CONFIRMED (A)",
+        metaTone: "ns-ok",
+        metaDesc: "Boot Metadata 仍指向 Slot A，斷電完全不影響正常啟動。",
+        summaryText: stageNote
+      };
+    }
+
+    if (stage === 4) {
+      return {
+        stageId: stage,
+        bootSlot: "Slot A (v1.4)",
+        outcomeCode: "safe_atomic",
+        tagText: "原子保護",
+        tone: "ns-ok",
+        bricked: false,
+        rollbackTriggered: false,
+        wasteKB: 0,
+        downtimeSec: REBOOT_BASE_SEC + 4,
+        slotABadge: "Active · v1.4",
+        slotATone: "ns-ok",
+        slotADesc: "舊版分區完好，新 Metadata 頁 CRC 尚未寫完時 Bootloader 自動退回前一份有效頁。",
+        slotBBadge: "已驗簽 v1.5",
+        slotBTone: "ns-wait",
+        slotBDesc: "Slot B 內容完整且有效，下次重試切換旗標即可直接重啟試開機。",
+        metaBadge: "雙頁 CRC 回退 A",
+        metaTone: "ns-ok",
+        metaDesc: "雙份 Metadata 頁具序號與 CRC32，撕裂寫入的半頁會被自動忽略，不致變磚。",
+        summaryText: "切換瞬間斷電被雙頁 CRC Metadata 攔截：Bootloader 讀取前一份完整頁並由 Slot A 啟動，無需重抓映像檔。"
+      };
+    }
+
+    if (mode === "ab_no_wd") {
+      return {
+        stageId: stage,
+        bootSlot: "Slot B (軟磚失聯)",
+        outcomeCode: "bricked_soft",
+        tagText: "軟磚",
+        tone: "ns-bad",
+        bricked: true,
+        rollbackTriggered: false,
+        wasteKB: imageKB,
+        downtimeSec: 86400,
+        slotABadge: "閒置 v1.4 (回不去)",
+        slotATone: "ns-lock",
+        slotADesc: "雖然 Slot A 裡的舊版 v1.4 其實完好，但 Bootloader 已把 Slot B 寫成永久啟動目標。",
+        slotBBadge: "自檢崩潰 v1.5",
+        slotBTone: "ns-bad",
+        slotBDesc: "缺乏 Watchdog 與試開機計數，裝置反覆嘗試啟動壞掉的 v1.5 而永遠失聯。",
+        metaBadge: "永久鎖定 B (無退路)",
+        metaTone: "ns-bad",
+        metaDesc: "未區分 PENDING_TEST 與 CONFIRMED，導致雙分區形同虛設。",
+        summaryText: "軟磚警告：雖然有 A/B 分區，但缺少試開機確認與 Watchdog，Bootloader 不會自動切回 Slot A，裝置永久失聯。"
+      };
+    }
+
+    return {
+      stageId: stage,
+      bootSlot: "Slot A (自動回滾 v1.4)",
+      outcomeCode: "auto_rollback",
+      tagText: "自動回滾",
+      tone: "ns-ok",
+      bricked: false,
+      rollbackTriggered: true,
+      wasteKB: 0,
+      downtimeSec: REBOOT_BASE_SEC * 2 + WATCHDOG_TIMEOUT_SEC,
+      slotABadge: "已還原 Active · v1.4",
+      slotATone: "ns-ok",
+      slotADesc: "Watchdog 逾時且試開機次數歸零，Bootloader 自動切回 Slot A 並上報 FAILED。",
+      slotBBadge: "標記無效 v1.5",
+      slotBTone: "ns-lock",
+      slotBDesc: "Slot B 未能在視窗內呼叫 Confirm，已被標記拒絕啟動以等待後續修補版。",
+      metaBadge: "ROLLBACK -> Slot A",
+      metaTone: "ns-ok",
+      metaDesc: "PENDING_TEST 未確認且 boot_attempts=0，保護機制成功接管並救回裝置。",
+      summaryText: "保護生效：試開機自檢崩潰後觸發硬體 Watchdog（" + WATCHDOG_TIMEOUT_SEC + " 秒），Bootloader 自動回滾至 Slot A 的 v1.4 並回報雲端。"
+    };
+  }
+
+  // @probe fn       computePowerCut
+  // @probe baseline {"mode":"ab_watchdog","stage":2,"imageMB":16,"chunkKB":64}
+  // @probe sweep    {"mode":["single","ab_no_wd","ab_watchdog"],"stage":[0,2,4,5,6],"imageMB":[2,64],"chunkKB":[16,512]}
+  function computePowerCut(p) {
+    var mode = (p && (p.mode === "single" || p.mode === "ab_no_wd" || p.mode === "ab_watchdog"))
+      ? p.mode
+      : PC_DEFAULT.mode;
+    var stage = Math.round(clampNum(p && p.stage, 0, 6, PC_DEFAULT.stage));
+    var imageMB = clampNum(p && p.imageMB, 2, 64, PC_DEFAULT.imageMB);
+    var chunkKB = clampNum(p && p.chunkKB, 16, 512, PC_DEFAULT.chunkKB);
+    var imageKB = Math.round(imageMB * 1024);
+    var totalChunks = Math.ceil(imageKB / chunkKB);
+
+    var stageMatrix = [];
+    var brickedCount = 0;
+    var safeCount = 0;
+    var i;
+    for (i = 0; i < PC_STAGES.length; i++) {
+      var res = evalSinglePowerCut(mode, i, imageKB, chunkKB);
+      stageMatrix.push({
+        stageId: res.stageId,
+        outcomeCode: res.outcomeCode,
+        tagText: res.tagText,
+        tone: res.tone,
+        bricked: res.bricked
+      });
+      if (res.bricked) brickedCount += 1;
+      else safeCount += 1;
+    }
+
+    var current = evalSinglePowerCut(mode, stage, imageKB, chunkKB);
+    var writtenKB = Math.round(imageKB * (PC_STAGES[stage].progress));
+    var remainingKB = Math.max(0, imageKB - writtenKB);
+    var maxResumeWasteKB = mode === "single" ? imageKB : Math.min(chunkKB, imageKB);
+
+    return {
+      bootSlot: current.bootSlot,
+      outcomeCode: current.outcomeCode,
+      tone: current.tone,
+      bricked: current.bricked,
+      rollbackTriggered: current.rollbackTriggered,
+      currentWasteKB: current.wasteKB,
+      maxResumeWasteKB: maxResumeWasteKB,
+      downtimeSec: current.downtimeSec,
+      totalChunks: totalChunks,
+      writtenKB: writtenKB,
+      remainingKB: remainingKB,
+      brickedStages: brickedCount,
+      safeStages: safeCount,
+      slotABadge: current.slotABadge,
+      slotATone: current.slotATone,
+      slotADesc: current.slotADesc,
+      slotBBadge: current.slotBBadge,
+      slotBTone: current.slotBTone,
+      slotBDesc: current.slotBDesc,
+      metaBadge: current.metaBadge,
+      metaTone: current.metaTone,
+      metaDesc: current.metaDesc,
+      summaryText: current.summaryText,
+      stageMatrix: stageMatrix
+    };
+  }
+
+  // @probe fn       computeRollout
+  // @probe baseline {"strategy":"exponential","fleetSize":10000,"batchPct":2,"failRatePct":6,"abortThresholdPct":5,"ratePerMin":200,"minSamples":300}
+  // @probe sweep    {"strategy":["exponential","fixed"],"fleetSize":[500,50000],"batchPct":[1,30],"failRatePct":[0,25],"abortThresholdPct":[1,20],"ratePerMin":[20,2000],"minSamples":[10,1000]}
+  function computeRollout(p) {
+    var strategy = (p && (p.strategy === "fixed" || p.strategy === "exponential"))
+      ? p.strategy
+      : RO_DEFAULT.strategy;
+    var fleetSize = Math.round(clampNum(p && p.fleetSize, 500, 50000, RO_DEFAULT.fleetSize));
+    var batchPct = clampNum(p && p.batchPct, 1, 30, RO_DEFAULT.batchPct);
+    var failRatePct = clampNum(p && p.failRatePct, 0, 25, RO_DEFAULT.failRatePct);
+    var abortThresholdPct = clampNum(p && p.abortThresholdPct, 1, 20, RO_DEFAULT.abortThresholdPct);
+    var ratePerMin = Math.round(clampNum(p && p.ratePerMin, 20, 2000, RO_DEFAULT.ratePerMin));
+    var minSamples = Math.round(clampNum(p && p.minSamples, 10, 1000, RO_DEFAULT.minSamples));
+
+    var plannedSizes = [];
+    var remaining = fleetSize;
+    var pct = batchPct;
+    var guard = 0;
+    while (remaining > 0 && guard < 100) {
+      guard += 1;
+      var rawCount = Math.max(1, Math.round((fleetSize * pct) / 100));
+      var size = rawCount >= remaining ? remaining : rawCount;
+      plannedSizes.push(size);
+      remaining -= size;
+      if (strategy === "exponential") {
+        pct = Math.min(100, pct * 2);
+      }
+    }
+
+    var waves = [];
+    var aborted = false;
+    var abortedAtWave = 0;
+    var cumExecuted = 0;
+    var cumFailed = 0;
+    var cumSucceeded = 0;
+    var totalMinutes = 0;
+    var wavesExecuted = 0;
+
+    var w;
+    for (w = 0; w < plannedSizes.length; w++) {
+      var batchSize = plannedSizes[w];
+      var sharePct = Math.round((batchSize / fleetSize) * 1000) / 10;
+      if (aborted) {
+        waves.push({
+          waveNum: w + 1,
+          size: batchSize,
+          sharePct: sharePct,
+          succeeded: 0,
+          failed: 0,
+          observedFailPct: 0,
+          waveMinutes: 0,
+          state: "halted"
+        });
+        continue;
+      }
+
+      wavesExecuted += 1;
+      var failed = Math.round((batchSize * failRatePct) / 100);
+      if (failRatePct > 0 && failed === 0 && batchSize * failRatePct >= 50) {
+        failed = 1;
+      }
+      if (failed > batchSize) failed = batchSize;
+      var succeeded = batchSize - failed;
+      cumExecuted += batchSize;
+      cumFailed += failed;
+      cumSucceeded += succeeded;
+
+      var pushMin = Math.ceil(batchSize / ratePerMin);
+      var waveMin = pushMin + ROLLOUT_SOAK_MIN;
+      totalMinutes += waveMin;
+
+      var cumFailPct = cumExecuted > 0 ? Math.round((cumFailed / cumExecuted) * 1000) / 10 : 0;
+      var triggersAbort = (cumExecuted >= minSamples) && (cumFailPct >= abortThresholdPct);
+
+      if (triggersAbort) {
+        aborted = true;
+        abortedAtWave = w + 1;
+      }
+
+      waves.push({
+        waveNum: w + 1,
+        size: batchSize,
+        sharePct: sharePct,
+        succeeded: succeeded,
+        failed: failed,
+        observedFailPct: cumFailPct,
+        waveMinutes: waveMin,
+        state: triggersAbort ? "aborted" : "completed"
+      });
+    }
+
+    var protectedDevices = Math.max(0, fleetSize - cumExecuted);
+    var blastRadiusPct = Math.round((cumFailed / fleetSize) * 1000) / 10;
+    var protectedPct = Math.round((protectedDevices / fleetSize) * 1000) / 10;
+    var peakDownloadMbps = Math.round(((ratePerMin * ROLLOUT_IMG_MB * 8) / 60) * 10) / 10;
+    var cumulativeFailPct = cumExecuted > 0 ? Math.round((cumFailed / cumExecuted) * 1000) / 10 : 0;
+    var sampleGatePassed = cumExecuted >= minSamples;
+
+    return {
+      aborted: aborted,
+      abortedAtWave: abortedAtWave,
+      wavesPlanned: plannedSizes.length,
+      wavesExecuted: wavesExecuted,
+      affectedDevices: cumExecuted,
+      succeededDevices: cumSucceeded,
+      failedDevices: cumFailed,
+      protectedDevices: protectedDevices,
+      protectedPct: protectedPct,
+      blastRadiusPct: blastRadiusPct,
+      cumulativeFailPct: cumulativeFailPct,
+      sampleGatePassed: sampleGatePassed,
+      totalMinutes: totalMinutes,
+      peakDownloadMbps: peakDownloadMbps,
+      waves: waves
+    };
+  }
+
+  /* (3) DOM 參照 */
+    var pcModeSeg = document.getElementById("pc-mode-seg");
+  var pcResetBtn = document.getElementById("pc-reset");
+  var pcImgRange = document.getElementById("pc-img-range");
+  var pcImgVal = document.getElementById("pc-img-val");
+  var pcChunkRange = document.getElementById("pc-chunk-range");
+  var pcChunkVal = document.getElementById("pc-chunk-val");
+  var pcStageGrid = document.getElementById("pc-stage-grid");
+  var pcKpiBootCard = document.getElementById("pc-kpi-boot-card");
+  var pcKpiBoot = document.getElementById("pc-kpi-boot");
+  var pcKpiBootSub = document.getElementById("pc-kpi-boot-sub");
+  var pcKpiWaste = document.getElementById("pc-kpi-waste");
+  var pcKpiWasteSub = document.getElementById("pc-kpi-waste-sub");
+  var pcKpiDowntime = document.getElementById("pc-kpi-downtime");
+  var pcKpiDowntimeSub = document.getElementById("pc-kpi-downtime-sub");
+  var pcKpiSafe = document.getElementById("pc-kpi-safe");
+  var pcKpiSafeSub = document.getElementById("pc-kpi-safe-sub");
+  var pcSlotA = document.getElementById("pc-slot-a");
+  var pcSlotABadge = document.getElementById("pc-slot-a-badge");
+  var pcSlotADesc = document.getElementById("pc-slot-a-desc");
+  var pcSlotB = document.getElementById("pc-slot-b");
+  var pcSlotBBadge = document.getElementById("pc-slot-b-badge");
+  var pcSlotBDesc = document.getElementById("pc-slot-b-desc");
+  var pcSlotMeta = document.getElementById("pc-slot-meta");
+  var pcSlotMetaBadge = document.getElementById("pc-slot-meta-badge");
+  var pcSlotMetaDesc = document.getElementById("pc-slot-meta-desc");
+  var pcStatus = document.getElementById("pc-status");
+
+  var roStrategySeg = document.getElementById("ro-strategy-seg");
+  var roResetBtn = document.getElementById("ro-reset");
+  var roFleetRange = document.getElementById("ro-fleet-range");
+  var roFleetVal = document.getElementById("ro-fleet-val");
+  var roBatchRange = document.getElementById("ro-batch-range");
+  var roBatchVal = document.getElementById("ro-batch-val");
+  var roFailRange = document.getElementById("ro-fail-range");
+  var roFailVal = document.getElementById("ro-fail-val");
+  var roAbortRange = document.getElementById("ro-abort-range");
+  var roAbortVal = document.getElementById("ro-abort-val");
+  var roRateRange = document.getElementById("ro-rate-range");
+  var roRateVal = document.getElementById("ro-rate-val");
+  var roMinSampleRange = document.getElementById("ro-minsample-range");
+  var roMinSampleVal = document.getElementById("ro-minsample-val");
+  var roKpiOutcomeCard = document.getElementById("ro-kpi-outcome-card");
+  var roKpiOutcome = document.getElementById("ro-kpi-outcome");
+  var roKpiOutcomeSub = document.getElementById("ro-kpi-outcome-sub");
+  var roKpiBlastCard = document.getElementById("ro-kpi-blast-card");
+  var roKpiBlast = document.getElementById("ro-kpi-blast");
+  var roKpiBlastSub = document.getElementById("ro-kpi-blast-sub");
+  var roKpiSaved = document.getElementById("ro-kpi-saved");
+  var roKpiSavedSub = document.getElementById("ro-kpi-saved-sub");
+  var roKpiTime = document.getElementById("ro-kpi-time");
+  var roKpiTimeSub = document.getElementById("ro-kpi-time-sub");
+  var roWaveList = document.getElementById("ro-wave-list");
+  var roStatus = document.getElementById("ro-status");
+
+  var pcState = {
+    mode: PC_DEFAULT.mode,
+    stage: PC_DEFAULT.stage,
+    imageMB: PC_DEFAULT.imageMB,
+    chunkKB: PC_DEFAULT.chunkKB
+  };
+  var roState = {
+    strategy: RO_DEFAULT.strategy,
+    fleetSize: RO_DEFAULT.fleetSize,
+    batchPct: RO_DEFAULT.batchPct,
+    failRatePct: RO_DEFAULT.failRatePct,
+    abortThresholdPct: RO_DEFAULT.abortThresholdPct,
+    ratePerMin: RO_DEFAULT.ratePerMin,
+    minSamples: RO_DEFAULT.minSamples
+  };
+
+  /* (4) render */
+    function fmtInt(n) {
+    return Math.round(n).toLocaleString("en-US");
+  }
+
+  function fmtDuration(minVal) {
+    if (minVal < 60) return minVal + " 分鐘";
+    var h = Math.floor(minVal / 60);
+    var m = minVal % 60;
+    return m > 0 ? (h + " 小時 " + m + " 分") : (h + " 小時");
+  }
+
+  function setToneClass(node, baseClass, tone) {
+    if (!node) return;
+    node.className = baseClass + (tone ? (" " + tone) : "");
+  }
+
+  function renderPowerCut() {
+    if (!pcStageGrid) return;
+    var out = computePowerCut(pcState);
+
+    pcImgVal.textContent = pcState.imageMB + " MB";
+    pcChunkVal.textContent = pcState.chunkKB + " KB";
+    pcImgRange.value = String(pcState.imageMB);
+    pcChunkRange.value = String(pcState.chunkKB);
+
+    var modeBtns = pcModeSeg.querySelectorAll("button[data-mode]");
+    var m;
+    for (m = 0; m < modeBtns.length; m++) {
+      modeBtns[m].setAttribute("aria-pressed", modeBtns[m].getAttribute("data-mode") === pcState.mode ? "true" : "false");
+    }
+
+    var stageBtns = pcStageGrid.querySelectorAll("button[data-stage]");
+    var s;
+    for (s = 0; s < stageBtns.length; s++) {
+      var stId = Number(stageBtns[s].getAttribute("data-stage"));
+      var stInfo = out.stageMatrix[stId];
+      var selected = stId === pcState.stage;
+      stageBtns[s].className = "ota-stage-btn" + (selected ? " is-selected" : "");
+      var tagEl = stageBtns[s].querySelector("[data-tag]");
+      if (tagEl && stInfo) {
+        tagEl.textContent = stInfo.tagText;
+        tagEl.className = "ota-stage-tag " + stInfo.tone;
+      }
+    }
+
+    setToneClass(pcKpiBootCard, "ota-kpi-card", out.tone);
+    pcKpiBoot.textContent = out.bootSlot;
+    pcKpiBootSub.textContent = out.bricked
+      ? "需現場拆機刷寫或更換硬體"
+      : (out.rollbackTriggered ? "Watchdog 自動救回舊版" : "裝置可正常連網並繼續運作");
+
+    pcKpiWaste.textContent = out.currentWasteKB >= 1024
+      ? ((out.currentWasteKB / 1024).toFixed(1) + " MB")
+      : (out.currentWasteKB + " KB");
+    pcKpiWasteSub.textContent = "總區塊數 " + fmtInt(out.totalChunks) + " 塊 · 單次最壞損耗 " + out.maxResumeWasteKB + " KB";
+
+    pcKpiDowntime.textContent = out.bricked ? "需派車維修" : (out.downtimeSec + " 秒");
+    pcKpiDowntimeSub.textContent = out.bricked
+      ? "自動恢復失敗，無法遠端介入"
+      : ("已寫入 " + fmtInt(out.writtenKB) + " KB，剩餘 " + fmtInt(out.remainingKB) + " KB");
+
+    pcKpiSafe.textContent = out.safeStages + " / 7 點";
+    pcKpiSafeSub.textContent = out.brickedStages === 0
+      ? "零變磚點：全流程斷電皆可自救"
+      : ("存在 " + out.brickedStages + " 個致命變磚點");
+
+    setToneClass(pcSlotA, "ota-slot-card", out.slotATone);
+    pcSlotABadge.textContent = out.slotABadge;
+    pcSlotADesc.textContent = out.slotADesc;
+
+    setToneClass(pcSlotB, "ota-slot-card", out.slotBTone);
+    pcSlotBBadge.textContent = out.slotBBadge;
+    pcSlotBDesc.textContent = out.slotBDesc;
+
+    setToneClass(pcSlotMeta, "ota-slot-card", out.metaTone);
+    pcSlotMetaBadge.textContent = out.metaBadge;
+    pcSlotMetaDesc.textContent = out.metaDesc;
+
+    pcStatus.textContent = out.summaryText;
+  }
+
+  function renderRollout() {
+    if (!roWaveList) return;
+    var out = computeRollout(roState);
+
+    roFleetVal.textContent = fmtInt(roState.fleetSize) + " 台";
+    roBatchVal.textContent = roState.batchPct + "%";
+    roFailVal.textContent = roState.failRatePct.toFixed(1) + "%";
+    roAbortVal.textContent = roState.abortThresholdPct.toFixed(1) + "%";
+    roRateVal.textContent = fmtInt(roState.ratePerMin) + " 台/分";
+    roMinSampleVal.textContent = fmtInt(roState.minSamples) + " 台";
+
+    roFleetRange.value = String(roState.fleetSize);
+    roBatchRange.value = String(roState.batchPct);
+    roFailRange.value = String(roState.failRatePct);
+    roAbortRange.value = String(roState.abortThresholdPct);
+    roRateRange.value = String(roState.ratePerMin);
+    roMinSampleRange.value = String(roState.minSamples);
+
+    var stratBtns = roStrategySeg.querySelectorAll("button[data-strategy]");
+    var k;
+    for (k = 0; k < stratBtns.length; k++) {
+      stratBtns[k].setAttribute("aria-pressed", stratBtns[k].getAttribute("data-strategy") === roState.strategy ? "true" : "false");
+    }
+
+    if (out.aborted) {
+      setToneClass(roKpiOutcomeCard, "ota-kpi-card", out.blastRadiusPct <= 5 ? "ns-ok" : "ns-lock");
+      roKpiOutcome.textContent = "第 " + out.abortedAtWave + " 批自動中止";
+      roKpiOutcomeSub.textContent = "累積失敗率 " + out.cumulativeFailPct.toFixed(1) + "% 達門檻（共規劃 " + out.wavesPlanned + " 批）";
+    } else {
+      var riskyPass = roState.failRatePct >= roState.abortThresholdPct;
+      setToneClass(roKpiOutcomeCard, "ota-kpi-card", riskyPass ? "ns-bad" : "ns-ok");
+      roKpiOutcome.textContent = "全 " + out.wavesPlanned + " 批推送完成";
+      roKpiOutcomeSub.textContent = riskyPass
+        ? "累積樣本未觸發中止門檻，瑕疵版本已推送全機群"
+        : ("累積失敗率 " + out.cumulativeFailPct.toFixed(1) + "% 低於中止門檻");
+    }
+
+    var blastTone = out.blastRadiusPct >= 10 ? "ns-bad" : (out.blastRadiusPct >= 2 ? "ns-lock" : "ns-ok");
+    setToneClass(roKpiBlastCard, "ota-kpi-card", blastTone);
+    roKpiBlast.textContent = fmtInt(out.failedDevices) + " 台";
+    roKpiBlastSub.textContent = "佔全機群 " + out.blastRadiusPct.toFixed(1) + "%（已觸達 " + fmtInt(out.affectedDevices) + " 台）";
+
+    roKpiSaved.textContent = fmtInt(out.protectedDevices) + " 台";
+    roKpiSavedSub.textContent = out.aborted
+      ? ("攔截保護 " + out.protectedPct.toFixed(1) + "% 未升級機群")
+      : ("已成功升級 " + fmtInt(out.succeededDevices) + " 台");
+
+    roKpiTime.textContent = fmtDuration(out.totalMinutes);
+    roKpiTimeSub.textContent = "估算 CDN 尖峰出口 " + out.peakDownloadMbps.toFixed(1) + " Mbps（8 MB/台）";
+
+    var html = [];
+    var haltedShown = 0;
+    var haltedHidden = 0;
+    var i;
+    for (i = 0; i < out.waves.length; i++) {
+      var w = out.waves[i];
+      if (w.state === "halted") {
+        if (haltedShown >= 3) {
+          haltedHidden += 1;
+          continue;
+        }
+        haltedShown += 1;
+      }
+      var itemCls = "ota-wave-item" + (w.state === "aborted" ? " is-aborted" : (w.state === "halted" ? " is-halted" : ""));
+      var okW = w.size > 0 ? ((w.succeeded / w.size) * 100) : 0;
+      var badW = w.size > 0 ? ((w.failed / w.size) * 100) : 0;
+      var idleW = w.state === "halted" ? 100 : Math.max(0, 100 - okW - badW);
+      var statusLabel = w.state === "aborted"
+        ? ("觸發中止 · 累積失敗 " + w.observedFailPct.toFixed(1) + "%")
+        : (w.state === "halted"
+          ? "已取消（受保護）"
+          : ("通過 · 成功 " + fmtInt(w.succeeded) + " / 失敗 " + fmtInt(w.failed) + " · 耗時 " + fmtDuration(w.waveMinutes)));
+
+      html.push(
+        '<div class="' + itemCls + '">' +
+          '<div class="ota-wave-head">' +
+            '<span class="ota-wave-title">Wave ' + w.waveNum + ' · ' + fmtInt(w.size) + ' 台 (' + w.sharePct.toFixed(1) + '%)</span>' +
+            '<span class="ota-wave-meta">' + statusLabel + '</span>' +
+          '</div>' +
+          '<div class="ota-wave-track">' +
+            (okW > 0 ? ('<div class="ota-seg-ok" style="width:' + okW.toFixed(2) + '%"></div>') : "") +
+            (badW > 0 ? ('<div class="ota-seg-bad" style="width:' + badW.toFixed(2) + '%"></div>') : "") +
+            (idleW > 0 ? ('<div class="ota-seg-idle" style="width:' + idleW.toFixed(2) + '%"></div>') : "") +
+          '</div>' +
+        '</div>'
+      );
+    }
+    if (haltedHidden > 0) {
+      html.push(
+        '<div class="ota-wave-item is-halted">' +
+          '<div class="ota-wave-head">' +
+            '<span class="ota-wave-title">其餘 ' + haltedHidden + ' 個後續波次</span>' +
+            '<span class="ota-wave-meta">因自動中止而全數取消，裝置保持原本穩定版本</span>' +
+          '</div>' +
+        '</div>'
+      );
+    }
+    roWaveList.innerHTML = html.join("");
+
+    if (out.aborted) {
+      roStatus.textContent = "自動斷路生效：在第 " + out.abortedAtWave + " 批結束時累積執行 " + fmtInt(out.affectedDevices) + " 台（≥ 最低樣本 " + fmtInt(roState.minSamples) + " 台）且累積失敗率達 " + out.cumulativeFailPct.toFixed(1) + "%，立即中止後續波次，成功保護 " + fmtInt(out.protectedDevices) + " 台裝置（" + out.protectedPct.toFixed(1) + "%）。";
+    } else if (!out.sampleGatePassed && roState.failRatePct >= roState.abortThresholdPct) {
+      roStatus.textContent = "樣本數門檻過高警告：總機群規模小於最低判定樣本數（" + fmtInt(roState.minSamples) + " 台），即使失敗率超標也未觸發自動中止，請調低 Min Executed。";
+    } else {
+      roStatus.textContent = "推送順利完成：共執行 " + out.wavesExecuted + " 個波次、總耗時 " + fmtDuration(out.totalMinutes) + "，成功升級 " + fmtInt(out.succeededDevices) + " 台，故障 " + fmtInt(out.failedDevices) + " 台（" + out.blastRadiusPct.toFixed(1) + "%，未達 " + roState.abortThresholdPct.toFixed(1) + "% 中止線）。";
+    }
+  }
+
+  /* (5) 事件綁定 */
+    function targetElement(e) {
+    var t = e && e.target;
+    if (!t) return null;
+    return t.nodeType === 1 ? t : t.parentElement;
+  }
+
+  if (pcModeSeg) {
+    pcModeSeg.addEventListener("click", function (e) {
+      var el = targetElement(e);
+      var btn = el && el.closest("button[data-mode]");
+      if (!btn) return;
+      pcState.mode = btn.getAttribute("data-mode");
+      renderPowerCut();
+    });
+  }
+
+  if (pcStageGrid) {
+    pcStageGrid.addEventListener("click", function (e) {
+      var el = targetElement(e);
+      var btn = el && el.closest("button[data-stage]");
+      if (!btn) return;
+      pcState.stage = Number(btn.getAttribute("data-stage"));
+      renderPowerCut();
+    });
+  }
+
+  if (pcImgRange) {
+    pcImgRange.addEventListener("input", function () {
+      pcState.imageMB = Number(pcImgRange.value);
+      renderPowerCut();
+    });
+  }
+
+  if (pcChunkRange) {
+    pcChunkRange.addEventListener("input", function () {
+      pcState.chunkKB = Number(pcChunkRange.value);
+      renderPowerCut();
+    });
+  }
+
+  if (pcResetBtn) {
+    pcResetBtn.addEventListener("click", function () {
+      pcState.mode = PC_DEFAULT.mode;
+      pcState.stage = PC_DEFAULT.stage;
+      pcState.imageMB = PC_DEFAULT.imageMB;
+      pcState.chunkKB = PC_DEFAULT.chunkKB;
+      renderPowerCut();
+    });
+  }
+
+  if (roStrategySeg) {
+    roStrategySeg.addEventListener("click", function (e) {
+      var el = targetElement(e);
+      var btn = el && el.closest("button[data-strategy]");
+      if (!btn) return;
+      roState.strategy = btn.getAttribute("data-strategy");
+      renderRollout();
+    });
+  }
+
+  if (roFleetRange) {
+    roFleetRange.addEventListener("input", function () {
+      roState.fleetSize = Number(roFleetRange.value);
+      renderRollout();
+    });
+  }
+
+  if (roBatchRange) {
+    roBatchRange.addEventListener("input", function () {
+      roState.batchPct = Number(roBatchRange.value);
+      renderRollout();
+    });
+  }
+
+  if (roFailRange) {
+    roFailRange.addEventListener("input", function () {
+      roState.failRatePct = Number(roFailRange.value);
+      renderRollout();
+    });
+  }
+
+  if (roAbortRange) {
+    roAbortRange.addEventListener("input", function () {
+      roState.abortThresholdPct = Number(roAbortRange.value);
+      renderRollout();
+    });
+  }
+
+  if (roRateRange) {
+    roRateRange.addEventListener("input", function () {
+      roState.ratePerMin = Number(roRateRange.value);
+      renderRollout();
+    });
+  }
+
+  if (roMinSampleRange) {
+    roMinSampleRange.addEventListener("input", function () {
+      roState.minSamples = Number(roMinSampleRange.value);
+      renderRollout();
+    });
+  }
+
+  if (roResetBtn) {
+    roResetBtn.addEventListener("click", function () {
+      roState.strategy = RO_DEFAULT.strategy;
+      roState.fleetSize = RO_DEFAULT.fleetSize;
+      roState.batchPct = RO_DEFAULT.batchPct;
+      roState.failRatePct = RO_DEFAULT.failRatePct;
+      roState.abortThresholdPct = RO_DEFAULT.abortThresholdPct;
+      roState.ratePerMin = RO_DEFAULT.ratePerMin;
+      roState.minSamples = RO_DEFAULT.minSamples;
+      renderRollout();
+    });
+  }
+
+  renderPowerCut();
+  renderRollout();
+})();
+</script>

@@ -1,0 +1,1209 @@
+<!-- demo-archetype: B｜參數掃描 — 第 2 節可在韌體更新各階段注入斷電並切換單分區或 A/B 分區架構與區塊大小，即時計算最終開機分區、是否變磚與重傳損耗；第 6 節可調整機群規模、分批策略、單台故障率、自動中止門檻、推送速率與最低樣本數，即時計算中止波次、爆炸半徑與總耗時。選 B 是因為 OTA 工程核心正是權衡分批參數與斷電容錯邊界。 -->
+<style>
+  /* ---------- s1 靜態管線圖 (.ota-row) ---------- */
+  .ota-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: stretch;
+    justify-content: center;
+    margin: 14px 0 0;
+  }
+  .ota-node {
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    background: var(--bg);
+    padding: 10px 11px;
+    min-width: 112px;
+    max-width: 144px;
+    flex: 1 1 112px;
+    text-align: center;
+  }
+  .ota-node .nn {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .ota-node .ns {
+    font-size: 11px;
+    color: var(--text-2);
+    margin-top: 4px;
+    line-height: 1.4;
+  }
+  .ota-node.accent { border-top: 3px solid var(--accent); }
+  .ota-node.ok     { border-top: 3px solid var(--ok); }
+  .ota-node.warn   { border-top: 3px solid var(--warn); }
+  .ota-arrow {
+    display: flex;
+    align-items: center;
+    font-family: var(--mono);
+    font-size: 13px;
+    color: var(--text-3);
+    white-space: nowrap;
+  }
+
+  /* ---------- s2 Flash 分區分層圖 (.ota-stack) ---------- */
+  .ota-stack {
+    display: grid;
+    gap: 8px;
+    margin: 14px 0 0;
+    padding: 14px;
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+  .ota-part {
+    display: grid;
+    grid-template-columns: 168px 1fr auto;
+    gap: 12px;
+    align-items: center;
+    background: var(--bg);
+    border: 1px solid var(--border-strong);
+    border-left: 4px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    padding: 10px 13px;
+  }
+  .ota-part.ro     { border-left-color: var(--text-2); background: var(--code-bg); }
+  .ota-part.meta   { border-left-color: var(--warn); background: var(--warn-soft); }
+  .ota-part.active { border-left-color: var(--ok); background: var(--ok-soft); }
+  .ota-part.standby{ border-left-color: var(--accent); background: var(--accent-soft); }
+  .ota-part-name {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .ota-part-desc {
+    font-size: 12.5px;
+    color: var(--text-2);
+    line-height: 1.45;
+  }
+  .ota-part-tag {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-2);
+    border: 1px solid var(--border-strong);
+    background: var(--bg);
+    border-radius: 999px;
+    padding: 2px 9px;
+    white-space: nowrap;
+  }
+  @media (max-width: 640px) {
+    .ota-part {
+      grid-template-columns: 1fr;
+      gap: 4px;
+    }
+    .ota-part-tag { justify-self: start; }
+  }
+
+  /* ---------- s5 斷點續傳 Swimlane (.ota-lane) ---------- */
+  .ota-lane {
+    display: grid;
+    grid-template-columns: 50px repeat(3, 1fr);
+    gap: 1px;
+    background: var(--border);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    margin: 14px 0 0;
+  }
+  .ota-lane > div {
+    background: var(--bg);
+    padding: 8px 10px;
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .ota-lane .lh {
+    background: var(--bg-soft);
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--text-2);
+  }
+  .ota-lane .lt {
+    background: var(--bg-soft);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-3);
+  }
+  .ota-lane .lc.act  { background: var(--accent-soft); }
+  .ota-lane .lc.ok   { background: var(--ok-soft); }
+  .ota-lane .lc.warn { background: var(--warn-soft); }
+  .ota-lane .lc.bad  { background: var(--bad-soft); }
+  @media (max-width: 720px) {
+    .ota-lane {
+      grid-template-columns: 42px repeat(3, minmax(0, 1fr));
+    }
+    .ota-lane > div {
+      font-size: 11px;
+      padding: 6px 7px;
+    }
+  }
+
+  /* ---------- Interactive Demos 共用控制與視覺 ---------- */
+  .ota-top-ctrl {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .ota-ctrl-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 16px;
+    margin-bottom: 16px;
+    padding: 14px;
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+  }
+  @media (max-width: 640px) {
+    .ota-ctrl-grid { grid-template-columns: 1fr; }
+  }
+  .ota-ctrl-item {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .ota-ctrl-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--text-2);
+  }
+  .ota-ctrl-val {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--accent);
+  }
+  .ota-range {
+    width: 100%;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  /* KPI 數字卡片 */
+  .ota-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin: 14px 0;
+  }
+  @media (max-width: 680px) {
+    .ota-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .ota-kpi-card {
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+    background: var(--bg);
+  }
+  .ota-kpi-card.ns-ok   { background: var(--ok-soft); border-color: var(--ok); }
+  .ota-kpi-card.ns-lock { background: var(--warn-soft); border-color: var(--warn); }
+  .ota-kpi-card.ns-bad  { background: var(--bad-soft); border-color: var(--bad); }
+  .ota-kpi-card.ns-wait { background: var(--accent-soft); border-color: var(--accent); }
+  .ota-kpi-label {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--text-2);
+    letter-spacing: .04em;
+  }
+  .ota-kpi-val {
+    font-family: var(--mono);
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--text);
+    margin-top: 3px;
+    line-height: 1.25;
+  }
+  .ota-kpi-sub {
+    font-size: 11px;
+    color: var(--text-2);
+    margin-top: 3px;
+  }
+
+  /* Demo 2: 斷電階段選擇矩陣與分區卡 */
+  .ota-stage-grid {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 6px;
+    margin: 12px 0 14px;
+  }
+  @media (max-width: 720px) {
+    .ota-stage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .ota-stage-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 8px 9px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    text-align: left;
+    transition: border-color .15s, background .15s, box-shadow .15s;
+  }
+  .ota-stage-btn:hover { border-color: var(--accent); }
+  .ota-stage-btn.is-selected {
+    box-shadow: 0 0 0 2px var(--accent);
+    border-color: var(--accent);
+  }
+  .ota-stage-code {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--text-3);
+  }
+  .ota-stage-name {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text);
+    line-height: 1.3;
+  }
+  .ota-stage-tag {
+    font-family: var(--mono);
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+  }
+  .ota-slot-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+  }
+  @media (max-width: 640px) {
+    .ota-slot-grid { grid-template-columns: 1fr; }
+  }
+  .ota-slot-card {
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    padding: 11px 12px;
+    background: var(--bg);
+  }
+  .ota-slot-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 5px;
+  }
+  .ota-slot-title {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .ota-slot-badge {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-soft);
+    color: var(--text-2);
+  }
+  .ota-slot-desc {
+    font-size: 12px;
+    color: var(--text-2);
+    line-height: 1.45;
+  }
+
+  /* Demo 1: 分批推送波次清單 */
+  .ota-wave-list {
+    display: grid;
+    gap: 8px;
+    margin-top: 12px;
+  }
+  .ota-wave-item {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 9px 12px;
+    background: var(--bg);
+  }
+  .ota-wave-item.is-aborted {
+    border-color: var(--bad);
+    background: var(--bad-soft);
+  }
+  .ota-wave-item.is-halted {
+    border-style: dashed;
+    background: var(--bg-soft);
+    opacity: .85;
+  }
+  .ota-wave-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 12.5px;
+    margin-bottom: 6px;
+  }
+  .ota-wave-title {
+    font-family: var(--mono);
+    font-weight: 700;
+    color: var(--text);
+  }
+  .ota-wave-meta {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-2);
+  }
+  .ota-wave-track {
+    height: 10px;
+    border-radius: 999px;
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    overflow: hidden;
+    display: flex;
+  }
+  .ota-seg-ok {
+    background: var(--ok);
+    height: 100%;
+  }
+  .ota-seg-bad {
+    background: var(--bad);
+    height: 100%;
+  }
+  .ota-seg-idle {
+    background: var(--border-strong);
+    height: 100%;
+  }
+</style>
+
+<div class="hero">
+  <div class="eyebrow">IoT Device Platform · OTA Firmware Update</div>
+  <h1>OTA 韌體更新與分批推送 (OTA Update Rollout)</h1>
+  <p class="lede">當更新失敗的裝置可能在千里之外、沒有實體重開機鍵、也沒有 SSH 可連——如何把韌體更新設計成可中斷、可驗證、可回滾、且能把爆炸半徑鎖在可控範圍的端到端系統。</p>
+  <div class="meta">
+    <span class="tag">A/B Partition</span>
+    <span class="tag">Bootloader Rollback</span>
+    <span class="tag">Code Signing</span>
+    <span class="tag">Delta Patch</span>
+    <span class="tag">Resumable Download</span>
+    <span class="tag">AWS IoT Jobs</span>
+  </div>
+</div>
+
+<section id="s1">
+  <div class="sec-head">
+    <span class="sec-num">01</span>
+    <h2>為什麼 IoT 韌體更新和雲端部署完全不同</h2>
+  </div>
+  <p class="sec-sub">沒有實體接觸權、隨時斷電與間歇連線：把一次失敗的代價從「重啟容器」拉高到「永久變磚」。</p>
+    <p>在雲端環境裡，一個有 bug 的容器映像檔頂多觸發健康檢查失敗、被編排器秒級重啟或切回舊版 ReplicaSet；最壞的情況下，工程師也能透過 SSH 或控制台介入。但在 IoT 現場，目標機器可能是高架橋上的交通攝影機、貨櫃船上的溫度追蹤器、偏遠農田的智慧水表，或是已經賣到十萬個家庭裡的家電。</p>
+
+  <p>這些裝置共同的殘酷前提只有一句話：<strong>更新失敗的裝置在千里之外，沒有人能幫它插拔電源線、沒有人能接上 UART 除錯線重刷 Flash</strong>。一次未受保護的寫入中斷、一張忘記相容舊憑證的韌體，就足以把硬體變成一塊無法連網、無法開機的「磚頭」（Bricked Device），後續派員現場拆機維修（Truck Roll）的單台成本往往遠超裝置本身的售價。</p>
+
+  <div class="callout accent">
+    <div class="c-title"><span class="ic">邊界</span>本篇與相關主題的分工</div>
+    <p>雲端無狀態服務的 Rolling、Blue-Green 與 Canary 流量切分由<strong>部署策略（Deployment Strategies）</strong>篇負責；執行期組態參數的期望狀態與回報狀態同步由<strong>Device Shadow 與遠端設定同步</strong>篇負責；裝置出廠憑證、金鑰佈建與身份註冊由<strong>裝置身份與憑證配發（Device Identity &amp; Provisioning）</strong>篇負責。本篇專注在<strong>韌體映像檔（Firmware / OS Image）</strong>如何在不可靠裝置端、受限網路與異質機群中做到「可中斷、可驗證、可回滾、可控爆炸半徑」。</p>
+  </div>
+
+  <h3>端到端 OTA 更新管線</h3>
+  <p>一個能扛住十萬台設備量產運作的 OTA（Over-The-Air）系統，必須同時設計「裝置端容錯」與「雲端機群編排」兩條防線，整條資料與控制路徑可拆為五個階段：</p>
+
+  <div class="ota-row">
+    <div class="ota-node">
+      <div class="nn">Build &amp; Sign</div>
+      <div class="ns">確定性建置、HSM 離線簽章、產出差分與 Manifest</div>
+    </div>
+    <span class="ota-arrow">▸</span>
+    <div class="ota-node">
+      <div class="nn">Artifact CDN</div>
+      <div class="ns">物件儲存＋短效預簽名 URL、支援 Range 續傳</div>
+    </div>
+    <span class="ota-arrow">▸</span>
+    <div class="ota-node accent">
+      <div class="nn">Rollout Engine</div>
+      <div class="ns">動態分群、波次速率控制、失敗門檻自動中止</div>
+    </div>
+    <span class="ota-arrow">▸</span>
+    <div class="ota-node warn">
+      <div class="nn">Device Agent</div>
+      <div class="ns">分塊下載、逐塊校驗、寫入非作用分區</div>
+    </div>
+    <span class="ota-arrow">▸</span>
+    <div class="ota-node ok">
+      <div class="nn">Bootloader</div>
+      <div class="ns">驗簽＋防降級檢查、試開機自檢與自動回滾</div>
+    </div>
+  </div>
+  <p class="cap">OTA 端到端五階段管線：雲端（前三盒）負責控制「誰在何時拿到什麼」，裝置端（後兩盒）負責保證「任何時刻斷電或收錯檔都不變磚」。</p>
+
+  <h3>雲端服務部署 vs IoT 韌體 OTA</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>維度</th>
+          <th>雲端服務部署 (K8s / VM)</th>
+          <th>IoT 韌體 OTA 更新</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>回滾觸發者</strong></td>
+          <td>外部控制面（Orchestrator / Load Balancer）直接切流量</td>
+          <td class="hl">必須由裝置本地 Bootloader 自主完成，因壞掉的韌體可能連不上雲端</td>
+        </tr>
+        <tr>
+          <td><strong>斷電與中斷</strong></td>
+          <td>機房具備 UPS，節點掛掉可直接重建新實例</td>
+          <td class="hl">使用者拔插頭、電池耗盡、車輛熄火隨時發生，更新必須可中斷續傳</td>
+        </tr>
+        <tr>
+          <td><strong>在線型態</strong></td>
+          <td>常駐在線，幾分鐘內可全數觸達</td>
+          <td>大量裝置深度休眠或間歇離線，一次全機群推送常跨越數天至數週</td>
+        </tr>
+        <tr>
+          <td><strong>頻寬與電力</strong></td>
+          <td>資料中心內網 Gbps 等級、無電池約束</td>
+          <td>NB-IoT / LTE-M 僅數十 kbps 且按流量計費，無謂重傳會直接榨乾電池</td>
+        </tr>
+        <tr>
+          <td><strong>失敗後果</strong></td>
+          <td>短暫 5xx 錯誤，可隨時重推修復</td>
+          <td class="hl">單分區覆寫失敗即「硬磚」，連線模組壞掉即「軟磚」，皆需現場派車回收</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">核心差異在「失去連線後的自救能力」：雲端靠外部編排器救火，IoT 裝置必須把最後一道自救邏輯寫死在不可覆寫的 Bootloader 裡。</p>
+
+  <div class="oneliner">
+    <b>一句話答法</b>IoT OTA 與雲端部署的本質分水嶺在於「無實體接觸與失聯風險」：更新流程必須在裝置端透過 A/B 分區、簽章與續傳做到單機零變磚，並在雲端透過分群、限速與自動中止把群體爆炸半徑鎖在 Canary 階段。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s2">
+  <div class="sec-head">
+    <span class="sec-num">02</span>
+    <h2>A/B 分區與開機確認：杜絕變磚的回滾引擎</h2>
+  </div>
+  <p class="sec-sub">只要覆寫正在執行的分區，任何一瞬斷電都足以讓裝置永遠醒不過來；雙槽切換加硬體看門狗才是真正防線。</p>
+    <p>最天真的韌體更新是<strong>單分區原地覆寫（In-place Update）</strong>：裝置擦除目前所在的 Flash 區塊，一邊下載新版一邊寫回去。只要在擦除後到寫完前的任何一毫秒遇到斷電、看門狗復位或網路異常，Flash 裡剩下的就是半截無法執行的亂碼，裝置立刻成為永久「硬磚」。</p>
+
+  <p>量產級 IoT 裝置的標準解是 <strong>A/B 雙分區（Dual-bank / A/B Slot Partitioning）</strong>：把執行空間切出兩塊等大的獨立分區（Slot A 與 Slot B），搭配一段出廠後永不覆寫的 <strong>Immutable Bootloader</strong>，以及一塊帶 CRC 校驗的 <strong>Boot Metadata</strong> 區域。</p>
+
+  <div class="ota-stack">
+    <div class="ota-part ro">
+      <div class="ota-part-name">Immutable Bootloader</div>
+      <div class="ota-part-desc">硬體寫入保護（Write-Protected）區；內含公鑰指紋、簽章驗證器、Slot 切換與自動回滾邏輯。</div>
+      <span class="ota-part-tag">唯讀 · 信任根</span>
+    </div>
+    <div class="ota-part meta">
+      <div class="ota-part-name">Boot Metadata (A/B 雙份)</div>
+      <div class="ota-part-desc">記錄 <code>active_slot</code>、<code>boot_state</code>（CONFIRMED / PENDING_TEST）、剩餘試開機次數與雙頁序號＋CRC 防撕裂。</div>
+      <span class="ota-part-tag">原子切換</span>
+    </div>
+    <div class="ota-part active">
+      <div class="ota-part-name">Slot A (Active · v1.4)</div>
+      <div class="ota-part-desc">目前正在執行的已知良品韌體；在整個下載、寫入與驗證期間<strong>絕不被修改</strong>。</div>
+      <span class="ota-part-tag">執行中 · 退路</span>
+    </div>
+    <div class="ota-part standby">
+      <div class="ota-part-name">Slot B (Inactive · 寫入目標)</div>
+      <div class="ota-part-desc">OTA Agent 背景寫入新版 v1.5 的目標槽位；寫到一半斷電只會污染此槽，重開機仍走 Slot A。</div>
+      <span class="ota-part-tag">待寫入</span>
+    </div>
+    <div class="ota-part">
+      <div class="ota-part-name">Persistent Data / NVS</div>
+      <div class="ota-part-desc">獨立資料分區：存放裝置憑證、Wi-Fi 設定、未上傳遙測暫存與版本相容的配置檔。</div>
+      <span class="ota-part-tag">跨版保留</span>
+    </div>
+  </div>
+  <p class="cap">A/B Flash 空間佈局：Slot A 作為完整退路保持唯讀，Boot Metadata 採雙頁輪替＋CRC 寫入，確保切換瞬間斷電也不會毀損旗標。</p>
+
+  <h3>試開機確認（Trial Boot）與硬體看門狗（Watchdog）</h3>
+  <p>雙分區只解決了「寫入中途斷電」，還沒解決「新韌體本身有 bug、開機即當機或連不上網」。如果 Bootloader 一切到 Slot B 就永久認定它有效，一個會觸發 Kernel Panic 或 TLS 握手失敗的新版一樣會讓裝置失聯。因此切換必須拆成<strong>試開機（Trial Boot）</strong>與<strong>開機確認（Commit / Confirm）</strong>兩階段：</p>
+
+  <ol>
+    <li><strong>寫入與預驗證</strong>：在 Slot A 執行期間，OTA Agent 把 v1.5 寫入 Slot B 並驗證完整雜湊與數位簽章。</li>
+    <li><strong>標記待測</strong>：Agent 更新 Boot Metadata，將 Slot B 標為 <code>PENDING_TEST</code>、設定試開機計數（例如 <var>attempts</var> = 2），接著觸發重啟。</li>
+    <li><strong>啟動看門狗並試開機</strong>：Bootloader 讀取 Metadata，開啟硬體 Watchdog Timer（例如 60–180 秒），遞減剩餘次數後跳轉至 Slot B。</li>
+    <li><strong>端到端自檢（Self-Test）</strong>：v1.5 開機後不只檢查 CPU 跑起來，還必須確認關鍵驅動初始化、拿到 IP、完成 TLS 握手並連回雲端控制面，才呼叫 <code>mark_boot_confirmed()</code> 將狀態鎖為 <code>CONFIRMED</code> 並餵狗。</li>
+    <li><strong>自動回滾</strong>：若 v1.5 當機重啟、死鎖觸發硬體 Watchdog，或在逾時視窗內無法連回控制面，下次重開時 Bootloader 見到狀態仍是 <code>PENDING_TEST</code> 且次數耗盡，直接把 <code>active_slot</code> 切回 Slot A 並上報失敗原因。</li>
+  </ol>
+
+  <pre class="mermaid">
+stateDiagram-v2
+    [*] --> SlotA_Confirmed: 正常運行 v1.4
+    SlotA_Confirmed --> SlotB_Pending: 寫入驗證完成並切旗標
+    SlotB_Pending --> SlotB_Confirmed: 自檢與連雲成功 (Commit)
+    SlotB_Pending --> SlotB_Pending: 試開機重試 (次數未歸零)
+    SlotB_Pending --> Rollback_SlotA: Watchdog逾時或自檢失敗
+    Rollback_SlotA --> SlotA_Confirmed: 還原 v1.4 並上報 FAILED
+  </pre>
+  <p class="cap">Bootloader 狀態機的核心在「未確認即視為失敗」：把確認權交給通過端到端連線自檢的新韌體，能同時攔截硬當機與失聯型軟磚。</p>
+
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">陷阱</span>Confirm 呼叫得太早會造出「活著卻失聯」的軟磚</div>
+    <p>常見致命錯誤是在作業系統剛進 <code>main()</code> 或剛連上本地 Wi-Fi 就立刻呼叫 <code>mark_boot_confirmed()</code>。若新韌體剛好把 CA 憑證鏈弄錯、或 MQTT Client 發生段錯誤，裝置看似正常開機卻永遠收不到下一版修補程式——連自動回滾都被自己親手關掉了。Confirm 條件必須至少涵蓋「能連上 OTA 控制面並成功交換一次心跳」。</p>
+  </div>
+    <div class="demo" id="demo-powercut">
+    <div class="demo-bar">
+      <span class="label">互動 · 斷電點注入與 A/B 分區開機判定器</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;color:var(--text-2)">點選斷電發生時機並切換分區架構，即時算出開機分區與重傳損耗</span>
+    </div>
+    <div class="demo-body">
+      <div class="ota-top-ctrl">
+        <div class="seg" id="pc-mode-seg" role="group" aria-label="分區與回滾架構">
+          <button type="button" data-mode="single" aria-pressed="false">單分區原地覆寫</button>
+          <button type="button" data-mode="ab_no_wd" aria-pressed="false">A/B（無確認機制）</button>
+          <button type="button" data-mode="ab_watchdog" aria-pressed="true">A/B + 開機確認與 Watchdog</button>
+        </div>
+        <button type="button" class="btn" id="pc-reset">重置參數</button>
+      </div>
+
+      <div class="ota-ctrl-grid">
+        <div class="ota-ctrl-item">
+          <div class="ota-ctrl-head">
+            <label for="pc-img-range">韌體映像大小 (Image Size)</label>
+            <span class="ota-ctrl-val" id="pc-img-val">16 MB</span>
+          </div>
+          <input class="ota-range" id="pc-img-range" type="range" min="2" max="64" step="2" value="16">
+        </div>
+        <div class="ota-ctrl-item">
+          <div class="ota-ctrl-head">
+            <label for="pc-chunk-range">續傳檢查點區塊 (Chunk Size)</label>
+            <span class="ota-ctrl-val" id="pc-chunk-val">64 KB</span>
+          </div>
+          <input class="ota-range" id="pc-chunk-range" type="range" min="16" max="512" step="16" value="64">
+        </div>
+      </div>
+
+      <div class="ota-stage-grid" id="pc-stage-grid" role="group" aria-label="選擇斷電注入點">
+        <button type="button" class="ota-stage-btn" data-stage="0">
+          <span class="ota-stage-code">P0</span>
+          <span class="ota-stage-name">正常完成</span>
+          <span class="ota-stage-tag" data-tag>—</span>
+        </button>
+        <button type="button" class="ota-stage-btn" data-stage="1">
+          <span class="ota-stage-code">P1</span>
+          <span class="ota-stage-name">下載至 40%</span>
+          <span class="ota-stage-tag" data-tag>—</span>
+        </button>
+        <button type="button" class="ota-stage-btn" data-stage="2">
+          <span class="ota-stage-code">P2</span>
+          <span class="ota-stage-name">寫入 Flash 65%</span>
+          <span class="ota-stage-tag" data-tag>—</span>
+        </button>
+        <button type="button" class="ota-stage-btn" data-stage="3">
+          <span class="ota-stage-code">P3</span>
+          <span class="ota-stage-name">驗簽前斷電</span>
+          <span class="ota-stage-tag" data-tag>—</span>
+        </button>
+        <button type="button" class="ota-stage-btn" data-stage="4">
+          <span class="ota-stage-code">P4</span>
+          <span class="ota-stage-name">切 Boot Flag 瞬間</span>
+          <span class="ota-stage-tag" data-tag>—</span>
+        </button>
+        <button type="button" class="ota-stage-btn is-selected" data-stage="5">
+          <span class="ota-stage-code">P5</span>
+          <span class="ota-stage-name">試開機自檢崩潰</span>
+          <span class="ota-stage-tag" data-tag>—</span>
+        </button>
+        <button type="button" class="ota-stage-btn" data-stage="6">
+          <span class="ota-stage-code">P6</span>
+          <span class="ota-stage-name">Confirm 後斷電</span>
+          <span class="ota-stage-tag" data-tag>—</span>
+        </button>
+      </div>
+
+      <div class="ota-kpi-grid">
+        <div class="ota-kpi-card" id="pc-kpi-boot-card">
+          <div class="ota-kpi-label">復電後開機分區</div>
+          <div class="ota-kpi-val" id="pc-kpi-boot">—</div>
+          <div class="ota-kpi-sub" id="pc-kpi-boot-sub">—</div>
+        </div>
+        <div class="ota-kpi-card">
+          <div class="ota-kpi-label">斷電損耗 / 重寫量</div>
+          <div class="ota-kpi-val" id="pc-kpi-waste">—</div>
+          <div class="ota-kpi-sub" id="pc-kpi-waste-sub">—</div>
+        </div>
+        <div class="ota-kpi-card">
+          <div class="ota-kpi-label">預估服務中斷</div>
+          <div class="ota-kpi-val" id="pc-kpi-downtime">—</div>
+          <div class="ota-kpi-sub" id="pc-kpi-downtime-sub">—</div>
+        </div>
+        <div class="ota-kpi-card">
+          <div class="ota-kpi-label">全 7 點安全覆蓋</div>
+          <div class="ota-kpi-val" id="pc-kpi-safe">—</div>
+          <div class="ota-kpi-sub" id="pc-kpi-safe-sub">—</div>
+        </div>
+      </div>
+
+      <div class="ota-slot-grid">
+        <div class="ota-slot-card" id="pc-slot-a">
+          <div class="ota-slot-head">
+            <span class="ota-slot-title">Slot A (v1.4)</span>
+            <span class="ota-slot-badge" id="pc-slot-a-badge">—</span>
+          </div>
+          <div class="ota-slot-desc" id="pc-slot-a-desc">—</div>
+        </div>
+        <div class="ota-slot-card" id="pc-slot-b">
+          <div class="ota-slot-head">
+            <span class="ota-slot-title">Slot B (v1.5)</span>
+            <span class="ota-slot-badge" id="pc-slot-b-badge">—</span>
+          </div>
+          <div class="ota-slot-desc" id="pc-slot-b-desc">—</div>
+        </div>
+        <div class="ota-slot-card" id="pc-slot-meta">
+          <div class="ota-slot-head">
+            <span class="ota-slot-title">Boot Metadata</span>
+            <span class="ota-slot-badge" id="pc-slot-meta-badge">—</span>
+          </div>
+          <div class="ota-slot-desc" id="pc-slot-meta-desc">—</div>
+        </div>
+      </div>
+
+      <div class="status-line" id="pc-status">點選上方任一斷電時機或切換分區架構，觀察 Bootloader 的開機與回滾判定。</div>
+      <div class="legend">
+        <span><i class="dot ns-ok"></i>安全運行 / 成功自動回滾</span>
+        <span><i class="dot ns-wait"></i>背景待寫入 / 可續傳</span>
+        <span><i class="dot ns-lock"></i>半寫入暫存 / 待確認</span>
+        <span><i class="dot ns-bad"></i>硬磚或失聯軟磚（需人工維修）</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>A/B 雙分區保證寫入中途斷電永遠有舊槽可開，搭配 Bootloader 試開機計數、端到端連雲自檢與硬體 Watchdog，才能把新韌體自身的崩潰與失聯一併納入自動回滾防線。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s3">
+  <div class="sec-head">
+    <span class="sec-num">03</span>
+    <h2>韌體簽章、Secure Boot 與防降級攻擊</h2>
+  </div>
+  <p class="sec-sub">TLS 只保護傳輸通道，不保證映像檔來源可信；信任根必須錨定在裝置硬體的唯讀區，並封死舊版漏洞重播。</p>
+    <p>一個常見誤解是「下載連結走 HTTPS（TLS）就已經安全了」。TLS 只保證<strong>網路傳輸這一段</strong>沒有被竊聽或竄改；如果物件儲存桶權限誤設、CDN 節點遭入侵、CI 建置環境被植入後門，或是攻擊者直接拆機用燒錄器改寫外部 SPI Flash，TLS 完全無能為力。一旦惡意韌體進入裝置，整支機群可能瞬間淪為殭屍網路。</p>
+
+  <h3>端到端程式碼簽章（Code Signing）與信任根</h3>
+  <p>防線必須建立在<strong>裝置硬體內的不可變信任根（Root of Trust）</strong>上：</p>
+  <ul>
+    <li><strong>離線簽章（Build / Release 端）</strong>：建置完成的韌體映像檔先計算 SHA-256 摘要，再由受硬體安全模組（HSM）或雲端 KMS 保護的私鑰，以非對稱演算法（常用 <code>ECDSA P-256</code> 或 <code>Ed25519</code>，兼具短簽章長度與 MCU 可負荷的驗算成本）產出數位簽章，連同版本號與 Metadata 打包成簽章標頭。</li>
+    <li><strong>唯讀公鑰錨定（裝置端）</strong>：對應的公鑰（或其雜湊指紋）在工廠量產時直接燒進裝置的唯讀區域（OTP / eFuse 或受寫入保護的 Bootloader Flash）。即便攻擊者完全控制了作業系統層，也無法替換這把公鑰。</li>
+    <li><strong>兩層金鑰輪替（Key Rotation）</strong>：實務上不會直接用永久燒死的 Root Key 簽每次日常釋出，而是用離線 Root Key 簽發具效期、可撤銷的 <strong>Signing Certificate / Signing Key</strong>，隨韌體一起驗證。即使日常簽章金鑰外洩，仍可透過更新吊銷清單或輪替中繼金鑰止血，而不必召回硬體。</li>
+  </ul>
+
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">區分</span>簽章（Integrity &amp; Authenticity）不等於加密（Confidentiality）</div>
+    <p>韌體 OTA 的<strong>必要條件是簽章</strong>（確保「誰簽的」與「沒被改過」），而<strong>整包加密是選配</strong>（僅在需要防止對手逆向擷取專有演算法 IP 時才啟用）。切忌只用對稱金鑰加密就當成防竄改：對稱金鑰一旦從任一台裝置被側信道攻擊抽出來，整支機群的偽造大門就徹底洞開；而且兩者並用時，裝置應先驗證密文或明文的非對稱簽章，避免解密未驗證資料引發填充預言機或記憶體溢位漏洞。</p>
+  </div>
+
+  <h3>防降級攻擊（Anti-Rollback Protection）</h3>
+  <p>假設 v1.4 爆出遠端執行漏洞，團隊緊急推了 v1.5 修補完畢。此時攻擊者不需要偽造新簽章——他只要攔截更新流程，把<strong>以前官方合法簽章過的舊版 v1.4</strong> 重新餵給裝置，單純的簽章檢查會完全放行！這就是典型的<strong>降級攻擊（Downgrade / Rollback Attack）</strong>。</p>
+
+  <p>標準解法是在韌體標頭引入單調遞增的<strong>安全版本號（Security Version Number, SVN）</strong>，並在裝置端用硬體單調計數器（eFuse 位元陣列或受保護的 TPM/Secure Element 暫存器）記錄目前可接受的最低安全版本 <var>device_svn</var>：</p>
+
+  <div class="formula">Accept(image) ⟺ VerifySig(pubkey, digest) ∧ (image_svn ≥ device_svn)</div>
+
+  <p>需要特別注意<strong>遞增 <var>device_svn</var> 的時機</strong>：只有在確認 v1.5 通過自檢且 <code>CONFIRMED</code> 之後，才可以燒錄或推進硬體單調計數器。若在試開機（<code>PENDING_TEST</code>）之前就先燒高 eFuse，一旦 v1.5 開機失敗觸發自動回滾，Bootloader 反而會拒絕啟動舊版 Slot A，直接把自動回滾機制卡死！同時，並不是每一次功能更新都要推進 SVN，只有在<strong>修復安全漏洞或刻意禁止退版</strong>的版本才遞增 SVN。</p>
+
+  <pre class="mermaid">
+sequenceDiagram
+    participant CI as Build/HSM
+    participant CDN as Artifact CDN
+    participant AG as Device Agent
+    participant BL as Bootloader
+    CI->>CDN: 上傳 Image + Manifest + Sig + SVN
+    AG->>CDN: 分塊下載並寫入 Slot B
+    AG->>AG: 預檢 SHA-256 與簽章
+    AG->>BL: 寫入 PENDING_TEST 並重啟
+    BL->>BL: 重算 Slot B 雜湊與驗簽
+    BL->>BL: 檢查 image_svn &gt;= eFuse_svn
+    alt 驗簽失敗或 SVN 過低
+        BL-->>AG: 拒絕切換，改由 Slot A 開機並回報 FAILED
+    else 驗證通過
+        BL-->>AG: 啟動 Watchdog 並跳轉 Slot B 試開機
+    end
+  </pre>
+  <p class="cap">雙重把關：OTA Agent 下載完做第一次快速預檢以省去無效重啟，真正決定執行權的 Bootloader 仍須在開機時對 Flash 實體內容獨立重驗簽章與 SVN。</p>
+
+  <div class="callout accent">
+    <div class="c-title"><span class="ic">關鍵</span>必須對「已寫入 Flash 的實體內容」重算雜湊</div>
+    <p>不可只在下載串流經過 RAM 時順便算完 SHA-256 就宣告驗證通過。Flash 寫入過程可能發生位元翻轉、區塊擦除不完全或 TOCTOU（Time-of-Check to Time-of-Use）竄改。Bootloader 切換執行權前，務必直接從 Slot B 的 Flash 位址逐頁讀回重新計算摘要再驗簽。</p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>韌體安全靠三層鎖死：離線 HSM 非對稱簽章驗證來源完整性、唯讀硬體公鑰錨定信任根，以及在開機 Confirm 後才推進的硬體單調計數器（SVN）封死舊版漏洞降級重播。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s4">
+  <div class="sec-head">
+    <span class="sec-num">04</span>
+    <h2>全量更新 vs 差分更新：頻寬、Flash 壽命與版本矩陣</h2>
+  </div>
+  <p class="sec-sub">蜂巢網路與電池壽命逼著我們壓縮傳輸量，但差分更新會把複雜度轉嫁到版本矩陣維護與裝置端還原風險。</p>
+    <p>當機群透過 Wi-Fi 與市電供電（例如家用智慧音箱），每次推送 20 MB 全量映像檔的邊際成本極低；但當裝置走 NB-IoT / LTE-M 蜂巢網路、靠單顆鋰電池撐五年，或是位於高計費漫遊區域時，傳一次 20 MB 不只燒掉可觀的流量費，更可能讓射頻模組連續全速運作數十分鐘，一口氣吃掉數個月的電池壽命。</p>
+
+  <p>這就是<strong>差分更新（Delta / Incremental Update）</strong>誕生的動機：只傳輸「舊版 Slot A」到「新版 Slot B」之間的差異修補檔（Patch），通常能把下載體積壓縮 <strong>70%–95%</strong>。然而，省下來的頻寬並不是免費的——它會把工程複雜度轉嫁到<strong>版本矩陣維護</strong>與<strong>裝置端還原風險</strong>上。</p>
+
+  <h3>三種更新打包策略的實務比較</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>策略</th>
+          <th>原理與代表工具</th>
+          <th>傳輸體積縮減</th>
+          <th>裝置端 RAM / 算力</th>
+          <th>版本矩陣與維護成本</th>
+          <th>適用場景</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>全量映像 (Full Image)</strong></td>
+          <td>直接傳輸完整 Slot B 映像檔（可搭配 gzip / zstd 壓縮）</td>
+          <td>基準（0%）</td>
+          <td class="hl">極低（串流寫入 Flash 即可）</td>
+          <td class="hl">最低：每個新版本只維護 1 份產物</td>
+          <td>Wi-Fi / 乙太網裝置、韌體小於 2 MB、版本高度碎片化的老舊機群</td>
+        </tr>
+        <tr>
+          <td><strong>區塊差分 (Block / Chunk Diff)</strong></td>
+          <td>把檔案系統切成固定大小區塊（如 4 KB–64 KB，casync / OSTree 思路），僅下載雜湊變動的區塊</td>
+          <td>中等（40%–75%，對檔案位移敏感）</td>
+          <td>低（不需整檔解壓重組，直接複製未變動區塊）</td>
+          <td>中低：同區塊池可跨版本重用，對 CDN 快取友善</td>
+          <td>嵌入式 Linux RootFS（SquashFS / ext4）、容器化邊緣節點</td>
+        </tr>
+        <tr>
+          <td><strong>二進位差分 (Binary Delta Patch)</strong></td>
+          <td>針對編譯後二進位檔計算位元組級差異（<code>bsdiff</code>、<code>xdelta3</code>、<code>Courgette</code>、<code>zstd --patch-from</code>）</td>
+          <td class="hl">最高（75%–95%）</td>
+          <td>中高（需同步讀取 Slot A 並解壓 Patch，寫入 Slot B）</td>
+          <td>最高：每對 (舊版 → 新版) 都要產出一份 Patch 並驗證</td>
+          <td>NB-IoT / LTE-M 電池裝置、大體積 RTOS/Linux 映像、高頻率安全修補</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">沒有絕對最優方案：全量換簡單與低 RAM，區塊差分換 CDN 重用率，二進位差分換極致省流量。</p>
+
+  <h3>導入差分更新前必須算清的三個隱性代價</h3>
+  <ol>
+    <li><strong>版本矩陣爆炸與 Fallback 策略</strong>：若機群裡散落著 <var>V</var> 個歷史版本，全排列維護差分檔需要 <var>O</var>(<var>V</var><sup>2</sup>) 的建置與 QA 矩陣。實務上幾乎不會替每個歷史版本產 delta，而是採<strong>主力視窗＋全量回退（Top-<var>K</var> Delta + Full Fallback）</strong>：只針對線上佔比最高或最近 <var>K</var> 個版本（例如最近 3 版，涵蓋 90% 機群）產出差分檔；其餘長尾舊版，或裝置端套用 Patch 失敗時，自動退回下載全量映像。</li>
+    <li><strong>驗章對象必須是「還原後的完整 Slot B」</strong>：只驗證 delta 檔的簽章遠遠不夠——若 Slot A 本身存在未察覺的位元損毀，套用合法 delta 後拼出來的 Slot B 依然是壞檔。因此 Manifest 除了 delta 檔摘要，還必須攜帶<strong>基準版本 Slot A 預期雜湊</strong>（套用前先核對）以及<strong>目標完整映像檔的數位簽章</strong>（還原進 Slot B 後交給 Bootloader 驗證）。</li>
+    <li><strong>確定性建置（Deterministic Build）與壓縮偏移陷阱</strong>：如果編譯器把建置時間戳寫進二進位檔、或把整包韌體用單一連續串流壓縮（例如未分塊的 <code>gzip</code>），只改一行程式碼就可能引發後段壓縮字典雪崩，讓原本應為 5% 的差分檔暴漲成 90%。解法包含移除非確定性 metadata、對靜態檔案系統啟用可重現排序，或改用區塊獨立壓縮格式（如 <code>gzip --rsyncable</code> 或分塊 SquashFS）。</li>
+  </ol>
+
+  <div class="formula">Delta_Worth_It ⟺ (Size_full − Size_delta) × Cost_per_MB × Fleet_active &gt; Build_QA_Overhead + Patch_Failure_Risk</div>
+
+  <div class="callout accent">
+    <div class="c-title"><span class="ic">實務</span>差分更新依然需要 A/B 雙分區的完整空間</div>
+    <p>很多團隊誤以為「下載檔變小了，Flash 空間就能砍半」。錯——套用 Binary Patch 時必須同時讀取 Slot A 作為基底、把還原出的完整新版寫進 Slot B，因此<strong>目標分區仍然需要完整容納整包韌體</strong>。差分省下的是「無線電傳輸時間、流量費與射頻耗電」，不是 Flash 容量（若受限於單顆小容量 MCU Flash，實務上才會轉往第 8 節討論的外部 SPI Flash 暫存或最小化 Recovery Loader 折衷方案）。</p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>差分更新用「版本矩陣與確定性建置的工程成本」換取 75%–95% 的蜂巢流量與電池壽命；量產標準作法是只替主力前幾版產出 delta、其餘自動 fallback 全量，且還原進 Slot B 後仍須驗證完整映像簽章。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s5">
+  <div class="sec-head">
+    <span class="sec-num">05</span>
+    <h2>不可靠網路下的中斷續傳與區塊校驗</h2>
+  </div>
+  <p class="sec-sub">在訊號斷續的地下室與移動載具裡，沒有斷點續傳與逐塊雜湊的下載會在 90% 處無限重來。</p>
+    <p>在工廠地下室、行駛進隧道的連網車，或是每兩小時才從深度休眠醒來 20 秒的農業感測器上，下載一條 10 MB 的韌體不可能靠單一長連線一口氣跑完。如果沒有斷點續傳機制，只要連線在第 92% 斷開，下次重連就得從第 0 位元組重新抓起——最終裝置會在 80%–95% 之間陷入無限循環，把電池與 SIM 卡流量徹底榨乾。</p>
+
+  <h3>控制面與資料面分離：MQTT 配 HTTPS Range，或純 MQTT 區塊流</h3>
+  <ul>
+    <li><strong>主流雙通道模式（Linux / ESP32 / 中高階 RTOS）</strong>：控制面走既有的 <strong>MQTT</strong> 長連線（接收更新任務、上報進度與結果），資料面由裝置直接拿雲端下發的短效預簽名 URL，透過 <strong>HTTPS + <code>Range: bytes=start-end</code></strong> 從 CDN 邊緣節點拉取。好處是徹底解放 MQTT Broker 的頻寬壓力，並免費享受 CDN 全球就近快取與 HTTP 續傳生態。</li>
+    <li><strong>極受限裝置模式（低 RAM MCU / NB-IoT / 無獨立 HTTP Stack）</strong>：若裝置 Flash/RAM 緊繃到塞不下第二套 TLS/HTTP 協議棧，或只能維護單一條連線，可改走 <strong>MQTT File Delivery（分塊 Topic 流）</strong> 或 <strong>CoAP Block-wise Transfer (RFC 7959)</strong>，由裝置依序請求第 <var>k</var> 個固定大小區塊（常見 1 KB–4 KB），用「請求驅動（Pull-based）」天然達成背壓控制。</li>
+  </ul>
+
+  <h3>區塊對齊、進度持久化與逐塊校驗</h3>
+  <p>光靠 HTTP <code>Range</code> 還不夠，還必須處理<strong>寫入中途斷電</strong>與<strong>單塊資料損毀</strong>這兩個現場日常：</p>
+  <ul>
+    <li><strong>對齊 Flash 擦寫頁大小</strong>：Chunk 大小應設為 Flash 最小擦除區塊（Erase Sector，常見 4 KB、16 KB 或 64 KB）的整數倍。每完整收滿一個 Chunk 並寫入 Slot B 後，才在持久化 Metadata 推進 <code>next_offset</code>（或更新已接收 Bitmap）。這樣斷電重啟時，最多只浪費最後那個還沒寫完的 Chunk，絕不會回頭重抓幾十 MB。</li>
+    <li><strong>逐塊雜湊或 Merkle Tree</strong>：若整包 16 MB 只附一個總 SHA-256，只要第 37 塊在寫入緩衝區或傳輸鏈路發生異常，裝置必須一路抓完 16 MB 才會發現總雜湊不符，且不知道哪一塊壞了、只能整包重來。若 Manifest 攜帶每一塊的 SHA-256 清單（或 Merkle Root 搭配區塊驗證路徑），收完一塊立刻校驗一塊，壞掉當場只重抓那一塊。</li>
+  </ul>
+
+  <div class="ota-lane">
+    <div class="lh">時刻</div>
+    <div class="lh">Device Agent</div>
+    <div class="lh">Flash (Slot B + Meta)</div>
+    <div class="lh">CDN / Origin</div>
+
+    <div class="lt">t1</div>
+    <div class="lc act">GET Range: 0–196607 (Chunk 0..2)</div>
+    <div class="lc">逐塊寫入並推進 offset=196608</div>
+    <div class="lc">回傳 206 Partial Content</div>
+
+    <div class="lt">t2</div>
+    <div class="lc bad">進入隧道斷網 / 電量不足休眠</div>
+    <div class="lc ok">已落盤的 3 塊與 offset 安全保留</div>
+    <div class="lc">—</div>
+
+    <div class="lt">t3</div>
+    <div class="lc act">退避＋Jitter 重連，讀取 offset</div>
+    <div class="lc">回報 next_offset=196608</div>
+    <div class="lc">GET Range: 196608–262143 (Chunk 3)</div>
+
+    <div class="lt">t4</div>
+    <div class="lc warn">Chunk 3 雜湊不符 Manifest 預期</div>
+    <div class="lc">捨棄暫存緩衝，不推進 offset</div>
+    <div class="lc">僅重抓 Chunk 3，不重抓前 3 塊</div>
+
+    <div class="lt">t5</div>
+    <div class="lc ok">全塊收齊，通知 Bootloader 驗簽</div>
+    <div class="lc ok">Slot B 完整落盤，標記 PENDING_TEST</div>
+    <div class="lc">連線釋放</div>
+  </div>
+  <p class="cap">斷點續傳與單塊自癒時序：t2 斷線後憑 Flash offset 精準接續，t4 單塊校驗失敗時只重抓損毀區塊，避免整包作廢。</p>
+
+  <h3>斷線重試退避與電量保護</h3>
+  <p>當整個廠區或社區同時復電、或基地台短暫中斷恢復時，如果數萬台裝置在同一秒立刻重連 CDN 續傳，會瞬間形成<strong>驚群效應（Thundering Herd）</strong>，把 CDN 來源站與控制面一起打掛。裝置端必須實作：</p>
+  <ul>
+    <li><strong>截斷指數退避加隨機抖動（Truncated Exponential Backoff + Full Jitter）</strong>：每次斷線依 <var>min</var>(<var>base</var> × 2<sup><var>attempt</var></sup>, <var>cap</var>) 加上隨機延遲再續傳，並對單次任務設定最大重試次數，避免壞連結無限燒電。</li>
+    <li><strong>預先條件閘門（Pre-flight Guard）</strong>：開始下載或觸發重啟前檢查剩餘電量（例如電池裝置要求電量 ≥ 30% 或已接外接電源）、剩餘 Flash 空間與裝置業務狀態（例如醫療或工業設備不在關鍵作業循環中才重啟）。</li>
+    <li><strong>預簽名 URL 過期續約</strong>：間歇連線裝置可能跨越多天續傳，遇到 <code>403 Forbidden</code>（URL 過期）時不能直接判為永久失敗，而是向雲端控制面重新請求一份新的短效 URL，保留本地 <code>next_offset</code> 繼續接力。</li>
+  </ul>
+
+  <div class="oneliner">
+    <b>一句話答法</b>不可靠網路下的 OTA 靠四根支柱撐住：控制面與資料面分離（MQTT＋HTTPS Range）、以 Flash 頁對齊的持久化 offset、逐塊雜湊把錯誤範圍縮成單塊重抓，以及帶 Jitter 的退避與 URL 過期續約機制。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s6">
+  <div class="sec-head">
+    <span class="sec-num">06</span>
+    <h2>伺服器端分批推送：分群、速率控制與自動中止</h2>
+  </div>
+  <p class="sec-sub">單台能回滾還不夠——把瑕疵韌體一口氣推給十萬台裝置仍會引爆全網中斷與重連風暴，必須靠波次與門檻限縮爆炸半徑。</p>
+    <p>就算單台裝置已經做到 A/B 分區零變磚，伺服器端仍絕對不能把新韌體一次推送給十萬台裝置。原因有三個：第一，若新韌體存在業務邏輯 bug（例如每隔 10 分鐘就誤關繼電器，但自檢照樣通過），全機群同步受害會造成災難性服務中斷；第二，即便全部觸發自動回滾，十萬台裝置在同一個五分鐘內同時下載、重啟、回報錯誤，足以把 CDN 出口與控制面 Broker 直接打癱；第三，現場硬體常混雜多個 PCB 批次、感測器供應商與地區電信商，實驗室測不到的邊界只會在真實機群裡浮現。</p>
+
+  <h3>1. 分群策略：靜態群組 vs 動態群組</h3>
+  <p>伺服器端編排器（Rollout Orchestrator）的第一步是切分推送對象，形成層層推進的隔離圈：</p>
+  <ul>
+    <li><strong>內部驗證群（Dogfood / Lab Fleet）</strong>：辦公室與測試架上的數十台實體機，覆蓋所有仍在維護的硬體型號（Hardware Revision）。</li>
+    <li><strong>金絲雀群（Canary，0.5%–2%）</strong>：挑選具代表性的線上裝置（分散跨地區、跨硬體批次、避開高 SLA 關鍵客戶），推送後進入一段靜置觀察窗（Soak Time，數小時至數天），觀察掉線率、記憶體水位、回滾率與遙測異常。</li>
+    <li><strong>分波擴大（Phased Waves，如 5% → 20% → 50% → 100%）</strong>：每一波達標才放行下一波，讓爆炸半徑被嚴格限制在當前波次。</li>
+    <li><strong>靜態群組（Static Group）vs 動態群組（Dynamic Group）</strong>：靜態群組適合固定名單（如測試機、特定 VIP 客戶）；量產推送則多用動態群組，以裝置屬性查詢動態收攏目標（例如 <code>model:cam-v2 AND fw_version:1.4.*</code>），確保離線兩週後重新上線的舊版裝置也能自動補上更新。</li>
+  </ul>
+
+  <h3>2. 推送速率（Rollout Rate）與指數加速</h3>
+  <p>即使在同一波次裡，也不能一口氣對該批兩萬台裝置同時發送通知。伺服器必須設下<strong>每分鐘派發上限（<var>maxPerMinute</var>）</strong>，保護兩個瓶頸：一是 CDN 出口頻寬與下載並發連線數；二是現場業務連續性（例如同一座商場的 500 台 POS 機或路燈不可同時重啟）。進階策略會採用<strong>指數速率（Exponential Rollout Rate）</strong>：初期以極低速度（例如 10 台/分）探路，每累積一定數量的成功回報後，才依倍率（如 2×）逐步拉高派發速度。</p>
+
+  <h3>3. 失敗率門檻與自動中止（Abort Criteria）</h3>
+  <p>分批推送的核心安全網是<strong>自動斷路器（Automatic Abort）</strong>。伺服器端針對每台裝置的任務執行結果追蹤四種終態：<code>SUCCEEDED</code>（完成且確認）、<code>FAILED</code>（驗簽、寫入或自檢回滾失敗）、<code>REJECTED</code>（裝置主動拒收，如硬體不相容或電量過低）與 <code>TIMED_OUT</code>（領取任務後在時限內無回應）。</p>
+
+  <p>自動中止規則必須同時檢查<strong>兩個條件</strong>——只設百分比門檻會踩進經典的小樣本誤判陷阱：</p>
+
+  <div class="formula">Abort ⟺ (Executed_Count ≥ N_min) ∧ (Failed_or_TimedOut / Executed_Count ≥ Threshold_pct)</div>
+
+  <p>舉例來說，若未設最低執行樣本數 <var>N</var><sub>min</sub>，當推送才剛開始、前兩台裡有一台剛好被使用者拔掉插頭觸發 <code>TIMED_OUT</code>，失敗率瞬間飆到 50%，整個十萬台推送立刻誤中止。合理設定 <var>N</var><sub>min</sub>（例如 50–200 台，搭配門檻 3%–5%）才能在「過濾雜訊」與「及時止血」之間取得平衡。在分批推送下，整體耗時與最壞爆炸半徑可用下式估計：</p>
+
+  <div class="formula">T_total = Σ (⌈Batch_i / Rate_per_min⌉ + Soak_min) ； Blast_Radius = Σ (Batch_i × p_fail)</div>
+
+  <h3>4. 版本相依與多跳升級鏈（Stepping-Stone Releases）</h3>
+  <p>當新版本 v3.0 改變了 Flash 分區表大小、更新了 Bootloader 簽章演算法，或改寫了 NVS 資料格式，處於 v1.0 的老裝置往往<strong>無法直接跳升到 v3.0</strong>，必須先升到過渡版本 v2.0（含遷移工具與新版 Bootloader），確認成功後才能升 v3.0。</p>
+  <p>伺服器端解這題的標準模式是<strong>動態群組＋持續性任務（Continuous Jobs）串接升級鏈</strong>：</p>
+  <ul>
+    <li><strong>Job A（過渡跳板）</strong>：鎖定動態群組 <code>fw_version:1.*</code>，強制推送 v2.0。</li>
+    <li><strong>Job B（最終目標）</strong>：鎖定動態群組 <code>fw_version:2.0</code>，推送 v3.0。</li>
+    <li><strong>自動接力</strong>：裝置升完 v2.0 並於開機自檢後回報新版本號（寫入裝置屬性或 Shadow），系統自動將它移出 <code>1.*</code> 群組、加入 <code>2.0</code> 群組，接著自然觸發 Job B。同時，裝置端 Manifest 也必須宣告 <code>min_required_fw</code> 與 <code>min_bootloader_version</code>，作為最後一道防呆拒絕非法跳版。</li>
+  </ul>
+    <div class="demo" id="demo-rollout">
+    <div class="demo-bar">
+      <span class="label">互動 · 分批推送與自動中止模擬器</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;color:var(--text-2)">調整每批比例、故障率、中止門檻與速率，即時觀察中止波次與爆炸半徑</span>
+    </div>
+    <div class="demo-body">
+      <div class="ota-top-ctrl">
+        <div class="seg" id="ro-strategy-seg" role="group" aria-label="分批推進策略">
+          <button type="button" data-strategy="exponential" aria-pressed="true">Canary 指數倍增 (1×→2×→4×)</button>
+          <button type="button" data-strategy="fixed" aria-pressed="false">固定比例等批推送</button>
+        </div>
+        <button type="button" class="btn" id="ro-reset">重置參數</button>
+      </div>
+
+      <div class="ota-ctrl-grid">
+        <div class="ota-ctrl-item">
+          <div class="ota-ctrl-head">
+            <label for="ro-fleet-range">機群總裝置數 (Fleet Size)</label>
+            <span class="ota-ctrl-val" id="ro-fleet-val">10,000 台</span>
+          </div>
+          <input class="ota-range" id="ro-fleet-range" type="range" min="500" max="50000" step="500" value="10000">
+        </div>
+        <div class="ota-ctrl-item">
+          <div class="ota-ctrl-head">
+            <label for="ro-batch-range">首批 / 每批基準比例</label>
+            <span class="ota-ctrl-val" id="ro-batch-val">2%</span>
+          </div>
+          <input class="ota-range" id="ro-batch-range" type="range" min="1" max="30" step="1" value="2">
+        </div>
+        <div class="ota-ctrl-item">
+          <div class="ota-ctrl-head">
+            <label for="ro-fail-range">單台實際失敗率 (故障 / 回滾)</label>
+            <span class="ota-ctrl-val" id="ro-fail-val">6.0%</span>
+          </div>
+          <input class="ota-range" id="ro-fail-range" type="range" min="0" max="25" step="0.5" value="6">
+        </div>
+        <div class="ota-ctrl-item">
+          <div class="ota-ctrl-head">
+            <label for="ro-abort-range">自動中止失敗率門檻</label>
+            <span class="ota-ctrl-val" id="ro-abort-val">5.0%</span>
+          </div>
+          <input class="ota-range" id="ro-abort-range" type="range" min="1" max="20" step="0.5" value="5">
+        </div>
+        <div class="ota-ctrl-item">
+          <div class="ota-ctrl-head">
+            <label for="ro-rate-range">最大推送速率 (Max Per Min)</label>
+            <span class="ota-ctrl-val" id="ro-rate-val">200 台/分</span>
+          </div>
+          <input class="ota-range" id="ro-rate-range" type="range" min="20" max="2000" step="20" value="200">
+        </div>
+        <div class="ota-ctrl-item">
+          <div class="ota-ctrl-head">
+            <label for="ro-minsample-range">最低判定樣本數 (Min Executed)</label>
+            <span class="ota-ctrl-val" id="ro-minsample-val">300 台</span>
+          </div>
+          <input class="ota-range" id="ro-minsample-range" type="range" min="10" max="1000" step="10" value="300">
+        </div>
+      </div>
+
+      <div class="ota-kpi-grid">
+        <div class="ota-kpi-card" id="ro-kpi-outcome-card">
+          <div class="ota-kpi-label">推送判定結果</div>
+          <div class="ota-kpi-val" id="ro-kpi-outcome">—</div>
+          <div class="ota-kpi-sub" id="ro-kpi-outcome-sub">—</div>
+        </div>
+        <div class="ota-kpi-card" id="ro-kpi-blast-card">
+          <div class="ota-kpi-label">失敗裝置數 (爆炸半徑)</div>
+          <div class="ota-kpi-val" id="ro-kpi-blast">—</div>
+          <div class="ota-kpi-sub" id="ro-kpi-blast-sub">—</div>
+        </div>
+        <div class="ota-kpi-card">
+          <div class="ota-kpi-label">成功攔截 / 保護台數</div>
+          <div class="ota-kpi-val" id="ro-kpi-saved">—</div>
+          <div class="ota-kpi-sub" id="ro-kpi-saved-sub">—</div>
+        </div>
+        <div class="ota-kpi-card">
+          <div class="ota-kpi-label">推送耗時與 CDN 尖峰</div>
+          <div class="ota-kpi-val" id="ro-kpi-time">—</div>
+          <div class="ota-kpi-sub" id="ro-kpi-time-sub">—</div>
+        </div>
+      </div>
+
+      <div class="ota-wave-list" id="ro-wave-list"></div>
+
+      <div class="status-line" id="ro-status">拖動上方滑桿，觀察分批比例、最低樣本數與失敗門檻如何共同決定爆炸半徑與中止時機。</div>
+      <div class="legend">
+        <span><i class="dot ns-ok"></i>成功升級比例</span>
+        <span><i class="dot ns-bad"></i>故障 / 回滾比例（超標即中止）</span>
+        <span><i class="dot ns-idle"></i>中止後保留未推（受保護機群）</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>伺服器端 OTA 編排靠「動態分群 + Canary 漸進波次 + 速率上限 + 帶最低樣本數的自動中止」把最壞爆炸半徑鎖在首批，再用多組 Continuous Jobs 串起跨主版本的安全升級鏈。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s7">
+  <div class="sec-head">
+    <span class="sec-num">07</span>
+    <h2>實作對照：AWS IoT Jobs 的工作流與保護機制</h2>
+  </div>
+  <p class="sec-sub">將分批、速率、自動中止、逾時與預簽名檔案映射到 AWS IoT Jobs 的實際設定與 MQTT 狀態機。</p>
+    <p>前面六節討論的分群、限速、自動中止、預簽名連結與版本接力，在工業界已有高度標準化的雲端原語。以 <strong>AWS IoT Jobs</strong> 為實作對照，就能清楚看見這些機制如何組裝成一套完整的機群任務系統。</p>
+
+  <h3>核心模型：Job Document、Snapshot vs Continuous 與執行狀態機</h3>
+  <ul>
+    <li><strong>Job Document</strong>：一份存放於 S3 或內嵌於請求的 JSON 描述檔，定義更新類型（<code>firmware_ota</code>）、目標版本號、最低前置版本（<code>minRequiredFw</code>）、檔案 SHA-256、Code Signing 簽章與一個 <code>${aws:iot:s3-presigned-url:...}</code> 佔位符——AWS IoT 會在裝置實際領取任務當下，才動態替換成有時效性的 S3 預簽名 URL，避免長效連結外洩。</li>
+    <li><strong>Snapshot Job vs Continuous Job</strong>：<code>SNAPSHOT</code> 只對建立任務當下在群組內的裝置派發一次，執行完畢即關閉；<code>CONTINUOUS</code> 會持續保持開啟，只要未來有新出廠裝置連上線，或舊版裝置升級後透過動態索引進入目標 <strong>Dynamic Thing Group</strong>，便自動派發任務——這正是第 6 節多跳升級鏈的落地核心。</li>
+    <li><strong>Job Execution 狀態機</strong>：每台裝置各自維護一條獨立的 Execution 紀錄，從 <code>QUEUED</code> 進入 <code>IN_PROGRESS</code>（裝置可透過 <code>statusDetails</code> 回報下載百分比與當前階段），最終收斂至 <code>SUCCEEDED</code>、<code>FAILED</code>、<code>REJECTED</code> 或 <code>TIMED_OUT</code>。</li>
+  </ul>
+
+  <h3>四大保護參數與工程概念對照</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>AWS IoT Jobs 配置欄位</th>
+          <th>核心參數</th>
+          <th>對應的 OTA 工程防線</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>jobExecutionsRolloutConfig</code></td>
+          <td><code>maximumPerMinute</code>、<code>exponentialRate</code>（<code>baseRatePerMinute</code>、<code>incrementFactor</code>、<code>rateIncreaseCriteria</code>）</td>
+          <td class="hl">推送速率限制與 Canary 指數加速：成功數達標前維持低速探路，保護 CDN 與現場業務</td>
+        </tr>
+        <tr>
+          <td><code>abortConfig</code></td>
+          <td><code>criteriaList</code>（<code>failureType</code>: FAILED / REJECTED / TIMED_OUT / ALL、<code>thresholdPercentage</code>、<code>minNumberOfExecutedThings</code>）</td>
+          <td class="hl">自動斷路器：同時卡死失敗率門檻與最低樣本數，過濾單台雜訊並限縮爆炸半徑</td>
+        </tr>
+        <tr>
+          <td><code>timeoutConfig</code></td>
+          <td><code>inProgressTimeoutInMinutes</code></td>
+          <td>防失聯殭屍任務：裝置領完任務若因斷電或當機長期無進度更新，自動標為 <code>TIMED_OUT</code> 納入中止統計</td>
+        </tr>
+        <tr>
+          <td><code>presignedUrlConfig</code> + Code Signing</td>
+          <td><code>expiresInSec</code>、<code>roleArn</code>、簽章設定檔（Signing Profile）</td>
+          <td>短效下載授權＋雲端代簽：避免長期憑證落入裝置端，並由離線信任鏈簽發韌體</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">AWS IoT Jobs 把「速率、門檻、逾時、短效授權」拆成四個正交的聲明式設定，不需在業務程式碼裡手寫輪詢排程。</p>
+
+  <h3>端到端互動時序（MQTT 控制面 ＋ S3 資料面）</h3>
+  <pre class="mermaid">
+sequenceDiagram
+    participant OP as Fleet Operator
+    participant IJ as AWS IoT Jobs
+    participant DEV as Device Agent
+    participant S3 as S3 / CDN
+    OP->>IJ: CreateJob (Dynamic Group + Rollout/Abort)
+    IJ-->>DEV: MQTT notify-next (有待執行任務)
+    DEV->>IJ: StartNextPendingJobExecution
+    IJ-->>DEV: 回傳 Job Doc (含短效 S3 Presigned URL)
+    DEV->>S3: HTTPS GET Range 分塊下載並寫入 Slot B
+    DEV->>IJ: UpdateJobExecution (IN_PROGRESS, 60%)
+    DEV->>DEV: 驗簽、標記 PENDING_TEST 並重啟試開機
+    DEV->>IJ: UpdateJobExecution (SUCCEEDED, fw=v1.5)
+    IJ->>IJ: 更新成功計數與 Abort/Rate 評估
+  </pre>
+  <p class="cap">AWS IoT Jobs 嚴格分離控制與資料通道：MQTT 只傳數百位元組的狀態與通知，大體積韌體二進位全部走 S3 預簽名 HTTPS Range 下載。</p>
+
+  <h3>最小可運作的保護配置範例</h3>
+  <pre><code>{
+  "jobId": "ota-cam-v2-to-1-5-0",
+  "targetSelection": "CONTINUOUS",
+  "jobExecutionsRolloutConfig": {
+    "maximumPerMinute": 500,
+    "exponentialRate": {
+      "baseRatePerMinute": 20,
+      "incrementFactor": 2.0,
+      "rateIncreaseCriteria": { "numberOfSucceededThings": 100 }
+    }
+  },
+  "abortConfig": {
+    "criteriaList": [
+      { "failureType": "FAILED", "action": "CANCEL", "thresholdPercentage": 3.0, "minNumberOfExecutedThings": 50 },
+      { "failureType": "TIMED_OUT", "action": "CANCEL", "thresholdPercentage": 10.0, "minNumberOfExecutedThings": 100 }
+    ]
+  },
+  "timeoutConfig": { "inProgressTimeoutInMinutes": 45 },
+  "presignedUrlConfig": { "roleArn": "arn:aws:iam::123456789012:role/OtaReadRole", "expiresInSec": 3600 }
+}</code></pre>
+
+  <div class="callout accent">
+    <div class="c-title"><span class="ic">協作</span>IoT Jobs 與 Device Shadow 如何分工？</div>
+    <p>在<strong>Device Shadow 與遠端設定同步</strong>篇討論的 Shadow 擅長描述「宣告式的組態期望值」（例如採樣週期改為 30 秒、日誌等級改為 WARN），但不提供分批限速、進度追蹤、逾時標記與跨機群自動中止；相反地，韌體更新這類<strong>重操作、長耗時、需要嚴格控制爆炸半徑</strong>的動作應該交給 IoT Jobs。兩者的標準協作模式是：由 Jobs 負責推送與監控升級過程，裝置在試開機自檢通過後，同步把新的 <code>fw_version</code> 寫回 Shadow 的 <code>reported</code> 區塊，供雲端動態群組更新成員資格。</p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>AWS IoT Jobs 用 Continuous Job＋Dynamic Group 處理離線裝置與多跳升級鏈，用 Rollout/Abort/Timeout 三組設定落實速率與斷路保護，並透過動態注入的短效 S3 Presigned URL 完成控制面與資料面解耦。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s8">
+  <div class="sec-head">
+    <span class="sec-num">08</span>
+    <h2>實務陷阱與面試高頻考點</h2>
+  </div>
+  <p class="sec-sub">六個在真實機群事故裡最常踩到的工程地雷，以及系統設計面試最常追問的取捨題。</p>
+    <h3>六個真實機群事故裡最常踩到的陷阱</h3>
+
+  <div class="trap">
+    <span class="tn">坑 01</span>
+    <div><strong>韌體可回滾，但持久化資料 Schema 無法回滾</strong>：v1.5 試開機時順手把 NVS 或本機 SQLite 遷移成新 Schema，接著在連雲階段失敗、Bootloader 自動回滾回 Slot A 的 v1.4；結果 v1.4 看不懂新版資料庫結構而啟動崩潰，雙槽一起陣亡。<strong>解法</strong>：資料格式遷移必須在 <code>mark_boot_confirmed()</code> 之後才做，或保留雙版本向後相容的讀取邏輯。</div>
+  </div>
+
+  <div class="trap">
+    <span class="tn">坑 02</span>
+    <div><strong>把「能連上區域網路」誤判為自檢通過</strong>：許多團隊在拿到 DHCP IP 就呼叫 Confirm，忽略了 TLS 憑證過期、憑證鏈缺少新 Root CA 或 MQTT Broker 連線崩潰的風險。結果裝置成為「能開機、連不上雲、無法再收修補包」的永久軟磚。自檢必須至少完成一次與雲端 OTA 控制面的雙向握手。</div>
+  </div>
+
+  <div class="trap">
+    <span class="tn">坑 03</span>
+    <div><strong>預簽名 URL 效期短於間歇裝置的續傳跨度</strong>：高省電感測器可能花三天、分六次喚醒才抓完 4 MB 韌體；若 S3 Presigned URL 一小時就過期，裝置拿舊連結送出 HTTP Range 收到 <code>403</code> 後，若沒區分「授權過期」與「檔案損毀」，就會直接把整個 Job 標成 <code>FAILED</code> 甚至觸發誤中止。</div>
+  </div>
+
+  <div class="trap">
+    <span class="tn">坑 04</span>
+    <div><strong>沒設最低執行樣本數，導致自動中止被單台雜訊頻頻打斷</strong>：在大機群裡永遠會有 0.5%–1% 的裝置剛好沒電、進地下室或被拔插頭。若 <code>minNumberOfExecutedThings</code> 設太小（例如 1–5 台），第一批剛起跑就會被正常離線雜訊觸發 100% 失敗率而卡死推送流程。</div>
+  </div>
+
+  <div class="trap">
+    <span class="tn">坑 05</span>
+    <div><strong>維護視窗整點觸發同步重啟與下載風暴</strong>：把十萬台智慧路燈或閘道器統一設定在「凌晨 03:00 套用更新」，整點一到所有設備同時拉檔重啟——不只 CDN 與認證伺服器被打爆，整個城市的監控或照明還會同時黑屏數分鐘。排程必須加上依裝置 ID 雜湊出的隨機偏移（Jitter Window）與伺服器限速。</div>
+  </div>
+
+  <div class="trap">
+    <span class="tn">坑 06</span>
+    <div><strong>忽略 Boot Metadata 的斷電撕裂（Torn Write）與 Flash 抹寫壽命</strong>：直接原地擦除並重寫單份 Boot Metadata 頁時，若在擦除完成、寫入新旗標前的幾毫秒斷電，整頁會變成全 <code>0xFF</code>，Bootloader 失去開機指引。正確作法是維護兩份帶遞增序號（Generation Counter）與 CRC32 的 Metadata 頁，先寫完新頁並確認校驗碼，再讓舊頁自然淘汰。</div>
+  </div>
+
+  <h3>面試高頻考點</h3>
+
+  <details class="faq">
+    <summary><span class="q">Q1</span>硬體成本受限、MCU 內部 Flash 根本塞不下兩份完整韌體（無法做標準 A/B 分區），該怎麼設計防變磚 OTA？<span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>常見有兩條折衷路線：第一是<strong>外部廉價 SPI NOR Flash 暫存</strong>——下載與驗證都在外部 Flash 完成，確認簽章無誤後由 Immutable Bootloader 以小區塊安全複製進內部 Flash（並把進度寫進交易日誌支援斷電續拷，如 MCUboot 的 Swap-using-move / Scratch 分區模式）。</p>
+      <p>第二是<strong>最小化黃金救援分區（Golden Recovery Image）</strong>——主程式佔 80% 空間，另外保留 20% 唯讀空間放一份只含基本連網＋OTA 下載能力的精簡救援韌體。主分區寫入斷電或自檢失敗時，Bootloader 切進救援模式重新抓檔修復；代價是更新期間服務中斷時間較長，但仍能杜絕永久硬磚。</p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary><span class="q">Q2</span>如果新版韌體通過了開機自檢並已經 Confirm，但上線三天才暴露緩慢記憶體洩漏（Memory Leak），該如何處理？能強制降回舊版嗎？<span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>這類「延遲爆發型缺陷」超過了單機開機看門狗的觀察視窗，因此必須仰賴第 6 節的 <strong>Canary Soak Time</strong>（例如 Canary 群先靜置觀察 48–72 小時，監控堆疊與 RSS 趨勢）先攔住擴散。</p>
+      <p>若已擴散到部分裝置且該版<strong>已推進硬體 SVN（eFuse）</strong>，硬體防降級會禁止直接刷回舊版二進位檔；此時標準做法是<strong>向前修復（Roll Forward）</strong>：把舊版已知穩定的程式碼重新打包並賦予更高的版本號（例如 v1.5.1，SVN ≥ 當前值）重新簽章推送，而非破壞防降級防線。</p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary><span class="q">Q3</span>為什麼不能直接把韌體下載網址塞進 Device Shadow 的 desired 欄位來觸發更新？<span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>Device Shadow 適合同步輕量、可隨時覆寫的「最終設定狀態」，缺少 OTA 必備的四種機群治理原語：（1）無法控制每分鐘最多派發幾台（會一口氣打爆 CDN）；（2）沒有針對機群層級的 <code>FAILED / TIMED_OUT</code> 比率統計與自動中止斷路器；（3）無法按需替每台領取任務的裝置動態簽發短效預簽名 URL；（4）無法區分「尚未領取、下載中 60%、已逾時、被硬體拒收」的任務生命週期。正確架構是 Jobs 推任務、Shadow 報版本。</p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary><span class="q">Q4</span>如何對十萬台「隨時上下線、目前混雜 8 個歷史版本」的機群安全完成跨大版本升級？<span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>分三步組合拳：第一，以裝置回報的硬體與韌體版本建立<strong>動態群組</strong>，將無法直跳的舊版切進過渡跳板任務（Continuous Job A: <code>1.x → 2.0</code>），並由第二條 Continuous Job B（<code>2.0 → 3.0</code>）自動接力；第二，差分檔只針對佔比最高的前 2–3 個版本產出，其餘長尾舊版直接走全量下載避免版本矩陣爆炸；第三，每條 Job 均配置 Canary 指數推送速率、帶最低樣本數的 Abort 門檻與合適的 <code>inProgressTimeout</code>，讓離線數週才上線的裝置也能在安全護欄下自動追上版本。</p>
+    </div>
+  </details>
+
+  <div class="oneliner">
+    <b>全篇秒答框架</b>面試被問到 IoT OTA 系統設計時，直接拆成兩面收束：<strong>裝置端</strong>用 A/B 分區＋試開機看門狗防變磚、離線非對稱簽章＋SVN 防竄改降級、Flash 頁對齊的 Range 續傳＋逐塊雜湊抗斷網；<strong>雲端</strong>用動態分群、Canary 指數限速、帶最低樣本數的自動中止與 Continuous Jobs 升級鏈，把大機群的爆炸半徑與頻寬尖峰雙雙鎖死。
+  </div>
+</section>
