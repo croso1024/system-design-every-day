@@ -1,0 +1,778 @@
+<script>
+(function () {
+  "use strict";
+
+  /* (1) 常數與參數表 */
+    var PROV_MODELS = [
+    {
+      id: "factory-preburn",
+      name: "出廠預燒 (Factory Pre-provisioning / Trust&GO)",
+      short: "出廠預燒",
+      summary: "於產線逐台寫入專屬憑證或採用原廠預燒 Secure Element，現場插電即以正式身分上線，無共用憑證暴露面。"
+    },
+    {
+      id: "jitp-byoc",
+      name: "Just-in-Time Provisioning (JITP / BYOC)",
+      short: "JITP / BYOC",
+      summary: "以自有離線中繼 CA 在產線簽發裝置憑證，首次連上雲端時自動驗證 CA 並觸發 Template 建檔與授權，兼具離線產線與多雲彈性。"
+    },
+    {
+      id: "fleet-claim",
+      name: "Fleet Provisioning by Claim（共用 Claim 憑證換發）",
+      short: "Fleet by Claim",
+      summary: "整批燒錄單一映像與權限極小的批次 Claim 憑證，首次連網於本地產 CSR 並經 Pre-provisioning Hook 白名單換發正式專屬憑證。"
+    },
+    {
+      id: "fleet-trusted",
+      name: "Fleet Provisioning by Trusted User（安裝 App / 技師代辦）",
+      short: "Trusted User",
+      summary: "出廠韌體零秘密，由現場認證技師或用戶 App 取得短效一次性 Token 交付裝置換證，徹底消除共用 Claim 外洩面並同步完成帳號綁定。"
+    }
+  ];
+
+  var DEFAULT_PROV = {
+    factoryCap: "shared-image",
+    hwRoot: "se-tpm",
+    ownCa: "no",
+    fleetK: 50,
+    installer: "unattended"
+  };
+
+  var DEFAULT_DECOMP = {
+    certKind: "claim",
+    policyPreset: "strict",
+    hookActive: true,
+    revocationMode: "ocsp-15m",
+    fleetSize: 10000
+  };
+
+  var REVOCATION_MAP = {
+    "short-24h": { windowMin: 60, validity: "24 Hours (短效自動輪替)", label: "1 小時內（短效憑證＋即時檢查）" },
+    "ocsp-15m": { windowMin: 15, validity: "1 Year (Broker 即時狀態查表)", label: "15 分鐘（Broker 撤銷＋主動踢線）" },
+    "crl-24h": { windowMin: 1440, validity: "2 Years (每日同步 CRL)", label: "24 小時（CRL 批次更新延遲）" },
+    "none-10y": { windowMin: 43200, validity: "10 Years (無主動撤銷機制)", label: "30 天以上（長期暴露無踢線）" }
+  };
+
+  /* (2) compute* 純函式 */
+    function clampNum(v, lo, hi) {
+    var n = Number(v);
+    if (!Number.isFinite(n)) return lo;
+    return n < lo ? lo : (n > hi ? hi : n);
+  }
+
+  // @probe fn       computeProvisioningDecision
+  // @probe baseline {"factoryCap":"shared-image","hwRoot":"se-tpm","ownCa":"no","fleetK":50,"installer":"unattended"}
+  // @probe sweep    {"factoryCap":["per-unit","locked"],"hwRoot":["se-tpm","flash"],"ownCa":["yes","no"],"fleetK":[1,500],"installer":["unattended","trusted-app"]}
+  function computeProvisioningDecision(p) {
+    var factoryCap = p && p.factoryCap ? String(p.factoryCap) : "shared-image";
+    var hwRoot = p && p.hwRoot ? String(p.hwRoot) : "se-tpm";
+    var ownCa = p && p.ownCa ? String(p.ownCa) : "no";
+    var installer = p && p.installer ? String(p.installer) : "unattended";
+    var fleetK = clampNum(p && p.fleetK !== undefined ? p.fleetK : 50, 1, 500);
+    var fleetDevices = Math.round(fleetK * 1000);
+
+    var sPre = 55;
+    var sJitp = 45;
+    var sClaim = 60;
+    var sTrusted = 50;
+
+    if (factoryCap === "per-unit") {
+      sPre += 30;
+      sJitp += 24;
+      sClaim -= 8;
+      sTrusted -= 4;
+    } else if (factoryCap === "shared-image") {
+      sPre -= 36;
+      sJitp -= 28;
+      sClaim += 22;
+      sTrusted += 18;
+    } else {
+      sPre -= 44;
+      sJitp -= 34;
+      sClaim -= 6;
+      sTrusted += 26;
+    }
+
+    if (hwRoot === "se-tpm") {
+      sPre += 12;
+      sJitp += 12;
+      sClaim += 10;
+      sTrusted += 8;
+    } else if (hwRoot === "tee") {
+      sPre += 4;
+      sJitp += 4;
+      sClaim += 2;
+      sTrusted += 4;
+    } else {
+      sPre -= 6;
+      sJitp -= 10;
+      sClaim -= 18;
+      sTrusted -= 4;
+    }
+
+    if (ownCa === "yes") {
+      sJitp += 28;
+      sPre += 2;
+      sClaim -= 8;
+      sTrusted -= 6;
+    } else {
+      sJitp -= 22;
+      sClaim += 6;
+      sTrusted += 6;
+    }
+
+    if (installer === "trusted-app") {
+      sTrusted += 30;
+      sClaim -= 8;
+    } else {
+      sTrusted -= 42;
+      sClaim += 6;
+    }
+
+    if (fleetK >= 100) {
+      sJitp += 8;
+      sPre -= 6;
+      sClaim += 4;
+    } else if (fleetK <= 10) {
+      sPre += 8;
+      sJitp -= 8;
+    }
+
+    var scores = [
+      { id: "factory-preburn", score: clampNum(Math.round(sPre), 5, 99) },
+      { id: "jitp-byoc", score: clampNum(Math.round(sJitp), 5, 99) },
+      { id: "fleet-claim", score: clampNum(Math.round(sClaim), 5, 99) },
+      { id: "fleet-trusted", score: clampNum(Math.round(sTrusted), 5, 99) }
+    ];
+
+    scores.sort(function (a, b) {
+      return b.score - a.score;
+    });
+
+    var recommendedId = scores[0].id;
+    var runnerUpId = scores[1].id;
+    var topScore = scores[0].score;
+    var scoreGap = scores[0].score - scores[1].score;
+
+    var baseSec = 0.8;
+    if (recommendedId === "factory-preburn") {
+      baseSec = hwRoot === "se-tpm" ? 2.4 : 4.2;
+    } else if (recommendedId === "jitp-byoc") {
+      baseSec = hwRoot === "se-tpm" ? 1.9 : 3.4;
+    } else if (recommendedId === "fleet-claim") {
+      baseSec = factoryCap === "locked" ? 0.5 : 0.9;
+    } else {
+      baseSec = 0.4;
+    }
+    if (factoryCap === "locked") {
+      baseSec = Math.round((baseSec * 0.7) * 10) / 10;
+    }
+
+    var totalFactoryHours = Math.round((fleetDevices * baseSec / 3600) * 10) / 10;
+
+    var leakExposureDevices = 1;
+    if (recommendedId === "fleet-claim") {
+      var batchFactor = hwRoot === "flash" ? 0.35 : (hwRoot === "tee" ? 0.12 : 0.05);
+      if (factoryCap === "locked") batchFactor += 0.1;
+      leakExposureDevices = Math.max(10, Math.round(fleetDevices * batchFactor));
+    } else if (recommendedId === "jitp-byoc") {
+      leakExposureDevices = hwRoot === "flash" ? Math.round(fleetDevices * 0.08) : Math.max(1, Math.round(fleetDevices * 0.002));
+    } else if (recommendedId === "factory-preburn") {
+      leakExposureDevices = hwRoot === "flash" ? Math.max(2, Math.round(fleetDevices * 0.01)) : 1;
+    } else {
+      leakExposureDevices = hwRoot === "flash" ? Math.max(1, Math.round(fleetDevices * 0.005)) : 1;
+    }
+
+    var pkiBase = ownCa === "yes" ? 68 : 22;
+    if (recommendedId === "jitp-byoc") pkiBase += 18;
+    if (recommendedId === "factory-preburn") pkiBase += 10;
+    var scaleAdj = Math.round(Math.log(fleetK + 1) / Math.LN10 * 12);
+    var pkiAnnualCostIndex = clampNum(pkiBase + scaleAdj, 10, 100);
+
+    var conflictWarnings = [];
+    if (factoryCap === "locked" && installer === "unattended") {
+      conflictWarnings.push("產線封閉不可寫入獨立秘密，且現場無安裝人員：只能依賴原廠預載安全晶片（如 Trust&GO）或由上游 ODM 夾帶短期 Claim，務必加嚴 Pre-provisioning Hook 白名單。");
+    }
+    if (hwRoot === "flash" && recommendedId === "fleet-claim") {
+      conflictWarnings.push("一般 Flash 搭配共用 Claim 映像具極高克隆風險：對手讀出 Flash 即同時掌握 Claim 與日後換得的私鑰，建議至少導入 TrustZone 或改用受信任安裝 App。");
+    }
+    if (ownCa === "no" && recommendedId === "jitp-byoc") {
+      conflictWarnings.push("選擇 JITP 但尚未具備自有 PKI：須先編列 HSM 與中繼 CA 輪替維運人力，否則改由雲端 CA 核發較穩妥。");
+    }
+    if (fleetK >= 200 && recommendedId === "factory-preburn") {
+      conflictWarnings.push("機隊達 200K 台以上時，產線逐台寫入工時將超過 " + totalFactoryHours + " 小時，建議改採晶片原廠預燒料件或轉進 JITP 離線簽證。");
+    }
+
+    var riskTier = "low";
+    if (conflictWarnings.length >= 2 || (hwRoot === "flash" && leakExposureDevices >= 5000)) {
+      riskTier = "bad";
+    } else if (conflictWarnings.length === 1 || hwRoot === "flash" || recommendedId === "fleet-claim") {
+      riskTier = "lock";
+    } else {
+      riskTier = "ok";
+    }
+
+    var requiredGuardrails = [];
+    if (hwRoot === "se-tpm") {
+      requiredGuardrails.push("在 Secure Element / TPM 內部以 TRNG 產生金鑰並僅輸出 CSR，禁止由產線伺服器注入私鑰。");
+    } else if (hwRoot === "tee") {
+      requiredGuardrails.push("啟用 MCU Secure Boot 與 JTAG/SWD 熔絲鎖死，將私鑰封裝於 TrustZone Secure World。");
+    } else {
+      requiredGuardrails.push("關閉量產機除錯介面、啟用 Flash 讀出保護，並縮短憑證效期搭配異常重複連線監控。");
+    }
+
+    if (recommendedId === "fleet-claim") {
+      requiredGuardrails.push("Claim Policy 僅放行 create-from-csr 與 provision 主題，按月分批發放 Claim 憑證並設停用日期。");
+      requiredGuardrails.push("強制掛載 Pre-provisioning Hook Lambda 核對 ERP 出貨序號白名單並做到一次性消耗。");
+    } else if (recommendedId === "jitp-byoc") {
+      requiredGuardrails.push("中繼 CA 私鑰鎖入產線 HSM，依工廠與產品線切分獨立 Sub-CA 並預先演練 CA 輪替。");
+    } else if (recommendedId === "fleet-trusted") {
+      requiredGuardrails.push("安裝 App 領取的 Provisioning Token 須設短效（如 5 分鐘）並綁定技師身分與場域權限。");
+    } else {
+      requiredGuardrails.push("產線燒錄站採雙向驗證與稽核日誌，並透過批次 Manifest 核對已註冊 Thing 數量。");
+    }
+
+    requiredGuardrails.push("正式裝置 Policy 一律綁定 ClientID == ThingName 與變數化 Topic 前綴。");
+
+    var decisionPath = [];
+    if (factoryCap === "per-unit") {
+      decisionPath.push("產線可逐台寫入：預燒與 JITP 皆屬可行集合，優先壓低現場配發複雜度。");
+    } else if (factoryCap === "shared-image") {
+      decisionPath.push("產線僅能燒單一映像：排除產線逐台寫證，重心轉往首次連網動態換發。");
+    } else {
+      decisionPath.push("ODM 產線封閉：必須仰賴現場安裝 App 授權或極簡化 Claim 換發。");
+    }
+
+    if (installer === "trusted-app") {
+      decisionPath.push("現場具備認證安裝人員 / App：Trusted User 模式可達成出廠零秘密並同步完成用戶綁定。");
+    } else {
+      decisionPath.push("現場為無人值守：排除需人工介入的 Trusted User 模式，裝置必須自主完成註冊。");
+    }
+
+    if (ownCa === "yes") {
+      decisionPath.push("已具備自有 CA + HSM：大幅加分 JITP / BYOC，在 " + fleetK + "K 台規模下容易攤提 PKI 維運成本。");
+    } else {
+      decisionPath.push("無自有 PKI：優先交由雲端託管 CA 簽發，避免團隊自行扛起 HSM 與根憑證保管責任。");
+    }
+
+    return {
+      recommendedId: recommendedId,
+      runnerUpId: runnerUpId,
+      topScore: topScore,
+      scoreGap: scoreGap,
+      candidateScores: scores,
+      factoryOverheadSecPerUnit: baseSec,
+      totalFactoryHours: totalFactoryHours,
+      leakExposureDevices: leakExposureDevices,
+      pkiAnnualCostIndex: pkiAnnualCostIndex,
+      riskTier: riskTier,
+      requiredGuardrails: requiredGuardrails,
+      conflictWarnings: conflictWarnings,
+      decisionPath: decisionPath
+    };
+  }
+
+  // @probe fn       computeLeakDecomposition
+  // @probe baseline {"certKind":"claim","policyPreset":"strict","hookActive":true,"revocationMode":"ocsp-15m","fleetSize":10000}
+  // @probe sweep    {"certKind":["device","sub-ca"],"policyPreset":["strict","wildcard"],"hookActive":[true,false],"revocationMode":["short-24h","none-10y"],"fleetSize":[500,100000]}
+  function computeLeakDecomposition(p) {
+    var certKind = p && p.certKind ? String(p.certKind) : "claim";
+    var policyPreset = p && p.policyPreset ? String(p.policyPreset) : "strict";
+    var hookActive = Boolean(p && p.hookActive);
+    var revocationMode = p && p.revocationMode ? String(p.revocationMode) : "ocsp-15m";
+    var fleet = Math.round(clampNum(p && p.fleetSize !== undefined ? p.fleetSize : 10000, 500, 100000));
+
+    var revInfo = REVOCATION_MAP[revocationMode] || REVOCATION_MAP["ocsp-15m"];
+    var exposureWindowMin = revInfo.windowMin;
+
+    var x509Fields = [];
+    if (certKind === "device") {
+      x509Fields.push({ key: "Subject CN", val: "sensor-prod-004821", tone: "safe" });
+      x509Fields.push({ key: "Basic Constraints", val: "CA:FALSE (不可再簽發下層憑證)", tone: "safe" });
+      x509Fields.push({ key: "Extended Key Usage", val: "TLS Web Client Authentication", tone: "safe" });
+      x509Fields.push({ key: "Validity / Revocation", val: revInfo.validity, tone: revocationMode === "none-10y" ? "danger" : "safe" });
+      x509Fields.push({ key: "Thing Binding", val: "1:1 綁定單一 ThingName", tone: "safe" });
+    } else if (certKind === "claim") {
+      x509Fields.push({ key: "Subject CN", val: "fleet-claim-batch-2026-12", tone: "danger" });
+      x509Fields.push({ key: "Basic Constraints", val: "CA:FALSE (僅能連線配發端點)", tone: "safe" });
+      x509Fields.push({ key: "Extended Key Usage", val: "Provisioning Bootstrap Client", tone: "safe" });
+      x509Fields.push({ key: "Validity / Revocation", val: revInfo.validity, tone: revocationMode === "none-10y" ? "danger" : "safe" });
+      x509Fields.push({ key: "Hook Gate", val: hookActive ? "啟用白名單＋一次性消耗" : "未啟用（可任意註冊假裝置）", tone: hookActive ? "safe" : "danger" });
+    } else {
+      x509Fields.push({ key: "Subject CN", val: "Factory-Line-A-SubCA", tone: "danger" });
+      x509Fields.push({ key: "Basic Constraints", val: "CA:TRUE, pathlen:0 (可任意簽發裝置證)", tone: "danger" });
+      x509Fields.push({ key: "Key Usage", val: "Certificate Sign, CRL Sign", tone: "danger" });
+      x509Fields.push({ key: "Validity / Revocation", val: revInfo.validity, tone: "danger" });
+      x509Fields.push({ key: "Trust Anchor Scope", val: "雲端 JITP 信任此 CA 下全部裝置", tone: "danger" });
+    }
+
+    var policyClauses = [];
+    if (policyPreset === "strict") {
+      policyClauses.push({
+        action: "iot:Connect",
+        resource: "client/${iot:Connection.Thing.ThingName}",
+        tone: "ns-ok",
+        note: "強制 ClientID 必須等於憑證綁定的 ThingName，無法互踢其他裝置。"
+      });
+      policyClauses.push({
+        action: "iot:Publish / Subscribe",
+        resource: "telemetry/${iot:Connection.Thing.ThingName}/*",
+        tone: "ns-ok",
+        note: "遙測與控制路徑以變數隔離，單機失守無法讀寫隔壁裝置資料。"
+      });
+      policyClauses.push({
+        action: "Shadow / Jobs",
+        resource: "$aws/things/${iot:Connection.Thing.ThingName}/shadow/*",
+        tone: "ns-ok",
+        note: "遠端設定與 OTA 指令僅限本機，阻斷橫向操控風險。"
+      });
+    } else if (policyPreset === "loose-topic") {
+      policyClauses.push({
+        action: "iot:Connect",
+        resource: "client/${iot:Connection.Thing.ThingName}",
+        tone: "ns-ok",
+        note: "ClientID 已綁定，攻擊者無法踢掉其他裝置的連線。"
+      });
+      policyClauses.push({
+        action: "iot:Publish / Subscribe",
+        resource: "telemetry/prod/*",
+        tone: "ns-lock",
+        note: "主題使用萬用字元：單機即可偽造同產線其他裝置的遙測或竊聽資料。"
+      });
+      policyClauses.push({
+        action: "Shadow / Jobs",
+        resource: "$aws/things/*/shadow/update",
+        tone: "ns-bad",
+        note: "跨裝置 Shadow 寫入未隔離，可能下發錯誤設定給整個產品群組。"
+      });
+    } else {
+      policyClauses.push({
+        action: "iot:Connect",
+        resource: "client/*",
+        tone: "ns-bad",
+        note: "未綁定 ClientID：單憑證即可輪流冒名踢斷全機隊既有 MQTT 連線。"
+      });
+      policyClauses.push({
+        action: "iot:*",
+        resource: "*",
+        tone: "ns-bad",
+        note: "萬用全開：可訂閱、發布與覆寫全機隊所有遙測、Shadow 與控制主題。"
+      });
+      policyClauses.push({
+        action: "Provisioning / Admin Scope",
+        resource: "無變數收斂限制",
+        tone: "ns-bad",
+        note: "失去一機一證的權限邊界意義，單機失守即等同全機隊失守。"
+      });
+    }
+
+    var compromisedIdentities = 1;
+    if (certKind === "device") {
+      compromisedIdentities = 1;
+    } else if (certKind === "claim") {
+      compromisedIdentities = hookActive
+        ? Math.max(1, Math.round(fleet * 0.002))
+        : Math.max(100, Math.round(fleet * 0.5));
+    } else {
+      compromisedIdentities = fleet;
+    }
+
+    var affectedDevices = compromisedIdentities;
+    if (policyPreset === "loose-topic") {
+      affectedDevices = Math.min(fleet, Math.max(compromisedIdentities, Math.round(fleet * 0.35)));
+    } else if (policyPreset === "wildcard") {
+      affectedDevices = fleet;
+    }
+    if (affectedDevices > fleet) affectedDevices = fleet;
+
+    var blastPct = Math.round((affectedDevices / fleet) * 1000) / 10;
+    var spoofMsgCapacity = Math.round(affectedDevices * exposureWindowMin);
+
+    var revocationEffortCount = 1;
+    if (certKind === "device") {
+      revocationEffortCount = 1;
+    } else if (certKind === "claim") {
+      revocationEffortCount = compromisedIdentities + 1;
+    } else {
+      revocationEffortCount = fleet + 1;
+    }
+
+    var containmentGrade = "F";
+    var containmentTone = "ns-bad";
+    if (blastPct <= 1 && exposureWindowMin <= 60) {
+      containmentGrade = "A";
+      containmentTone = "ns-ok";
+    } else if (blastPct <= 5 && exposureWindowMin <= 1440) {
+      containmentGrade = "B";
+      containmentTone = "ns-ok";
+    } else if (blastPct <= 40 && exposureWindowMin <= 1440) {
+      containmentGrade = "C";
+      containmentTone = "ns-lock";
+    } else {
+      containmentGrade = "F";
+      containmentTone = "ns-bad";
+    }
+
+    var summaryNote = "";
+    if (certKind === "sub-ca") {
+      summaryNote = "中繼 CA 私鑰外洩（CA:TRUE）：攻擊者可離線偽造任意裝置憑證，必須撤銷該 Sub-CA 並替 " + fleet + " 台裝置全面換證。";
+    } else if (certKind === "claim" && !hookActive) {
+      summaryNote = "Claim 憑證外洩且無 Hook 白名單守門：攻擊者可批次註冊約 " + compromisedIdentities + " 台假裝置入網，須撤銷 Claim 並清理假 Thing。";
+    } else if (policyPreset === "wildcard") {
+      summaryNote = "Policy 使用萬用權限（iot:* on *）：即使只外洩單一憑證，仍可踢斷並冒用全機隊 " + affectedDevices + " 台裝置。";
+    } else if (policyPreset === "loose-topic") {
+      summaryNote = "ClientID 雖已綁定，但寬鬆 Topic 萬用字元讓攻擊者可跨裝置汙染同產品線約 " + affectedDevices + " 台裝置的資料流。";
+    } else if (certKind === "claim" && hookActive) {
+      summaryNote = "Claim 外洩但 Pre-provisioning Hook 成功擋下偽造序號；僅未啟用的在途序號（估 " + compromisedIdentities + " 台）有搶註風險，且正式 Policy 嚴格隔離。";
+    } else {
+      summaryNote = "單機憑證外洩配上嚴格變數 Policy：爆炸半徑成功圍堵於 1 台，於 " + revInfo.label + " 內撤銷並踢線即可止血。";
+    }
+
+    return {
+      x509Fields: x509Fields,
+      policyClauses: policyClauses,
+      affectedDevices: affectedDevices,
+      blastPct: blastPct,
+      exposureWindowMin: exposureWindowMin,
+      exposureLabel: revInfo.label,
+      spoofMsgCapacity: spoofMsgCapacity,
+      revocationEffortCount: revocationEffortCount,
+      containmentGrade: containmentGrade,
+      containmentTone: containmentTone,
+      summaryNote: summaryNote
+    };
+  }
+
+  /* (3) DOM 參照 */
+    var dom = {
+    provSegFactory: document.getElementById("prov-seg-factory"),
+    provSegHw: document.getElementById("prov-seg-hw"),
+    provOwnCa: document.getElementById("prov-own-ca"),
+    provInstaller: document.getElementById("prov-installer"),
+    provFleetK: document.getElementById("prov-fleet-k"),
+    provFleetReadout: document.getElementById("prov-fleet-readout"),
+    provReset: document.getElementById("prov-reset"),
+    provRecBadge: document.getElementById("prov-rec-badge"),
+    provRecTitle: document.getElementById("prov-rec-title"),
+    provRecSub: document.getElementById("prov-rec-sub"),
+    provRiskPill: document.getElementById("prov-risk-pill"),
+    provWarnBox: document.getElementById("prov-warn-box"),
+    provKpiSec: document.getElementById("prov-kpi-sec"),
+    provKpiHours: document.getElementById("prov-kpi-hours"),
+    provKpiLeak: document.getElementById("prov-kpi-leak"),
+    provKpiPki: document.getElementById("prov-kpi-pki"),
+    provScores: document.getElementById("prov-scores"),
+    provGuardrails: document.getElementById("prov-guardrails"),
+    provPath: document.getElementById("prov-path"),
+    provStatus: document.getElementById("prov-status"),
+
+    decompSegCert: document.getElementById("decomp-seg-cert"),
+    decompSegPolicy: document.getElementById("decomp-seg-policy"),
+    decompHook: document.getElementById("decomp-hook"),
+    decompRevocation: document.getElementById("decomp-revocation"),
+    decompFleet: document.getElementById("decomp-fleet"),
+    decompFleetReadout: document.getElementById("decomp-fleet-readout"),
+    decompReset: document.getElementById("decomp-reset"),
+    decompCertFields: document.getElementById("decomp-cert-fields"),
+    decompClauses: document.getElementById("decomp-clauses"),
+    decompMeterPct: document.getElementById("decomp-meter-pct"),
+    decompMeterFill: document.getElementById("decomp-meter-fill"),
+    decompGradeCard: document.getElementById("decomp-grade-card"),
+    decompBlastAffected: document.getElementById("decomp-blast-affected"),
+    decompBlastWindow: document.getElementById("decomp-blast-window"),
+    decompBlastMsgs: document.getElementById("decomp-blast-msgs"),
+    decompBlastRevoke: document.getElementById("decomp-blast-revoke"),
+    decompStatus: document.getElementById("decomp-status")
+  };
+
+  /* (4) render 函式 */
+    function escHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtInt(n) {
+    return Number(n).toLocaleString("en-US");
+  }
+
+  function fmtCompact(n) {
+    var num = Number(n);
+    if (num >= 1000000) return (num / 1000000).toFixed(1) + "M";
+    if (num >= 1000) return (num / 1000).toFixed(1) + "K";
+    return String(num);
+  }
+
+  function findModelById(id) {
+    for (var i = 0; i < PROV_MODELS.length; i++) {
+      if (PROV_MODELS[i].id === id) return PROV_MODELS[i];
+    }
+    return PROV_MODELS[0];
+  }
+
+  function syncSegButtons(container, attrName, activeValue) {
+    if (!container) return;
+    var btns = container.querySelectorAll("button[" + attrName + "]");
+    for (var i = 0; i < btns.length; i++) {
+      var val = btns[i].getAttribute(attrName);
+      btns[i].setAttribute("aria-pressed", val === activeValue ? "true" : "false");
+    }
+  }
+
+  function renderProvDecision(res) {
+    if (!dom.provRecTitle) return;
+    var topModel = findModelById(res.recommendedId);
+    var secondModel = findModelById(res.runnerUpId);
+
+    dom.provRecBadge.textContent = "推薦首選 · 適配度 " + res.topScore + " / 100";
+    dom.provRecTitle.textContent = topModel.name;
+    dom.provRecSub.textContent = topModel.summary;
+
+    var pillText = res.riskTier === "ok"
+      ? "低風險 · 理想配置"
+      : (res.riskTier === "lock" ? "中風險 · 須補防線" : "高風險 · 具架構衝突");
+    dom.provRiskPill.textContent = pillText;
+    dom.provRiskPill.className = "dip-risk-pill ns-" + res.riskTier;
+
+    if (res.conflictWarnings.length > 0) {
+      dom.provWarnBox.hidden = false;
+      dom.provWarnBox.innerHTML = "<strong>工程約束警告：</strong>" +
+        res.conflictWarnings.map(escHtml).join("；");
+    } else {
+      dom.provWarnBox.hidden = true;
+      dom.provWarnBox.textContent = "";
+    }
+
+    dom.provKpiSec.textContent = res.factoryOverheadSecPerUnit.toFixed(1) + " 秒 / 台";
+    dom.provKpiHours.textContent = fmtInt(res.totalFactoryHours) + " 小時";
+    dom.provKpiLeak.textContent = fmtInt(res.leakExposureDevices) + " 台";
+    dom.provKpiPki.textContent = res.pkiAnnualCostIndex + " / 100";
+
+    var scoreHtml = "";
+    for (var i = 0; i < res.candidateScores.length; i++) {
+      var item = res.candidateScores[i];
+      var m = findModelById(item.id);
+      var fillClass = i === 0 ? "top" : (i === 1 ? "second" : "");
+      scoreHtml +=
+        '<div class="dip-score-item">' +
+          '<div class="dip-score-top">' +
+            '<span class="dip-score-name">' + escHtml(m.short) + '</span>' +
+            '<span class="dip-score-num">' + item.score + ' 分</span>' +
+          '</div>' +
+          '<div class="dip-score-track">' +
+            '<div class="dip-score-fill ' + fillClass + '" style="width:' + item.score + '%"></div>' +
+          '</div>' +
+        '</div>';
+    }
+    dom.provScores.innerHTML = scoreHtml;
+
+    dom.provGuardrails.innerHTML = res.requiredGuardrails.map(function (g) {
+      return "<li>" + escHtml(g) + "</li>";
+    }).join("");
+
+    var pathItems = res.decisionPath.slice();
+    pathItems.push("次佳備案：" + secondModel.short + "（與首選相差 " + res.scoreGap + " 分）。");
+    dom.provPath.innerHTML = pathItems.map(function (line) {
+      return "<li>" + escHtml(line) + "</li>";
+    }).join("");
+
+    dom.provStatus.textContent =
+      "推薦採用「" + topModel.short + "」（領先備案 " + secondModel.short + " " + res.scoreGap +
+      " 分）；預估產線配發總工時 " + fmtInt(res.totalFactoryHours) + " 小時，未設防外洩最大暴露 " +
+      fmtInt(res.leakExposureDevices) + " 台。";
+  }
+
+  function renderLeakDecomposition(res) {
+    if (!dom.decompCertFields) return;
+
+    dom.decompCertFields.innerHTML = res.x509Fields.map(function (f) {
+      return (
+        '<div class="dip-cert-entry">' +
+          '<span class="dip-cert-key">' + escHtml(f.key) + '</span>' +
+          '<span class="dip-cert-val ' + escHtml(f.tone) + '">' + escHtml(f.val) + '</span>' +
+        '</div>'
+      );
+    }).join("");
+
+    dom.decompClauses.innerHTML = res.policyClauses.map(function (c) {
+      var badge = c.tone === "ns-ok" ? "已收斂" : (c.tone === "ns-lock" ? "局部越權" : "全機隊風險");
+      return (
+        '<div class="dip-clause-card ' + escHtml(c.tone) + '">' +
+          '<div class="dip-clause-head">' +
+            '<span>' + escHtml(c.action) + '</span>' +
+            '<span>' + badge + '</span>' +
+          '</div>' +
+          '<div class="dip-clause-res">' + escHtml(c.resource) + '</div>' +
+          '<div class="dip-clause-note">' + escHtml(c.note) + '</div>' +
+        '</div>'
+      );
+    }).join("");
+
+    dom.decompMeterPct.textContent = res.blastPct.toFixed(1) + "%（" + fmtInt(res.affectedDevices) + " 台）";
+    dom.decompMeterFill.style.width = Math.max(res.blastPct, 1.5) + "%";
+    dom.decompMeterFill.className = "dip-meter-fill" +
+      (res.blastPct > 40 ? " bad" : (res.blastPct > 5 ? " warn" : ""));
+
+    dom.decompGradeCard.className = "dip-blast-card " + res.containmentTone;
+    dom.decompBlastAffected.textContent = fmtInt(res.affectedDevices) + " 台 · " + res.containmentGrade + " 級";
+    dom.decompBlastWindow.textContent = res.exposureWindowMin >= 1440
+      ? Math.round(res.exposureWindowMin / 1440) + " 天"
+      : res.exposureWindowMin + " 分鐘";
+    dom.decompBlastMsgs.textContent = fmtCompact(res.spoofMsgCapacity) + " 則";
+    dom.decompBlastRevoke.textContent = fmtInt(res.revocationEffortCount) + " 張";
+
+    dom.decompStatus.textContent = res.summaryNote;
+  }
+
+  /* (5) 事件綁定與初始化 */
+    var provState = {
+    factoryCap: DEFAULT_PROV.factoryCap,
+    hwRoot: DEFAULT_PROV.hwRoot,
+    ownCa: DEFAULT_PROV.ownCa,
+    fleetK: DEFAULT_PROV.fleetK,
+    installer: DEFAULT_PROV.installer
+  };
+
+  var decompState = {
+    certKind: DEFAULT_DECOMP.certKind,
+    policyPreset: DEFAULT_DECOMP.policyPreset,
+    hookActive: DEFAULT_DECOMP.hookActive,
+    revocationMode: DEFAULT_DECOMP.revocationMode,
+    fleetSize: DEFAULT_DECOMP.fleetSize
+  };
+
+  function updateProvView() {
+    if (dom.provFleetReadout) {
+      dom.provFleetReadout.textContent = fmtInt(provState.fleetK * 1000) + " 台";
+    }
+    syncSegButtons(dom.provSegFactory, "data-factory", provState.factoryCap);
+    syncSegButtons(dom.provSegHw, "data-hw", provState.hwRoot);
+    renderProvDecision(computeProvisioningDecision(provState));
+  }
+
+  function updateDecompView() {
+    if (dom.decompFleetReadout) {
+      dom.decompFleetReadout.textContent = fmtInt(decompState.fleetSize) + " 台";
+    }
+    syncSegButtons(dom.decompSegCert, "data-cert", decompState.certKind);
+    syncSegButtons(dom.decompSegPolicy, "data-policy", decompState.policyPreset);
+    renderLeakDecomposition(computeLeakDecomposition(decompState));
+  }
+
+  function getClickedBtn(e, selector) {
+    var el = e.target && e.target.nodeType === 1 ? e.target : (e.target ? e.target.parentElement : null);
+    return el ? el.closest(selector) : null;
+  }
+
+  if (dom.provSegFactory) {
+    dom.provSegFactory.addEventListener("click", function (e) {
+      var btn = getClickedBtn(e, "button[data-factory]");
+      if (!btn) return;
+      provState.factoryCap = btn.getAttribute("data-factory");
+      updateProvView();
+    });
+  }
+
+  if (dom.provSegHw) {
+    dom.provSegHw.addEventListener("click", function (e) {
+      var btn = getClickedBtn(e, "button[data-hw]");
+      if (!btn) return;
+      provState.hwRoot = btn.getAttribute("data-hw");
+      updateProvView();
+    });
+  }
+
+  if (dom.provOwnCa) {
+    dom.provOwnCa.addEventListener("change", function () {
+      provState.ownCa = dom.provOwnCa.value;
+      updateProvView();
+    });
+  }
+
+  if (dom.provInstaller) {
+    dom.provInstaller.addEventListener("change", function () {
+      provState.installer = dom.provInstaller.value;
+      updateProvView();
+    });
+  }
+
+  if (dom.provFleetK) {
+    dom.provFleetK.addEventListener("input", function () {
+      provState.fleetK = Number(dom.provFleetK.value);
+      updateProvView();
+    });
+  }
+
+  if (dom.provReset) {
+    dom.provReset.addEventListener("click", function () {
+      provState.factoryCap = DEFAULT_PROV.factoryCap;
+      provState.hwRoot = DEFAULT_PROV.hwRoot;
+      provState.ownCa = DEFAULT_PROV.ownCa;
+      provState.fleetK = DEFAULT_PROV.fleetK;
+      provState.installer = DEFAULT_PROV.installer;
+      if (dom.provOwnCa) dom.provOwnCa.value = provState.ownCa;
+      if (dom.provInstaller) dom.provInstaller.value = provState.installer;
+      if (dom.provFleetK) dom.provFleetK.value = String(provState.fleetK);
+      updateProvView();
+    });
+  }
+
+  if (dom.decompSegCert) {
+    dom.decompSegCert.addEventListener("click", function (e) {
+      var btn = getClickedBtn(e, "button[data-cert]");
+      if (!btn) return;
+      decompState.certKind = btn.getAttribute("data-cert");
+      updateDecompView();
+    });
+  }
+
+  if (dom.decompSegPolicy) {
+    dom.decompSegPolicy.addEventListener("click", function (e) {
+      var btn = getClickedBtn(e, "button[data-policy]");
+      if (!btn) return;
+      decompState.policyPreset = btn.getAttribute("data-policy");
+      updateDecompView();
+    });
+  }
+
+  if (dom.decompHook) {
+    dom.decompHook.addEventListener("change", function () {
+      decompState.hookActive = Boolean(dom.decompHook.checked);
+      updateDecompView();
+    });
+  }
+
+  if (dom.decompRevocation) {
+    dom.decompRevocation.addEventListener("change", function () {
+      decompState.revocationMode = dom.decompRevocation.value;
+      updateDecompView();
+    });
+  }
+
+  if (dom.decompFleet) {
+    dom.decompFleet.addEventListener("input", function () {
+      decompState.fleetSize = Number(dom.decompFleet.value);
+      updateDecompView();
+    });
+  }
+
+  if (dom.decompReset) {
+    dom.decompReset.addEventListener("click", function () {
+      decompState.certKind = DEFAULT_DECOMP.certKind;
+      decompState.policyPreset = DEFAULT_DECOMP.policyPreset;
+      decompState.hookActive = DEFAULT_DECOMP.hookActive;
+      decompState.revocationMode = DEFAULT_DECOMP.revocationMode;
+      decompState.fleetSize = DEFAULT_DECOMP.fleetSize;
+      if (dom.decompHook) dom.decompHook.checked = decompState.hookActive;
+      if (dom.decompRevocation) dom.decompRevocation.value = decompState.revocationMode;
+      if (dom.decompFleet) dom.decompFleet.value = String(decompState.fleetSize);
+      updateDecompView();
+    });
+  }
+
+  updateProvView();
+  updateDecompView();
+})();
+</script>
