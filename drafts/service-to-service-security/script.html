@@ -1,0 +1,650 @@
+<script>
+(function () {
+  "use strict";
+
+  /* (1) 常數與參數表 */
+    var PLAT_CFG = {
+    "eks-irsa": {
+      label: "EKS IRSA",
+      badge: "Projected OIDC JWT",
+      issuer: "https://oidc.eks.ap-northeast-1.amazonaws.com/id/A1B2C3D4",
+      validSub: "system:serviceaccount:prod:checkout-sa",
+      wrongNsSub: "system:serviceaccount:staging:checkout-sa",
+      wrongSaSub: "system:serviceaccount:prod:debug-shell",
+      validAud: "sts.amazonaws.com",
+      wrongAud: "https://internal-api.corp.local",
+      credPrefix: "ASIA7X9K",
+      maxIssuedMin: 360,
+      baseOps: 3
+    },
+    "eks-pod-id": {
+      label: "EKS Pod Identity",
+      badge: "Pod Identity Agent + Session Tags",
+      issuer: "pods.eks.amazonaws.com (cluster=prod-apne1)",
+      validSub: "ns=prod / sa=checkout-sa / tag:tier=core",
+      wrongNsSub: "ns=staging / sa=checkout-sa / tag:tier=dev",
+      wrongSaSub: "ns=prod / sa=debug-shell / tag:tier=ops",
+      validAud: "pods.eks.amazonaws.com",
+      wrongAud: "https://internal-api.corp.local",
+      credPrefix: "ASIA9P4M",
+      maxIssuedMin: 720,
+      baseOps: 4
+    },
+    "gke-wif": {
+      label: "GKE WIF",
+      badge: "GKE Metadata Server Federation",
+      issuer: "https://container.googleapis.com/v1/projects/pay-prod/locations/asia-east1/clusters/main",
+      validSub: "principal://iam.googleapis.com/projects/1042/locations/global/workloadIdentityPools/pay-prod.svc.id.goog/subject/ns/prod/sa/checkout-sa",
+      wrongNsSub: "principal://iam.googleapis.com/projects/1042/locations/global/workloadIdentityPools/pay-prod.svc.id.goog/subject/ns/staging/sa/checkout-sa",
+      wrongSaSub: "principal://iam.googleapis.com/projects/1042/locations/global/workloadIdentityPools/pay-prod.svc.id.goog/subject/ns/prod/sa/debug-shell",
+      validAud: "//iam.googleapis.com/projects/1042/locations/global/workloadIdentityPools/pay-prod.svc.id.goog",
+      wrongAud: "https://internal-api.corp.local",
+      credPrefix: "ya29.c.b0A",
+      maxIssuedMin: 60,
+      baseOps: 3
+    },
+    "github-oidc": {
+      label: "GitHub OIDC",
+      badge: "CI/CD Federation JWT",
+      issuer: "https://token.actions.githubusercontent.com",
+      validSub: "repo:acme/checkout-svc:ref:refs/heads/main",
+      wrongNsSub: "repo:acme/checkout-svc:ref:refs/heads/feat-dev",
+      wrongSaSub: "repo:acme/playground:ref:refs/heads/main",
+      validAud: "sts.amazonaws.com",
+      wrongAud: "https://github.com/acme",
+      credPrefix: "ASIA4G2C",
+      maxIssuedMin: 120,
+      baseOps: 2
+    }
+  };
+
+  var TOKEN_LIFE_MIN = 60;
+  var ATTACK_CALLS_PER_MIN = 4;
+  var POD_FLEET_SIZE = 200;
+  var LOG_SCALE_MAX_MIN = 6000;
+
+  var DEC_DEFAULTS = {
+    platform: "eks-irsa",
+    saMode: "matched",
+    audValid: "valid",
+    elapsedMin: 12,
+    roleMaxTtlMin: 60,
+    kmsCtxMatch: "match"
+  };
+
+  var CMP_DEFAULTS = {
+    compromiseVec: "runtime",
+    staticRotDays: 90,
+    shortTtlMin: 60,
+    detectHours: 6,
+    downstreamSvcs: 8
+  };
+
+  /* (2) compute* 純函式 */
+    function clampNum(val, lo, hi, fallback) {
+    var n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    if (n < lo) return lo;
+    if (n > hi) return hi;
+    return n;
+  }
+
+  function logPx(minutes, maxPx) {
+    if (minutes <= 0) return 0;
+    var ratio = Math.log(minutes + 1) / Math.log(LOG_SCALE_MAX_MIN + 1);
+    var px = Math.round(ratio * maxPx);
+    if (px < 8) return 8;
+    if (px > maxPx) return maxPx;
+    return px;
+  }
+
+  // @probe fn       computeTokenExchange
+  // @probe baseline {"platform":"eks-irsa","saMode":"matched","audValid":"valid","elapsedMin":12,"roleMaxTtlMin":60,"kmsCtxMatch":"match"}
+  // @probe sweep    {"platform":["eks-irsa","eks-pod-id","gke-wif","github-oidc"],"saMode":["matched","wrong-ns","wrong-sa"],"audValid":["valid","mismatch"],"elapsedMin":[0,75],"roleMaxTtlMin":[15,360],"kmsCtxMatch":["match","tampered"]}
+  function computeTokenExchange(p) {
+    var cfg = PLAT_CFG[p.platform] || PLAT_CFG["eks-irsa"];
+    var saMode = p.saMode || "matched";
+    var audValid = p.audValid || "valid";
+    var elapsed = clampNum(p.elapsedMin, 0, 90, 12);
+    var roleMax = clampNum(p.roleMaxTtlMin, 15, 360, 60);
+    var kmsMatch = p.kmsCtxMatch !== "tampered";
+
+    var subText = cfg.validSub;
+    if (saMode === "wrong-ns") subText = cfg.wrongNsSub;
+    else if (saMode === "wrong-sa") subText = cfg.wrongSaSub;
+
+    var audText = audValid === "valid" ? cfg.validAud : cfg.wrongAud;
+    var tokenRemMin = Math.max(0, TOKEN_LIFE_MIN - elapsed);
+
+    var issPass = true;
+    var subPass = saMode === "matched";
+    var audPass = audValid === "valid";
+    var expPass = tokenRemMin > 0;
+    var stsIssued = issPass && subPass && audPass && expPass;
+    var kmsPass = stsIssued && kmsMatch;
+
+    var passedChecks = (issPass ? 1 : 0) + (subPass ? 1 : 0) + (audPass ? 1 : 0) + (expPass ? 1 : 0) + (kmsPass ? 1 : 0);
+
+    var effectiveTtlMin = 0;
+    var clampedByPlatform = false;
+    var renewalsPerDay = 0;
+    if (stsIssued) {
+      effectiveTtlMin = Math.min(roleMax, cfg.maxIssuedMin);
+      clampedByPlatform = roleMax > cfg.maxIssuedMin;
+      renewalsPerDay = Math.ceil(1440 / Math.max(1, effectiveTtlMin * 0.8));
+    }
+
+    var blockedStage = "none";
+    if (!subPass) blockedStage = "sub-scope";
+    else if (!audPass) blockedStage = "aud-mismatch";
+    else if (!expPass) blockedStage = "token-expired";
+    else if (!kmsMatch) blockedStage = "kms-context";
+
+    var allowedOpsCount = 0;
+    if (stsIssued) {
+      allowedOpsCount = kmsPass ? cfg.baseOps : Math.max(1, cfg.baseOps - 1);
+    }
+
+    var credSample = stsIssued ? (cfg.credPrefix + "... (短效)") : "DENIED";
+
+    return {
+      platformLabel: cfg.label,
+      badgeText: cfg.badge,
+      issuerText: cfg.issuer,
+      subjectText: subText,
+      audienceText: audText,
+      tokenRemainingMin: tokenRemMin,
+      issPass: issPass,
+      subPass: subPass,
+      audPass: audPass,
+      expPass: expPass,
+      kmsPass: kmsPass,
+      stsIssued: stsIssued,
+      secretDecryptAllowed: kmsPass,
+      passedChecks: passedChecks,
+      effectiveTtlMin: effectiveTtlMin,
+      clampedByPlatform: clampedByPlatform,
+      renewalsPerDay: renewalsPerDay,
+      allowedOpsCount: allowedOpsCount,
+      credSample: credSample,
+      blockedStage: blockedStage
+    };
+  }
+
+  // @probe fn       computeBlastComparison
+  // @probe baseline {"compromiseVec":"runtime","staticRotDays":90,"shortTtlMin":60,"detectHours":6,"downstreamSvcs":8}
+  // @probe sweep    {"compromiseVec":["repo","ssrf","runtime"],"staticRotDays":[7,365],"shortTtlMin":[15,360],"detectHours":[1,72],"downstreamSvcs":[2,12]}
+  function computeBlastComparison(p) {
+    var vec = p.compromiseVec || "runtime";
+    var rotDays = clampNum(p.staticRotDays, 7, 365, 90);
+    var ttlMin = clampNum(p.shortTtlMin, 15, 360, 60);
+    var detectHr = clampNum(p.detectHours, 1, 72, 6);
+    var svcs = Math.round(clampNum(p.downstreamSvcs, 2, 12, 8));
+
+    var leftCopySprawl = Math.round((1 + (Math.log(rotDays / 7 + 1) / Math.LN2) * 1.6) * 10) / 10;
+    var vecLagHr = vec === "repo" ? 2.5 : (vec === "ssrf" ? 1.0 : 0.5);
+    var leftRevokeLagHr = Math.round((1.0 + svcs * 0.4 + leftCopySprawl * 0.35 + vecLagHr) * 10) / 10;
+    var leftSilentMaxHr = rotDays * 12;
+    var leftWindowHr = Math.round(Math.min(leftSilentMaxHr, detectHr + leftRevokeLagHr) * 10) / 10;
+    var leftWindowMin = Math.round(leftWindowHr * 60);
+    var leftPivotPaths = (svcs * (svcs - 1)) / 2;
+    var leftCallsAtRisk = Math.round(leftWindowMin * ATTACK_CALLS_PER_MIN * svcs);
+    var leftBreakPct = Math.min(96, Math.round(32 + svcs * 4 + leftCopySprawl * 2.5));
+
+    var rightWindowMin = 0;
+    var rightReachableSvcs = 0;
+    var rightCallsAtRisk = 0;
+    var rightAutoExpired = true;
+    var rightMode = "short-ttl-contained";
+
+    if (vec === "repo") {
+      rightMode = "no-static-secret";
+    } else if (vec === "ssrf") {
+      rightMode = "imdsv2-blocked";
+    } else {
+      var expectedRemMin = Math.round(ttlMin * 0.5);
+      rightWindowMin = Math.min(expectedRemMin, detectHr * 60);
+      rightReachableSvcs = Math.max(1, Math.min(2, Math.ceil(svcs * 0.2)));
+      rightCallsAtRisk = Math.round(rightWindowMin * ATTACK_CALLS_PER_MIN * rightReachableSvcs);
+      rightAutoExpired = expectedRemMin < detectHr * 60;
+      rightMode = rightAutoExpired ? "auto-expired" : "detected-revoked";
+    }
+
+    var rightStsCallsPerDay = Math.round((POD_FLEET_SIZE * 1440) / (ttlMin * 0.8));
+    var rightStsBurstRps = Math.round((POD_FLEET_SIZE / Math.max(5, ttlMin * 0.1)) * 10) / 10;
+
+    var windowReductionPct = leftWindowMin > 0 ? Math.round((1 - rightWindowMin / leftWindowMin) * 1000) / 10 : 0;
+    var blastReductionPct = leftCallsAtRisk > 0 ? Math.round((1 - rightCallsAtRisk / leftCallsAtRisk) * 1000) / 10 : 0;
+
+    var svgLeftPx = logPx(leftWindowMin, 554);
+    var svgRightPx = logPx(rightWindowMin, 554);
+    var svgDetectX = 96 + Math.min(540, logPx(detectHr * 60, 554));
+
+    return {
+      leftCopySprawl: leftCopySprawl,
+      leftRevokeLagHr: leftRevokeLagHr,
+      leftSilentMaxHr: leftSilentMaxHr,
+      leftWindowHr: leftWindowHr,
+      leftWindowMin: leftWindowMin,
+      leftPivotPaths: leftPivotPaths,
+      leftCallsAtRisk: leftCallsAtRisk,
+      leftBreakPct: leftBreakPct,
+      rightWindowMin: rightWindowMin,
+      rightReachableSvcs: rightReachableSvcs,
+      rightCallsAtRisk: rightCallsAtRisk,
+      rightAutoExpired: rightAutoExpired,
+      rightMode: rightMode,
+      rightStsCallsPerDay: rightStsCallsPerDay,
+      rightStsBurstRps: rightStsBurstRps,
+      windowReductionPct: windowReductionPct,
+      blastReductionPct: blastReductionPct,
+      svgLeftPx: svgLeftPx,
+      svgRightPx: svgRightPx,
+      svgDetectX: svgDetectX
+    };
+  }
+
+  /* (3) DOM 參照 */
+    var decDom = {
+    platSeg: document.getElementById("dec-plat-seg"),
+    resetBtn: document.getElementById("dec-reset"),
+    saSel: document.getElementById("dec-sa-sel"),
+    audSel: document.getElementById("dec-aud-sel"),
+    elapsedInput: document.getElementById("dec-elapsed"),
+    elapsedVal: document.getElementById("dec-elapsed-val"),
+    maxTtlInput: document.getElementById("dec-max-ttl"),
+    maxTtlVal: document.getElementById("dec-max-ttl-val"),
+    kmsSel: document.getElementById("dec-kms-sel"),
+    l1Badge: document.getElementById("dec-l1-badge"),
+    boxIss: document.getElementById("dec-box-iss"),
+    boxSub: document.getElementById("dec-box-sub"),
+    boxAud: document.getElementById("dec-box-aud"),
+    boxExp: document.getElementById("dec-box-exp"),
+    cIss: document.getElementById("dec-c-iss"),
+    cSub: document.getElementById("dec-c-sub"),
+    cAud: document.getElementById("dec-c-aud"),
+    cExp: document.getElementById("dec-c-exp"),
+    chkIss: document.getElementById("dec-chk-iss"),
+    chkSub: document.getElementById("dec-chk-sub"),
+    chkAud: document.getElementById("dec-chk-aud"),
+    chkExp: document.getElementById("dec-chk-exp"),
+    chkKms: document.getElementById("dec-chk-kms"),
+    chkIssV: document.getElementById("dec-chk-iss-v"),
+    chkSubV: document.getElementById("dec-chk-sub-v"),
+    chkAudV: document.getElementById("dec-chk-aud-v"),
+    chkExpV: document.getElementById("dec-chk-exp-v"),
+    chkKmsV: document.getElementById("dec-chk-kms-v"),
+    l3Badge: document.getElementById("dec-l3-badge"),
+    outPass: document.getElementById("dec-out-pass"),
+    outTtl: document.getElementById("dec-out-ttl"),
+    outCred: document.getElementById("dec-out-cred"),
+    outOps: document.getElementById("dec-out-ops"),
+    status: document.getElementById("dec-status")
+  };
+
+  var cmpDom = {
+    vecSeg: document.getElementById("cmp-vec-seg"),
+    resetBtn: document.getElementById("cmp-reset"),
+    rotInput: document.getElementById("cmp-rot-days"),
+    rotVal: document.getElementById("cmp-rot-days-val"),
+    ttlInput: document.getElementById("cmp-ttl-min"),
+    ttlVal: document.getElementById("cmp-ttl-min-val"),
+    detInput: document.getElementById("cmp-detect-hr"),
+    detVal: document.getElementById("cmp-detect-hr-val"),
+    svcsInput: document.getElementById("cmp-svcs"),
+    svcsVal: document.getElementById("cmp-svcs-val"),
+    lBadge: document.getElementById("cmp-l-badge"),
+    lWin: document.getElementById("cmp-l-win"),
+    lWinSub: document.getElementById("cmp-l-win-sub"),
+    lSvcs: document.getElementById("cmp-l-svcs"),
+    lSvcsSub: document.getElementById("cmp-l-svcs-sub"),
+    lCalls: document.getElementById("cmp-l-calls"),
+    lCallsSub: document.getElementById("cmp-l-calls-sub"),
+    lBreak: document.getElementById("cmp-l-break"),
+    lBreakSub: document.getElementById("cmp-l-break-sub"),
+    lNote: document.getElementById("cmp-l-note"),
+    rBadge: document.getElementById("cmp-r-badge"),
+    rWin: document.getElementById("cmp-r-win"),
+    rWinSub: document.getElementById("cmp-r-win-sub"),
+    rSvcs: document.getElementById("cmp-r-svcs"),
+    rSvcsSub: document.getElementById("cmp-r-svcs-sub"),
+    rCalls: document.getElementById("cmp-r-calls"),
+    rCallsSub: document.getElementById("cmp-r-calls-sub"),
+    rSts: document.getElementById("cmp-r-sts"),
+    rStsSub: document.getElementById("cmp-r-sts-sub"),
+    rNote: document.getElementById("cmp-r-note"),
+    deltaWin: document.getElementById("cmp-delta-win"),
+    deltaBlast: document.getElementById("cmp-delta-blast"),
+    svg: document.getElementById("cmp-svg"),
+    svgLRect: document.getElementById("cmp-svg-l-rect"),
+    svgLTxt: document.getElementById("cmp-svg-l-txt"),
+    svgRRect: document.getElementById("cmp-svg-r-rect"),
+    svgRTxt: document.getElementById("cmp-svg-r-txt"),
+    svgDetLine: document.getElementById("cmp-svg-det-line"),
+    svgDetTxt: document.getElementById("cmp-svg-det-txt"),
+    status: document.getElementById("cmp-status")
+  };
+
+  var decState = {
+    platform: DEC_DEFAULTS.platform,
+    saMode: DEC_DEFAULTS.saMode,
+    audValid: DEC_DEFAULTS.audValid,
+    elapsedMin: DEC_DEFAULTS.elapsedMin,
+    roleMaxTtlMin: DEC_DEFAULTS.roleMaxTtlMin,
+    kmsCtxMatch: DEC_DEFAULTS.kmsCtxMatch
+  };
+
+  var cmpState = {
+    compromiseVec: CMP_DEFAULTS.compromiseVec,
+    staticRotDays: CMP_DEFAULTS.staticRotDays,
+    shortTtlMin: CMP_DEFAULTS.shortTtlMin,
+    detectHours: CMP_DEFAULTS.detectHours,
+    downstreamSvcs: CMP_DEFAULTS.downstreamSvcs
+  };
+
+  /* (4) render 函式 */
+    function fmtInt(n) {
+    return Number(n).toLocaleString("en-US");
+  }
+
+  function setStateClass(node, baseClass, stateClass) {
+    if (!node) return;
+    node.className = stateClass ? (baseClass + " " + stateClass) : baseClass;
+  }
+
+  function renderDecomposer() {
+    if (!decDom.cIss) return;
+    var res = computeTokenExchange(decState);
+
+    decDom.elapsedVal.textContent = decState.elapsedMin + " 分鐘";
+    decDom.maxTtlVal.textContent = decState.roleMaxTtlMin + " 分鐘";
+    decDom.l1Badge.textContent = res.badgeText;
+
+    decDom.cIss.textContent = res.issuerText;
+    decDom.cSub.textContent = res.subjectText;
+    decDom.cAud.textContent = res.audienceText;
+    decDom.cExp.textContent = res.expPass
+      ? ("剩餘 " + res.tokenRemainingMin + " 分鐘（未過期）")
+      : ("已逾期 " + (decState.elapsedMin - TOKEN_LIFE_MIN) + " 分鐘（無效）");
+
+    setStateClass(decDom.boxIss, "s2s-claim-cell", "ns-ok");
+    setStateClass(decDom.boxSub, "s2s-claim-cell", res.subPass ? "ns-ok" : "ns-lock");
+    setStateClass(decDom.boxAud, "s2s-claim-cell", res.audPass ? "ns-ok" : "ns-lock");
+    setStateClass(decDom.boxExp, "s2s-claim-cell", res.expPass ? "ns-ok" : "ns-lock");
+
+    decDom.chkIssV.textContent = "PASS";
+    setStateClass(decDom.chkIss, "s2s-check-item", "ns-ok");
+
+    decDom.chkSubV.textContent = res.subPass ? "PASS" : "攔截生效";
+    setStateClass(decDom.chkSub, "s2s-check-item", "ns-ok");
+
+    decDom.chkAudV.textContent = res.audPass ? "PASS" : "攔截生效";
+    setStateClass(decDom.chkAud, "s2s-check-item", "ns-ok");
+
+    decDom.chkExpV.textContent = res.expPass ? "PASS" : "攔截生效";
+    setStateClass(decDom.chkExp, "s2s-check-item", "ns-ok");
+
+    if (!res.stsIssued) {
+      decDom.chkKmsV.textContent = "未到達";
+      setStateClass(decDom.chkKms, "s2s-check-item", "ns-idle");
+    } else if (res.kmsPass) {
+      decDom.chkKmsV.textContent = "PASS";
+      setStateClass(decDom.chkKms, "s2s-check-item", "ns-ok");
+    } else {
+      decDom.chkKmsV.textContent = "攔截生效";
+      setStateClass(decDom.chkKms, "s2s-check-item", "ns-ok");
+    }
+
+    decDom.outPass.textContent = res.passedChecks + " / 5";
+    decDom.outTtl.textContent = res.stsIssued
+      ? (res.effectiveTtlMin + " 分鐘" + (res.clampedByPlatform ? "（受平台上限截斷）" : ""))
+      : "0 分鐘（拒發）";
+    decDom.outCred.textContent = res.credSample;
+    decDom.outOps.textContent = res.allowedOpsCount + " 項" + (res.stsIssued ? (" · 每日續期 " + res.renewalsPerDay + " 次") : "");
+
+    if (res.blockedStage === "none") {
+      decDom.l3Badge.textContent = res.clampedByPlatform ? "已核發（平台上限截斷）" : "全關通過 · 已核發";
+      setStateClass(decDom.l3Badge, "s2s-pill", res.clampedByPlatform ? "ns-wait" : "ns-ok");
+      decDom.status.innerHTML = "<b>" + res.platformLabel + " 換發成功：</b>五道檢核全數通過，STS 核發有效 " +
+        res.effectiveTtlMin + " 分鐘的短效憑證，並於 KMS 驗對 EncryptionContext 後放行解密。";
+    } else if (res.blockedStage === "kms-context") {
+      decDom.l3Badge.textContent = "STS 通過 · KMS 攔截";
+      setStateClass(decDom.l3Badge, "s2s-pill", "ns-ok");
+      decDom.status.innerHTML = "<b>第二道防線（KMS EncryptionContext）成功攔截：</b>工作負載雖取得 " +
+        res.effectiveTtlMin + " 分鐘短效憑證，但附帶的 AAD 與信封認證標籤不符，KMS 拒絕還原 DEK，阻斷跨環境密文置換。";
+    } else {
+      var reasonMap = {
+        "sub-scope": "主體宣告 sub 不在 IAM Trust Policy 允許的 Namespace / ServiceAccount 白名單內",
+        "aud-mismatch": "受眾宣告 aud 非雲端 STS 預期值，成功擋下跨服務 Token 重放攻擊",
+        "token-expired": "平台 OIDC JWT 已超過 60 分鐘效期，STS 拒絕換發任何臨時憑證"
+      };
+      decDom.l3Badge.textContent = "STS 攔截 · 拒絕核發";
+      setStateClass(decDom.l3Badge, "s2s-pill", "ns-ok");
+      decDom.status.innerHTML = "<b>控制面防護生效（DENIED）：</b>" + (reasonMap[res.blockedStage] || "驗證未通過") +
+        "，最終可執行敏感動作歸零。";
+    }
+  }
+
+  function renderComparison() {
+    if (!cmpDom.lWin) return;
+    var res = computeBlastComparison(cmpState);
+
+    cmpDom.rotVal.textContent = cmpState.staticRotDays + " 天";
+    cmpDom.ttlVal.textContent = cmpState.shortTtlMin + " 分鐘";
+    cmpDom.detVal.textContent = cmpState.detectHours + " 小時";
+    cmpDom.svcsVal.textContent = cmpState.downstreamSvcs + " 個";
+
+    cmpDom.lWin.textContent = res.leftWindowHr + " 小時";
+    cmpDom.lWinSub.textContent = "漏報期望上限 " + fmtInt(res.leftSilentMaxHr) + " 小時 · 撤換延遲 " + res.leftRevokeLagHr + "h";
+    cmpDom.lSvcs.textContent = cmpState.downstreamSvcs + " / " + cmpState.downstreamSvcs + " 個";
+    cmpDom.lSvcsSub.textContent = "潛在橫向跳點組合 " + res.leftPivotPaths + " 條";
+    cmpDom.lCalls.textContent = fmtInt(res.leftCallsAtRisk) + " 次";
+    cmpDom.lCallsSub.textContent = "副本擴散係數 " + res.leftCopySprawl + "×";
+    cmpDom.lBreak.textContent = res.leftBreakPct + "%";
+    cmpDom.lBreakSub.textContent = "共用金鑰硬撤恐波及鄰近服務";
+    cmpDom.lBadge.textContent = res.leftWindowHr >= 12 ? "極高暴露" : "高暴露";
+    setStateClass(cmpDom.lBadge, "s2s-pill", "ns-bad");
+    cmpDom.lNote.textContent = "靜態金鑰無法自我失效：即使 " + cmpState.detectHours +
+      " 小時內發現異常，仍須花約 " + res.leftRevokeLagHr + " 小時協調全部相依服務重佈，期間持續暴露。";
+
+    if (res.rightMode === "no-static-secret") {
+      cmpDom.rWin.textContent = "0 分鐘";
+      cmpDom.rWinSub.textContent = "倉庫內無靜態雲端金鑰";
+      cmpDom.rSvcs.textContent = "0 / " + cmpState.downstreamSvcs + " 個";
+      cmpDom.rSvcsSub.textContent = "外洩面已從根源消除";
+      cmpDom.rCalls.textContent = "0 次";
+      cmpDom.rCallsSub.textContent = "攻擊者掃不到可用憑證";
+      cmpDom.rBadge.textContent = "零靜態密鑰";
+      setStateClass(cmpDom.rBadge, "s2s-pill", "ns-ok");
+      cmpDom.rNote.textContent = "誤推程式碼倉不會洩漏雲端存取權：工作負載僅在執行期向平台換發短效憑證，設定檔不含任何長期金鑰。";
+    } else if (res.rightMode === "imdsv2-blocked") {
+      cmpDom.rWin.textContent = "0 分鐘";
+      cmpDom.rWinSub.textContent = "IMDSv2 + HopLimit=1 攔截";
+      cmpDom.rSvcs.textContent = "0 / " + cmpState.downstreamSvcs + " 個";
+      cmpDom.rSvcsSub.textContent = "SSRF 無法送出 PUT 標頭";
+      cmpDom.rCalls.textContent = "0 次";
+      cmpDom.rCallsSub.textContent = "未簽發任何臨時憑證";
+      cmpDom.rBadge.textContent = "SSRF 攔截生效";
+      setStateClass(cmpDom.rBadge, "s2s-pill", "ns-ok");
+      cmpDom.rNote.textContent = "單純 SSRF GET 無法通過 IMDSv2 兩步 Session Token 驗證，也無法跨過 Hop Limit 讀取節點憑證。";
+    } else {
+      cmpDom.rWin.textContent = res.rightWindowMin + " 分鐘";
+      cmpDom.rWinSub.textContent = res.rightAutoExpired
+        ? "在 MTTD 之前即自動過期自癒"
+        : "由監控介入吊銷（TokenIssueTime）";
+      cmpDom.rSvcs.textContent = res.rightReachableSvcs + " / " + cmpState.downstreamSvcs + " 個";
+      cmpDom.rSvcsSub.textContent = "受單服務最小權限 Role 限縮";
+      cmpDom.rCalls.textContent = fmtInt(res.rightCallsAtRisk) + " 次";
+      cmpDom.rCallsSub.textContent = "可單獨針對該 Role 立即止血";
+      cmpDom.rBadge.textContent = res.rightAutoExpired ? "自動過期自癒" : "範圍受控";
+      setStateClass(cmpDom.rBadge, "s2s-pill", res.rightAutoExpired ? "ns-ok" : "ns-wait");
+      cmpDom.rNote.textContent = "執行期外洩僅影響剩餘 TTL（約 " + res.rightWindowMin +
+        " 分鐘）與 " + res.rightReachableSvcs + " 個宣告相依下游，且單獨切斷該服務會話不會波及其他服務。";
+    }
+
+    cmpDom.rSts.textContent = fmtInt(res.rightStsCallsPerDay) + " 次/日";
+    cmpDom.rStsSub.textContent = "冷啟動尖峰約 " + res.rightStsBurstRps + " req/s";
+
+    cmpDom.deltaWin.textContent = "暴露窗縮減 " + res.windowReductionPct + "%";
+    cmpDom.deltaBlast.textContent = "潛在惡意呼叫縮減 " + res.blastReductionPct + "%";
+
+    cmpDom.svgLRect.setAttribute("width", String(res.svgLeftPx));
+    cmpDom.svgLTxt.textContent = res.leftWindowHr + " 小時（" + fmtInt(res.leftWindowMin) + "m）";
+    var lTxtX = res.svgLeftPx > 140 ? 104 : (96 + res.svgLeftPx + 8);
+    cmpDom.svgLTxt.setAttribute("x", String(lTxtX));
+
+    cmpDom.svgRRect.setAttribute("width", String(res.svgRightPx));
+    cmpDom.svgRTxt.textContent = res.rightWindowMin === 0 ? "0 分鐘（已阻斷）" : (res.rightWindowMin + " 分鐘");
+    var rTxtX = res.svgRightPx > 95 ? 104 : (96 + res.svgRightPx + 8);
+    cmpDom.svgRTxt.setAttribute("x", String(rTxtX));
+
+    cmpDom.svgDetLine.setAttribute("x1", String(res.svgDetectX));
+    cmpDom.svgDetLine.setAttribute("x2", String(res.svgDetectX));
+    var detTxtX = res.svgDetectX > 540 ? (res.svgDetectX - 108) : (res.svgDetectX + 6);
+    cmpDom.svgDetTxt.setAttribute("x", String(detTxtX));
+    cmpDom.svgDetTxt.textContent = "MTTD " + cmpState.detectHours + "h";
+
+    var ttlWarn = cmpState.shortTtlMin <= 20
+      ? " 提醒：TTL 設為 " + cmpState.shortTtlMin + " 分鐘會讓 200 個 Pod 每日產生 " + fmtInt(res.rightStsCallsPerDay) + " 次 STS 換發，務必開啟 SDK 快取與隨機抖動（jitter）避免撞上限流。"
+      : "";
+    cmpDom.status.innerHTML = "<b>並排摘要：</b>在目前參數下，短效 Workload Identity 將暴露時間窗由 " +
+      res.leftWindowHr + " 小時壓縮至 " + res.rightWindowMin + " 分鐘（縮減 " + res.windowReductionPct +
+      "%），同時將潛在未授權敏感呼叫縮減 " + res.blastReductionPct + "%。" + ttlWarn;
+  }
+
+  /* (5) 事件綁定與初始渲染 */
+    function syncSegButtons(container, attrName, activeVal) {
+    if (!container) return;
+    var btns = container.querySelectorAll("button[" + attrName + "]");
+    for (var i = 0; i < btns.length; i++) {
+      var v = btns[i].getAttribute(attrName);
+      btns[i].setAttribute("aria-pressed", v === activeVal ? "true" : "false");
+    }
+  }
+
+  function closestBtn(target, selector) {
+    var el = target && target.nodeType === 1 ? target : (target ? target.parentElement : null);
+    return el && typeof el.closest === "function" ? el.closest(selector) : null;
+  }
+
+  if (decDom.platSeg) {
+    decDom.platSeg.addEventListener("click", function (e) {
+      var btn = closestBtn(e.target, "button[data-plat]");
+      if (!btn) return;
+      decState.platform = btn.getAttribute("data-plat") || DEC_DEFAULTS.platform;
+      syncSegButtons(decDom.platSeg, "data-plat", decState.platform);
+      renderDecomposer();
+    });
+  }
+
+  if (decDom.saSel) {
+    decDom.saSel.addEventListener("change", function () {
+      decState.saMode = decDom.saSel.value;
+      renderDecomposer();
+    });
+  }
+
+  if (decDom.audSel) {
+    decDom.audSel.addEventListener("change", function () {
+      decState.audValid = decDom.audSel.value;
+      renderDecomposer();
+    });
+  }
+
+  if (decDom.elapsedInput) {
+    decDom.elapsedInput.addEventListener("input", function () {
+      decState.elapsedMin = Number(decDom.elapsedInput.value);
+      renderDecomposer();
+    });
+  }
+
+  if (decDom.maxTtlInput) {
+    decDom.maxTtlInput.addEventListener("input", function () {
+      decState.roleMaxTtlMin = Number(decDom.maxTtlInput.value);
+      renderDecomposer();
+    });
+  }
+
+  if (decDom.kmsSel) {
+    decDom.kmsSel.addEventListener("change", function () {
+      decState.kmsCtxMatch = decDom.kmsSel.value;
+      renderDecomposer();
+    });
+  }
+
+  if (decDom.resetBtn) {
+    decDom.resetBtn.addEventListener("click", function () {
+      decState.platform = DEC_DEFAULTS.platform;
+      decState.saMode = DEC_DEFAULTS.saMode;
+      decState.audValid = DEC_DEFAULTS.audValid;
+      decState.elapsedMin = DEC_DEFAULTS.elapsedMin;
+      decState.roleMaxTtlMin = DEC_DEFAULTS.roleMaxTtlMin;
+      decState.kmsCtxMatch = DEC_DEFAULTS.kmsCtxMatch;
+      syncSegButtons(decDom.platSeg, "data-plat", decState.platform);
+      if (decDom.saSel) decDom.saSel.value = decState.saMode;
+      if (decDom.audSel) decDom.audSel.value = decState.audValid;
+      if (decDom.elapsedInput) decDom.elapsedInput.value = String(decState.elapsedMin);
+      if (decDom.maxTtlInput) decDom.maxTtlInput.value = String(decState.roleMaxTtlMin);
+      if (decDom.kmsSel) decDom.kmsSel.value = decState.kmsCtxMatch;
+      renderDecomposer();
+    });
+  }
+
+  if (cmpDom.vecSeg) {
+    cmpDom.vecSeg.addEventListener("click", function (e) {
+      var btn = closestBtn(e.target, "button[data-vec]");
+      if (!btn) return;
+      cmpState.compromiseVec = btn.getAttribute("data-vec") || CMP_DEFAULTS.compromiseVec;
+      syncSegButtons(cmpDom.vecSeg, "data-vec", cmpState.compromiseVec);
+      renderComparison();
+    });
+  }
+
+  if (cmpDom.rotInput) {
+    cmpDom.rotInput.addEventListener("input", function () {
+      cmpState.staticRotDays = Number(cmpDom.rotInput.value);
+      renderComparison();
+    });
+  }
+
+  if (cmpDom.ttlInput) {
+    cmpDom.ttlInput.addEventListener("input", function () {
+      cmpState.shortTtlMin = Number(cmpDom.ttlInput.value);
+      renderComparison();
+    });
+  }
+
+  if (cmpDom.detInput) {
+    cmpDom.detInput.addEventListener("input", function () {
+      cmpState.detectHours = Number(cmpDom.detInput.value);
+      renderComparison();
+    });
+  }
+
+  if (cmpDom.svcsInput) {
+    cmpDom.svcsInput.addEventListener("input", function () {
+      cmpState.downstreamSvcs = Number(cmpDom.svcsInput.value);
+      renderComparison();
+    });
+  }
+
+  if (cmpDom.resetBtn) {
+    cmpDom.resetBtn.addEventListener("click", function () {
+      cmpState.compromiseVec = CMP_DEFAULTS.compromiseVec;
+      cmpState.staticRotDays = CMP_DEFAULTS.staticRotDays;
+      cmpState.shortTtlMin = CMP_DEFAULTS.shortTtlMin;
+      cmpState.detectHours = CMP_DEFAULTS.detectHours;
+      cmpState.downstreamSvcs = CMP_DEFAULTS.downstreamSvcs;
+      syncSegButtons(cmpDom.vecSeg, "data-vec", cmpState.compromiseVec);
+      if (cmpDom.rotInput) cmpDom.rotInput.value = String(cmpState.staticRotDays);
+      if (cmpDom.ttlInput) cmpDom.ttlInput.value = String(cmpState.shortTtlMin);
+      if (cmpDom.detInput) cmpDom.detInput.value = String(cmpState.detectHours);
+      if (cmpDom.svcsInput) cmpDom.svcsInput.value = String(cmpState.downstreamSvcs);
+      renderComparison();
+    });
+  }
+
+  renderDecomposer();
+  renderComparison();
+})();
+</script>

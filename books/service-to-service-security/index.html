@@ -1,0 +1,3146 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>服務間安全 (Workload Identity / Secrets 管理) | System Design Every Day</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='2' width='26' height='28' rx='6' fill='%23386f5a' stroke='%2374b59b' stroke-width='1.5'/%3E%3Crect x='3.8' y='2.8' width='24.4' height='23.5' rx='4.8' fill='%2352967c'/%3E%3Cpath d='M9 2.8V26.3' stroke='%2374b59b' stroke-width='1.5' stroke-opacity='.75'/%3E%3Cpath d='M7.5 28.1H25' stroke='%23e6f5ef' stroke-width='1.8' stroke-linecap='round'/%3E%3Cpath d='M14 14.5L21.5 10.2M14 14.5L21.5 18.8M21.5 10.2V18.8' stroke='%23dcf2e9' stroke-width='2.1' stroke-linecap='round'/%3E%3Ccircle cx='14' cy='14.5' r='2.9' fill='%23ffffff'/%3E%3Ccircle cx='21.5' cy='10.2' r='2.7' fill='%23f6e29c'/%3E%3Ccircle cx='21.5' cy='18.8' r='2.7' fill='%23ffffff'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@300;400;500;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+  <script>
+    mermaid.initialize({
+      startOnLoad: true,
+      theme: 'default',
+      securityLevel: 'loose'
+    });
+  </script>
+  <style>
+    /* 全站設計 token 的唯一來源。scripts/lib/books.js 會把「第一個 :root 區塊」原樣抽進首頁：
+       請保持單一區塊、區塊內不得出現 `}`；首頁領域色依賴 --accent / --ok / --warn。 */
+    :root {
+      --bg: #ffffff;
+      --bg-soft: #fafaf9;
+      --text: #262a2f;
+      --text-2: #6b7078;
+      --text-3: #9aa0a8;
+      --border: #ecebe8;
+      --border-strong: #dedcd8;
+      --code-bg: #f6f5f3;
+      --accent: #3f6188;
+      --accent-soft: #eef2f7;
+      --accent-line: #cdd9e6;
+      --ok: #4d7d68;
+      --ok-soft: #eef4f1;
+      --warn: #a3743e;
+      --warn-soft: #f6f0e7;
+      --bad: #a8554f;
+      --bad-soft: #f6ecea;
+      --radius: 10px;
+      --radius-sm: 7px;
+      --maxw: 760px;
+      --sans: "Noto Sans TC", system-ui, -apple-system, "Segoe UI", sans-serif;
+      --mono: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+
+    /* ---------- base reset ----------
+       等價於 Tailwind preflight 的最小重置（頁面不載入 Tailwind，utility class 不會生效）。
+       文章頁與各篇 demo CSS 都以這組基準值撰寫，改動會讓所有產物的間距、清單、按鈕外觀一起變動。
+       新增規則請一律寫在這個區塊之後，並使用 :root 的 token。 */
+    *, *::before, *::after {
+      box-sizing: border-box;
+      border: 0 solid var(--border);
+    }
+
+    html {
+      line-height: 1.5;
+      -webkit-text-size-adjust: 100%;
+      tab-size: 4;
+    }
+
+    h1, h2, h3, h4, h5, h6 {
+      margin: 0;
+      font-size: inherit;
+      font-weight: inherit;
+    }
+
+    p, blockquote, dl, dd, figure, pre, hr {
+      margin: 0;
+    }
+
+    hr {
+      height: 0;
+      color: inherit;
+      border-top-width: 1px;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: inherit;
+    }
+
+    b, strong {
+      font-weight: bolder;
+    }
+
+    code, kbd, samp, pre {
+      font-family: var(--mono);
+      font-size: 1em;
+    }
+
+    small {
+      font-size: 80%;
+    }
+
+    sub, sup {
+      position: relative;
+      font-size: 75%;
+      line-height: 0;
+      vertical-align: baseline;
+    }
+    sub { bottom: -0.25em; }
+    sup { top: -0.5em; }
+
+    table {
+      border-collapse: collapse;
+      border-color: inherit;
+      text-indent: 0;
+    }
+
+    ol, ul, menu {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+
+    img, svg, video, canvas, audio, iframe, embed, object {
+      display: block;
+      vertical-align: middle;
+    }
+
+    img, video {
+      max-width: 100%;
+      height: auto;
+    }
+
+    button, input, optgroup, select, textarea {
+      margin: 0;
+      padding: 0;
+      font: inherit;
+      line-height: inherit;
+      color: inherit;
+    }
+
+    button, select {
+      text-transform: none;
+    }
+
+    button, [type="button"], [type="reset"], [type="submit"] {
+      -webkit-appearance: button;
+      background-color: transparent;
+      background-image: none;
+    }
+
+    button, [role="button"] {
+      cursor: pointer;
+    }
+
+    :disabled {
+      cursor: default;
+    }
+
+    input::placeholder, textarea::placeholder {
+      opacity: 1;
+      color: var(--text-3);
+    }
+
+    textarea {
+      resize: vertical;
+    }
+
+    fieldset {
+      margin: 0;
+      padding: 0;
+    }
+
+    legend {
+      padding: 0;
+    }
+
+    summary {
+      display: list-item;
+    }
+
+    [hidden] {
+      display: none;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+      * {
+        animation-duration: .001ms !important;
+        transition-duration: .001ms !important;
+      }
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-weight: 400;
+      font-size: 16px;
+      line-height: 1.78;
+      -webkit-font-smoothing: antialiased;
+      letter-spacing: .005em;
+    }
+
+    ::selection {
+      background: var(--accent-soft);
+    }
+
+    /* ---------- layout ---------- */
+    .wrap {
+      display: flex;
+      max-width: 1180px;
+      margin: 0 auto;
+      gap: 0;
+    }
+
+    .toc {
+      width: 248px;
+      flex: 0 0 248px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      padding: 54px 22px 40px 28px;
+      overflow-y: auto;
+      border-right: 1px solid var(--border);
+      transition: width .2s ease, flex-basis .2s ease, padding .2s ease, opacity .15s ease, border-color .15s ease;
+    }
+
+    .toc-kicker {
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: .14em;
+      text-transform: uppercase;
+      color: var(--text-3);
+      margin-bottom: 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    /* desktop：側欄內收合鈕；≤920px 隱藏，改由 .toc-toggle accordion 控制 */
+    .toc-collapse {
+      display: none;
+      flex: 0 0 auto;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border: none;
+      background: none;
+      border-radius: 6px;
+      color: var(--text-2);
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    .toc-collapse:hover {
+      color: var(--text);
+      background: var(--bg-soft);
+    }
+
+    .toc-collapse:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .toc-collapse svg {
+      display: block;
+    }
+
+    /* desktop：側欄收合後的展開鈕（預設隱藏） */
+    .toc-reopen {
+      display: none;
+      position: fixed;
+      top: 18px;
+      left: 18px;
+      z-index: 900;
+      align-items: center;
+      gap: 7px;
+      font-size: 12.5px;
+      line-height: 1;
+      color: var(--text-2);
+      background: var(--bg);
+      border: 1px solid var(--border-strong);
+      border-radius: 999px;
+      padding: 7px 13px 7px 11px;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, .06), 0 4px 12px rgba(0, 0, 0, .04);
+      cursor: pointer;
+      transition: background .15s, border-color .15s, color .15s;
+    }
+
+    .toc-reopen:hover {
+      background: var(--bg-soft);
+      color: var(--text);
+      border-color: var(--text-3);
+    }
+
+    .toc-reopen svg {
+      flex: 0 0 auto;
+      display: block;
+    }
+
+    @media (min-width: 921px) {
+      .toc-collapse {
+        display: inline-flex;
+      }
+
+      body.toc-collapsed .toc {
+        width: 0;
+        flex-basis: 0;
+        padding: 0;
+        opacity: 0;
+        overflow: hidden;
+        border-right-color: transparent;
+        pointer-events: none;
+      }
+
+      body.toc-collapsed .toc-reopen {
+        display: inline-flex;
+      }
+    }
+
+    .toc-kicker a {
+      color: var(--text-3);
+      text-decoration: none;
+      border-bottom: none;
+      transition: color .15s;
+    }
+
+    .toc-kicker a:hover {
+      color: var(--text);
+    }
+
+    .toc-title {
+      font-size: 15px;
+      font-weight: 700;
+      line-height: 1.4;
+      margin: 0 0 12px;
+    }
+
+    .toc-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin: 0 0 18px;
+    }
+
+    .read-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--sans);
+      font-size: 12.5px;
+      line-height: 1.3;
+      color: var(--text-2);
+      background: var(--bg);
+      border: 1px solid var(--border-strong);
+      border-radius: 999px;
+      padding: 5px 12px 5px 10px;
+      cursor: pointer;
+      transition: background .15s, border-color .15s, color .15s;
+    }
+
+    .read-toggle:hover {
+      background: var(--bg-soft);
+      color: var(--text);
+      border-color: var(--text-3);
+    }
+
+    .read-toggle:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .read-toggle[aria-pressed="true"] {
+      background: var(--ok-soft);
+      border-color: var(--ok);
+      color: var(--ok);
+      font-weight: 600;
+    }
+
+    .read-toggle .read-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      border: 1.5px solid currentColor;
+      flex: 0 0 auto;
+    }
+
+    .read-toggle[aria-pressed="true"] .read-dot {
+      background: var(--ok);
+      border-color: var(--ok);
+    }
+
+    .article-foot {
+      margin-top: 56px;
+      padding-top: 24px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .article-foot-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .article-foot-hint {
+      font-size: 13.5px;
+      color: var(--text-2);
+    }
+
+    .read-toggle.read-toggle-lg {
+      font-size: 13.5px;
+      padding: 7px 16px 7px 13px;
+    }
+
+    .article-foot-back {
+      font-size: 13.5px;
+      color: var(--text-2);
+      border-bottom: 1px solid var(--border-strong);
+    }
+
+    .article-foot-back:hover {
+      color: var(--text);
+      border-color: var(--text);
+    }
+
+    .toc a {
+      display: flex;
+      gap: 10px;
+      align-items: baseline;
+      text-decoration: none;
+      color: var(--text-2);
+      font-size: 13.5px;
+      padding: 6px 10px;
+      border-radius: 6px;
+      line-height: 1.45;
+      transition: background .15s, color .15s;
+      border-bottom: none;
+    }
+
+    .toc a:hover {
+      background: var(--bg-soft);
+      color: var(--text);
+      border-bottom: none;
+    }
+
+    .toc a.active {
+      color: var(--accent);
+      background: var(--accent-soft);
+      font-weight: 500;
+      border-bottom: none;
+    }
+
+    .toc a .n {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-3);
+      flex: 0 0 18px;
+    }
+
+    .toc a.active .n {
+      color: var(--accent);
+    }
+
+    main {
+      flex: 1 1 auto;
+      min-width: 0;
+      padding: 0 40px;
+    }
+
+    .inner {
+      max-width: var(--maxw);
+      margin: 0 auto;
+      padding: 72px 0 140px;
+    }
+
+    /* ---------- hero ---------- */
+    .hero {
+      margin-bottom: 64px;
+    }
+
+    .hero .eyebrow {
+      font-family: var(--mono);
+      font-size: 12px;
+      letter-spacing: .16em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 18px;
+    }
+
+    .hero h1 {
+      font-size: 40px;
+      line-height: 1.18;
+      font-weight: 700;
+      margin: 0 0 18px;
+      letter-spacing: -.01em;
+    }
+
+    .hero .lede {
+      font-size: 18px;
+      line-height: 1.7;
+      color: var(--text-2);
+      font-weight: 300;
+      margin: 0;
+      max-width: 620px;
+    }
+
+    .hero .meta {
+      margin-top: 28px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .tag {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--text-2);
+      border: 1px solid var(--border-strong);
+      padding: 4px 11px;
+      border-radius: 999px;
+      background: var(--bg-soft);
+    }
+
+    /* ---------- sections ---------- */
+    section {
+      padding-top: 30px;
+      scroll-margin-top: 24px;
+    }
+
+    .sec-head {
+      display: flex;
+      align-items: baseline;
+      gap: 14px;
+      margin: 0 0 8px;
+    }
+
+    .sec-num {
+      font-family: var(--mono);
+      font-size: 13px;
+      color: var(--text-3);
+      font-weight: 500;
+      padding-top: 6px;
+      flex: 0 0 auto;
+    }
+
+    h2 {
+      font-size: 27px;
+      font-weight: 700;
+      line-height: 1.3;
+      margin: 0;
+      letter-spacing: -.01em;
+    }
+
+    .sec-sub {
+      color: var(--text-2);
+      font-size: 15px;
+      margin: 2px 0 28px 0;
+      font-weight: 300;
+    }
+
+    h3 {
+      font-size: 18.5px;
+      font-weight: 700;
+      margin: 38px 0 12px;
+      line-height: 1.45;
+    }
+
+    h4 {
+      font-size: 15.5px;
+      font-weight: 700;
+      margin: 26px 0 8px;
+      color: var(--text);
+    }
+
+    p {
+      margin: 0 0 16px;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+      border-bottom: 1px solid var(--accent-line);
+      transition: border-color .15s;
+    }
+
+    a:hover {
+      border-color: var(--accent);
+    }
+
+    strong {
+      font-weight: 700;
+    }
+
+    em {
+      font-style: normal;
+      background: var(--accent-soft);
+      padding: 0 4px;
+      border-radius: 4px;
+      font-weight: 500;
+      color: #2f4d6e;
+    }
+
+    hr.div {
+      border: none;
+      border-top: 1px solid var(--border);
+      margin: 46px 0;
+    }
+
+    ul, ol {
+      margin: 0 0 18px;
+      padding-left: 22px;
+    }
+
+    li {
+      margin: 7px 0;
+      padding-left: 4px;
+    }
+
+    code {
+      font-family: var(--mono);
+      font-size: .86em;
+      background: var(--code-bg);
+      padding: 2px 6px;
+      border-radius: 5px;
+      color: #43494f;
+    }
+
+    pre {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      overflow-x: auto;
+      margin: 0 0 20px;
+      line-height: 1.6;
+    }
+
+    pre code {
+      background: none;
+      padding: 0;
+      font-size: 13px;
+    }
+
+    /* ---------- math notation ---------- */
+    /* 行內數學變數，如 W、R、N。本站不載入 MathJax/KaTeX，請勿使用 $...$ 或 \[...\] LaTeX 分隔符。 */
+    var {
+      font-family: var(--mono);
+      font-style: normal;
+      font-weight: 500;
+      color: var(--accent);
+    }
+
+    /* 區塊數學公式，置中等寬呈現，記得將 > < & 轉義為 &gt; &lt; &amp;。 */
+    .formula {
+      font-family: var(--mono);
+      font-size: 15px;
+      text-align: center;
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 14px 18px;
+      margin: 0 0 20px;
+      color: var(--text);
+      letter-spacing: .03em;
+      overflow-x: auto;
+    }
+
+    /* ---------- callouts ---------- */
+    .callout {
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--border-strong);
+      background: var(--bg-soft);
+      border-radius: var(--radius-sm);
+      padding: 15px 18px;
+      margin: 0 0 22px;
+      font-size: 14.5px;
+    }
+
+    .callout .c-title {
+      font-weight: 700;
+      font-size: 13px;
+      letter-spacing: .02em;
+      margin-bottom: 5px;
+      display: flex;
+      gap: 7px;
+      align-items: center;
+    }
+
+    .callout p:last-child {
+      margin-bottom: 0;
+    }
+
+    .callout.accent {
+      border-left-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .callout.accent .c-title {
+      color: #2f4d6e;
+    }
+
+    .callout.warn {
+      border-left-color: var(--warn);
+      background: var(--warn-soft);
+    }
+
+    .callout.warn .c-title {
+      color: var(--warn);
+    }
+
+    .callout .ic {
+      font-family: var(--mono);
+      font-size: 11px;
+      border: 1px solid currentColor;
+      border-radius: 4px;
+      padding: 0 4px;
+      line-height: 1.5;
+      opacity: .8;
+    }
+
+    .oneliner {
+      border: 1px dashed var(--accent-line);
+      border-radius: var(--radius-sm);
+      padding: 13px 16px;
+      margin: 0 0 22px;
+      font-size: 14.5px;
+      background: #fbfcfd;
+    }
+
+    .oneliner b {
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: .08em;
+      color: var(--accent);
+      display: block;
+      margin-bottom: 4px;
+      text-transform: uppercase;
+    }
+
+    /* ---------- tables ---------- */
+    .tbl-wrap {
+      overflow-x: auto;
+      margin: 0 0 24px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      font-size: 14px;
+      min-width: 520px;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    th {
+      font-weight: 700;
+      background: var(--bg-soft);
+      font-size: 12.5px;
+      letter-spacing: .02em;
+      color: var(--text-2);
+      position: sticky;
+      top: 0;
+    }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    td.hl {
+      background: var(--accent-soft);
+    }
+
+    .cap {
+      font-size: 12.5px;
+      color: var(--text-3);
+      margin: 12px 0 26px;
+      font-family: var(--mono);
+    }
+
+    /* 圖與圖說的間距由 .cap 的 margin-top（12px）保證不重疊；緊鄰 .cap 的前一個元素預設不貢獻 margin-bottom，
+       讓全站間距一致。頁面以更高權重的選擇器替該元素設下邊距，或瀏覽器不支援 :has() 時，間距只會變鬆、不會重疊。 */
+    main :has(+ .cap) {
+      margin-bottom: 0;
+    }
+
+    /* ---------- interactive shell ---------- */
+    .demo {
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      background: var(--bg);
+      margin: 24px 0 26px;
+      overflow: hidden;
+    }
+
+    .demo-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 13px 16px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-soft);
+    }
+
+    .demo-bar .label {
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: .1em;
+      text-transform: uppercase;
+      color: var(--text-3);
+    }
+
+    .demo-body {
+      padding: 20px 18px;
+    }
+
+    .seg {
+      display: inline-flex;
+      border: 1px solid var(--border-strong);
+      border-radius: 999px;
+      overflow: hidden;
+      background: var(--bg);
+    }
+
+    .seg button {
+      border: none;
+      background: none;
+      font-family: var(--sans);
+      font-size: 12.5px;
+      color: var(--text-2);
+      padding: 6px 14px;
+      cursor: pointer;
+      transition: background .15s, color .15s;
+    }
+
+    .seg button:hover {
+      color: var(--text);
+    }
+
+    .seg button[aria-pressed="true"] {
+      background: var(--accent);
+      color: #fff;
+    }
+
+    .btn {
+      font-family: var(--sans);
+      font-size: 13px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg);
+      color: var(--text);
+      padding: 7px 16px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background .15s, border-color .15s;
+    }
+
+    .btn:hover {
+      background: var(--bg-soft);
+      border-color: var(--text-3);
+    }
+
+    .btn.primary {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+
+    .btn.primary:hover {
+      background: #365578;
+    }
+
+    .btn:disabled {
+      opacity: .4;
+      cursor: not-allowed;
+    }
+
+    .btn:focus-visible, .seg button:focus-visible, .toc a:focus-visible, a:focus-visible,
+    summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
+
+    .status-line {
+      font-size: 13.5px;
+      color: var(--text-2);
+      min-height: 42px;
+      margin-top: 14px;
+      background: var(--bg-soft);
+      border-radius: var(--radius-sm);
+      padding: 10px 13px;
+      border: 1px solid var(--border);
+    }
+
+    .status-line b {
+      color: var(--text);
+    }
+
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-size: 11.5px;
+      color: var(--text-2);
+      margin-top: 14px;
+      font-family: var(--mono);
+    }
+
+    .legend span {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 3px;
+      display: inline-block;
+      border: 1px solid rgba(0, 0, 0, .08);
+    }
+
+    /* node states used across diagrams */
+    .ns-idle {
+      background: #fff;
+      border-color: var(--border-strong);
+    }
+
+    .ns-lock {
+      background: var(--warn-soft);
+      border-color: var(--warn);
+    }
+
+    .ns-ok {
+      background: var(--ok-soft);
+      border-color: var(--ok);
+    }
+
+    .ns-bad {
+      background: var(--bad-soft);
+      border-color: var(--bad);
+    }
+
+    .ns-wait {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+
+    /* FAQ */
+    details.faq {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      margin-bottom: 10px;
+      background: #fff;
+      overflow: hidden;
+    }
+
+    details.faq summary {
+      cursor: pointer;
+      padding: 14px 16px;
+      font-weight: 600;
+      font-size: 14.5px;
+      list-style: none;
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      align-items: center;
+    }
+
+    details.faq summary::-webkit-details-marker {
+      display: none;
+    }
+
+    details.faq summary .q {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--accent);
+      flex: 0 0 auto;
+    }
+
+    details.faq summary .chev {
+      transition: transform .2s;
+      color: var(--text-3);
+      flex: 0 0 auto;
+      font-size: 13px;
+    }
+
+    details.faq[open] summary .chev {
+      transform: rotate(90deg);
+    }
+
+    details.faq .ans {
+      padding: 0 16px 16px;
+      font-size: 14px;
+      color: var(--text-2);
+    }
+
+    details.faq .ans p {
+      margin: 0 0 10px;
+    }
+
+    details.faq .ans p:last-child {
+      margin: 0;
+    }
+
+    .trap {
+      display: flex;
+      gap: 10px;
+      font-size: 14px;
+      margin: 9px 0;
+    }
+
+    .trap .tn {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--bad);
+      flex: 0 0 auto;
+      border: 1px solid var(--bad-soft);
+      background: var(--bad-soft);
+      border-radius: 4px;
+      padding: 1px 6px;
+      height: fit-content;
+      margin-top: 2px;
+    }
+
+    /* mobile responsive */
+    .toc-toggle {
+      display: none;
+    }
+
+    @media (max-width: 920px) {
+      .wrap {
+        flex-direction: column;
+      }
+      .toc {
+        position: static;
+        width: auto;
+        height: auto;
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+        padding: 18px 22px;
+        transition: none;
+      }
+      .toc-title {
+        margin-bottom: 0;
+      }
+      .toc-actions {
+        margin: 10px 0 0;
+      }
+      .toc-kicker {
+        margin-bottom: 10px;
+      }
+      .toc-nav {
+        display: none;
+        margin-top: 16px;
+      }
+      .toc-nav.open {
+        display: block;
+      }
+      .toc-toggle {
+        display: inline-block;
+        margin-top: 0;
+      }
+      .toc-collapse,
+      .toc-reopen {
+        display: none !important;
+      }
+      main {
+        padding: 0 22px;
+      }
+      .inner {
+        padding: 40px 0 100px;
+      }
+      .hero h1 {
+        font-size: 31px;
+      }
+    }
+
+    @media print {
+      .toc-reopen { display: none !important; }
+    }
+
+    @media (max-width: 480px) {
+      body {
+        font-size: 15px;
+      }
+      .hero h1 {
+        font-size: 27px;
+      }
+      h2 {
+        font-size: 23px;
+      }
+      .demo-body {
+        padding: 16px 13px;
+      }
+    }
+  </style>
+</head>
+<body data-topic-id="service-to-service-security">
+  <div class="wrap">
+    <!-- ===================== TOC SIDEBAR ===================== -->
+    <nav class="toc" id="toc-panel" aria-label="目錄">
+      <div class="toc-kicker">
+        <a href="../index.html">← 返回目錄</a>
+        <button class="toc-collapse" type="button" aria-expanded="true" aria-controls="toc-panel"
+                aria-label="收合目錄" title="收合目錄">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+               stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M15 18l-6-6 6-6"/>
+          </svg>
+        </button>
+      </div>
+      <div class="toc-title">服務間安全 (Workload Identity / Secrets 管理)</div>
+      <div class="toc-actions">
+        <button class="read-toggle" type="button" data-read-toggle aria-pressed="false" title="切換本文已讀狀態">
+          <span class="read-dot" aria-hidden="true"></span>
+          <span class="read-label">標記為已讀</span>
+        </button>
+        <button class="btn toc-toggle" type="button" aria-expanded="false" aria-controls="toc-nav">目錄 ▾</button>
+      </div>
+      <div class="toc-nav" id="toc-nav">
+        <a href="#s1"><span class="n">01</span>總覽與定位：為什麼「靜態金鑰」是微服務的原罪</a>
+        <a href="#s2"><span class="n">02</span>工作負載身分：無長期金鑰的平台背書與換發</a>
+        <a href="#s3"><span class="n">03</span>互動拆解器：OIDC 身分換發與信任策略驗證</a>
+        <a href="#s4"><span class="n">04</span>Secrets 管理、信封加密與無停機輪替</a>
+        <a href="#s5"><span class="n">05</span>服務間授權與爆炸半徑設計</a>
+        <a href="#s6"><span class="n">06</span>互動並排實驗室：靜態金鑰 vs 短效 Workload Identity</a>
+        <a href="#s7"><span class="n">07</span>架構選型決策矩陣與落地陷阱</a>
+        <a href="#s8"><span class="n">08</span>面試高頻考題與一句話總結</a>
+      </div>
+    </nav>
+    <button class="btn toc-reopen" type="button" aria-expanded="true" aria-controls="toc-panel"
+            aria-label="展開目錄" title="展開目錄">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+           stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M9 18l6-6-6-6"/>
+      </svg>
+      <span>目錄</span>
+    </button>
+
+    <!-- ===================== MAIN CONTENT ===================== -->
+    <main>
+      <div class="inner">
+        <!-- demo-archetype: C｜並排對照（主，第 6 節）＋F｜拆解器（次，第 3 節） —
+     主 demo 將同一組外洩途徑、靜態輪替週期、短效憑證 TTL、監控偵測時間與敏感下游服務數，
+     同時輸入「靜態長期金鑰」與「短效 Workload Identity」兩組模型，並排計算外洩暴露時間窗、
+     可觸及服務範圍與緊急撤換風險；次 demo 逐欄拆解 OIDC 身分宣告、IAM 信任策略條件與 KMS
+     EncryptionContext 驗證結果。註：brief 建議之決策器與參數掃描因最近 3 篇已用而改選 C 為主、
+     F 為次，並於主 demo 保留暴露時間窗之即時重算，於第 7 節提供完整平台選型對照表。 -->
+
+<style>
+  /* --- Diagram 1: static topology row (nodes <= 6) --- */
+  .s2s-topo-row {
+    display: flex; flex-wrap: wrap; gap: 10px;
+    align-items: stretch; justify-content: center;
+    margin: 14px 0 0;
+  }
+  .s2s-node {
+    border: 1px solid var(--border-strong); border-radius: 8px;
+    background: #fff; padding: 10px 12px;
+    min-width: 112px; max-width: 150px; flex: 1 1 116px; text-align: center;
+  }
+  .s2s-node .nn { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--text); }
+  .s2s-node .ns { font-size: 11px; color: var(--text-2); margin-top: 3px; line-height: 1.4; }
+  .s2s-node.accent { border-top: 3px solid var(--accent); }
+  .s2s-node.ok     { border-top: 3px solid var(--ok); }
+  .s2s-node.warn   { border-top: 3px solid var(--warn); }
+  .s2s-arrow {
+    display: flex; align-items: center;
+    font-family: var(--mono); font-size: 12px; color: var(--text-3);
+    white-space: nowrap;
+  }
+
+  /* --- Diagram 4: zero-downtime rotation swimlane --- */
+  .s2s-rot-lane {
+    display: grid; grid-template-columns: 54px repeat(4, 1fr); gap: 1px;
+    background: var(--border); border: 1px solid var(--border);
+    border-radius: 8px; overflow: hidden; margin: 14px 0 0;
+  }
+  .s2s-rot-lane > div { background: #fff; padding: 8px 10px; font-size: 12px; line-height: 1.5; }
+  .s2s-rot-lane .lh {
+    background: var(--bg-soft); font-family: var(--mono); font-size: 11px;
+    font-weight: 700; color: var(--text-2);
+  }
+  .s2s-rot-lane .lt { background: var(--bg-soft); font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+  .s2s-rot-lane .lc.act { background: var(--accent-soft); }
+  .s2s-rot-lane .lc.ok  { background: var(--ok-soft); }
+  .s2s-rot-lane .lc.warn { background: var(--warn-soft); }
+  .s2s-rot-lane .lc.bad { background: var(--bad-soft); }
+
+  /* --- SVG figure wrapper --- */
+  .s2s-svg-frame {
+    border: 1px solid var(--border); border-radius: var(--radius);
+    background: var(--bg-soft); padding: 14px; margin: 14px 0 0;
+  }
+
+  /* --- Shared demo controls --- */
+  .s2s-ctl-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 14px;
+  }
+  .s2s-ctl-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px; margin-bottom: 16px;
+  }
+  .s2s-field {
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    background: var(--bg-soft); padding: 10px 12px;
+  }
+  .s2s-field-top {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+    font-size: 12.5px; color: var(--text-2); margin-bottom: 6px;
+  }
+  .s2s-field-val {
+    font-family: var(--mono); font-size: 12.5px; font-weight: 700; color: var(--accent);
+  }
+  .s2s-range {
+    width: 100%; accent-color: var(--accent); cursor: pointer;
+  }
+  .s2s-select {
+    width: 100%; padding: 6px 8px; font-size: 12.5px; font-family: var(--sans);
+    background: var(--bg); color: var(--text);
+    border: 1px solid var(--border-strong); border-radius: 6px;
+  }
+
+  /* --- Demo 2 (s3): Decomposer layers --- */
+  .s2s-dec-layers {
+    display: grid; grid-template-columns: 1fr; gap: 12px;
+  }
+  .s2s-dec-card {
+    border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    background: var(--bg); padding: 12px 14px;
+  }
+  .s2s-dec-title {
+    font-family: var(--mono); font-size: 11.5px; font-weight: 700;
+    letter-spacing: .04em; color: var(--text-2); margin-bottom: 10px;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  }
+  .s2s-claim-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+  }
+  .s2s-claim-cell {
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 8px 10px; background: var(--bg-soft);
+    transition: background .15s, border-color .15s;
+  }
+  .s2s-claim-key {
+    font-family: var(--mono); font-size: 11px; color: var(--text-3); margin-bottom: 3px;
+  }
+  .s2s-claim-val {
+    font-family: var(--mono); font-size: 12px; color: var(--text);
+    word-break: break-all; line-height: 1.45;
+  }
+  .s2s-check-list {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 7px;
+  }
+  .s2s-check-item {
+    border: 1px solid var(--border); border-radius: 6px; padding: 8px 9px;
+    font-size: 11.5px; background: var(--bg-soft);
+  }
+  .s2s-check-name { font-family: var(--mono); font-size: 10.5px; color: var(--text-2); }
+  .s2s-check-out { font-family: var(--mono); font-size: 12px; font-weight: 700; margin-top: 3px; color: var(--text); }
+  .s2s-out-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+  }
+  .s2s-out-box {
+    border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; background: var(--bg-soft);
+  }
+  .s2s-out-k { font-family: var(--mono); font-size: 10.5px; color: var(--text-3); }
+  .s2s-out-v { font-family: var(--mono); font-size: 13.5px; font-weight: 700; color: var(--text); margin-top: 2px; }
+
+  /* --- Demo 1 (s6): Side-by-side comparison --- */
+  .s2s-cmp-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px; margin-bottom: 14px;
+  }
+  .s2s-cmp-card {
+    border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    background: var(--bg); padding: 14px;
+  }
+  .s2s-cmp-card.naive { border-top: 3px solid var(--bad); }
+  .s2s-cmp-card.modern { border-top: 3px solid var(--ok); }
+  .s2s-cmp-title {
+    font-size: 14px; font-weight: 700; color: var(--text);
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    margin-bottom: 10px;
+  }
+  .s2s-pill {
+    font-family: var(--mono); font-size: 11px; padding: 2px 8px;
+    border-radius: 999px; border: 1px solid var(--border-strong);
+  }
+  .s2s-kpi-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+  }
+  .s2s-kpi-cell {
+    border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px;
+    background: var(--bg-soft);
+  }
+  .s2s-kpi-k { font-size: 11px; color: var(--text-2); }
+  .s2s-kpi-v { font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--text); margin-top: 2px; }
+  .s2s-kpi-s { font-family: var(--mono); font-size: 10.5px; color: var(--text-3); margin-top: 2px; }
+  .s2s-cmp-note {
+    margin-top: 10px; font-size: 12.5px; color: var(--text-2); line-height: 1.5;
+  }
+  .s2s-delta-panel {
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    background: var(--bg-soft); padding: 12px 14px;
+  }
+  .s2s-delta-head {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 10px; margin-bottom: 10px; font-size: 12.5px; color: var(--text-2);
+  }
+  .s2s-delta-stat { font-family: var(--mono); font-size: 12.5px; font-weight: 700; color: var(--accent); }
+
+  @media (max-width: 720px) {
+    .s2s-rot-lane { grid-template-columns: 44px repeat(4, minmax(0, 1fr)); font-size: 11px; }
+    .s2s-ctl-grid, .s2s-cmp-grid, .s2s-claim-grid { grid-template-columns: 1fr; }
+    .s2s-check-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .s2s-out-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+</style>
+
+<div class="hero">
+  <div class="eyebrow">IDENTITY &amp; SECURITY · SYSTEM DESIGN HANDBOOK</div>
+  <h1>服務間安全：Workload Identity 與 Secrets 管理</h1>
+  <p class="lede">沒有人類登入頁、沒有瀏覽器 Cookie，成百上千個微服務如何在「不把任何長期金鑰寫進程式碼與環境變數」的前提下，證明自己是誰、安全取得外部機密，並把憑證外洩後的爆炸半徑鎖死在分鐘等級？</p>
+  <div class="meta">
+    <span class="tag">Workload Identity</span>
+    <span class="tag">IRSA / Pod Identity</span>
+    <span class="tag">GKE WIF</span>
+    <span class="tag">Envelope Encryption</span>
+    <span class="tag">Secrets Rotation</span>
+    <span class="tag">Blast Radius</span>
+  </div>
+</div>
+
+<section id="s1">
+  <div class="sec-head">
+    <span class="sec-num">01</span>
+    <h2>總覽與定位：為什麼「靜態金鑰」是微服務的原罪</h2>
+  </div>
+  <p class="sec-sub">從 Secret Zero 問題出發，釐清 Workload Identity、Secrets 管理與服務間授權在整體安全版圖的座標。</p>
+    <p>當一個瀏覽器用戶存取系統時，他可以輸入帳號密碼或走 SSO 登入；但當你的 <code>checkout-service</code> 在半夜三點要呼叫 <code>payment-service</code>、讀取 AWS S3 物件、或連線到 PostgreSQL 時，沒有人坐在螢幕前幫它打密碼。服務間安全的核心問題只有一個：<strong>在完全不把長期金鑰交給開發者、CI 設定檔或容器映像的前提下，工作負載如何向另一個系統證明「我是誰」？</strong></p>
+
+  <h3>為什麼靜態長期金鑰一定會出事</h3>
+  <p>最直覺的做法是建一組 IAM User Access Key 或共享 API Key，塞進 <code>.env</code>、Kubernetes Secret 或 CI 變數。這種做法在小規模原型很快，但上線後會同時引爆四種結構性風險：</p>
+  <ul>
+    <li><strong>暴露時間窗以月或年計算</strong>：只要金鑰進過一次 Git 歷史、除錯日誌或備份快照，在人工察覺並撤銷之前，攻擊者隨時可用。</li>
+    <li><strong>共用造成「不敢輪替」</strong>：為了省事，五個服務共用同一把金鑰；真的懷疑外洩時，直接吊銷會讓四個無辜服務當場中斷，安全團隊被迫拖延止血。</li>
+    <li><strong>審計失去歸屬</strong>：CloudTrail 或資料庫審計日誌只看得到 <code>app-prod-user</code>，查不出究竟是哪一個微服務、哪一個 Pod 發起了異常讀取。</li>
+    <li><strong>無法解決 Secret Zero 問題</strong>：如果你說「那我把金鑰放進 Vault，服務啟動時去拿」——那服務拿來登入 Vault 的<strong>第一把憑證（Secret Zero）</strong>又該放哪裡？把一把長期金鑰換成另一把長期金鑰，問題只是往後移了一層。</li>
+  </ul>
+
+  <h3>解法主軸：用平台信任根打破 Secret Zero</h3>
+  <p>現代雲端架構破除 Secret Zero 的方式，是把「第一張身分證明」的簽發權交給<strong>底層運算平台本身</strong>（Hypervisor、容器排程器、Kubernetes 控制面）。運算平台本來就知道「這台機器／這個 Pod 是我剛剛啟動的」，由它動態注入一份只能短時間使用的身分斷言，再由工作負載拿這份斷言向雲端 STS 或 IAM 換取分鐘等級的臨時憑證。</p>
+
+  <div class="s2s-topo-row">
+    <div class="s2s-node">
+      <div class="nn">平台信任根</div>
+      <div class="ns">EC2 Hypervisor / K8s API</div>
+    </div>
+    <span class="s2s-arrow">▸</span>
+    <div class="s2s-node accent">
+      <div class="nn">短期身分斷言</div>
+      <div class="ns">IMDSv2 / OIDC JWT</div>
+    </div>
+    <span class="s2s-arrow">▸</span>
+    <div class="s2s-node accent">
+      <div class="nn">雲端 STS / IAM</div>
+      <div class="ns">驗簽與 Trust Policy</div>
+    </div>
+    <span class="s2s-arrow">▸</span>
+    <div class="s2s-node ok">
+      <div class="nn">短效臨時憑證</div>
+      <div class="ns">15m–60m 自動過期</div>
+    </div>
+    <span class="s2s-arrow">▸</span>
+    <div class="s2s-node warn">
+      <div class="nn">Secrets / 下游</div>
+      <div class="ns">KMS 解密或 API 呼叫</div>
+    </div>
+  </div>
+  <p class="cap">破除 Secret Zero 的關鍵在最左端：工作負載不持有任何長期密鑰，而是向啟動它的平台領取短期斷言，再換發短效雲端憑證去存取 Secrets Manager 或目標服務。</p>
+
+  <div class="callout accent">
+    <div class="c-title"><span class="ic">邊界</span>本篇與相關主題的分工</div>
+    <p>本篇聚焦於<strong>雲端工作負載身分換發、Secrets 管理與信封加密、無停機輪替，以及服務間授權的爆炸半徑設計</strong>。關於零信任架構的動機、Service Mesh 以私有 CA 簽發短效憑證與 SPIFFE ID、以及 mTLS 與 Bearer Token 的分層定位，請參考「TLS 與 HTTPS 基礎篇」的 mTLS 章節；OAuth 2.0 Client Credentials 的協定交換流程由「OAuth 2.0 與 OIDC 篇」負責；LLM Agent 呼叫外部工具時的憑證隔離與執行期注入，則由「Agent Tool Gateway 安全篇」深入拆解。</p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>服務間安全的首要目標是消滅靜態長期金鑰：由底層運算平台作為 Secret Zero 信任根核發短期身分斷言，再換取分鐘級短效憑證，最後把無法消滅的外部機密交由 KMS 信封加密與雙版本輪替管理。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s2">
+  <div class="sec-head">
+    <span class="sec-num">02</span>
+    <h2>工作負載身分：無長期金鑰的平台背書與換發</h2>
+  </div>
+  <p class="sec-sub">EC2 Instance Profile、ECS Task Role、EKS IRSA / Pod Identity 與 GKE Workload Identity Federation 的底層運作與演進。</p>
+    <p>工作負載身分（Workload Identity）的演進史，本質上就是<strong>身分顆粒度不斷縮小、信任邊界不斷收緊</strong>的過程：從「一整台虛擬機共用一把權限」，一路細化到「單一容器任務、單一 Kubernetes Pod 持有獨立且附帶上下文標籤的短效憑證」。</p>
+
+  <h3>1. EC2 Instance Profile 與 IMDSv2</h3>
+  <p>在 AWS EC2 上，掛載 Instance Profile 後，應用程式不需要存任何 <code>AKIA...</code> 長期金鑰；AWS SDK 會自動呼叫只對本機可見的 link-local 位址 <code>169.254.169.254</code>（Instance Metadata Service, IMDS），取得由系統自動輪換的短效 STS 憑證（<code>ASIA...</code> ＋ <code>SessionToken</code>）。</p>
+  <p>早期的 <strong>IMDSv1</strong> 只要一個普通的 <code>GET</code> 請求就能領走憑證，一旦應用存在 <strong>SSRF（Server-Side Request Forgery）</strong> 漏洞，攻擊者就能借應用之手把整台 EC2 的 IAM 權限偷走。<strong>IMDSv2</strong> 強制改成「兩步 session-oriented」機制：必須先送出帶自訂標頭 <code>X-aws-ec2-metadata-token-ttl-seconds</code> 的 <code>PUT</code> 請求拿到本機 Session Token，再拿這個 Token 去 <code>GET</code> 憑證；同時把 IP 封包的 <strong>Hop Limit 設為 1</strong>，防止跨過虛擬網卡的容器或反向代理偷渡請求。</p>
+
+  <h3>2. ECS Task Role：打破「同主機多容器」的過度授權</h3>
+  <p>EC2 Instance Profile 的顆粒度止於「一台機器」。如果在同一台 EC2 上跑五個不同微服務的 Docker 容器，五個容器共享同一個 Node Role，等於權限取聯集。<strong>ECS Task Role</strong> 把身分細化到單一 Task 定義：ECS Agent 會為每個 Task 注入環境變數 <code>AWS_CONTAINER_CREDENTIALS_RELATIVE_URI</code>，導向專屬位址 <code>169.254.170.2</code>。每個容器只能拿到自己 Task Role 對應的短效憑證，彼此完全隔離。</p>
+
+  <h3>3. EKS IRSA 與 EKS Pod Identity</h3>
+  <p>在 Kubernetes 中，工作負載的原生身分是 <code>ServiceAccount</code>（SA）。AWS 在 EKS 上提供了兩代機制將 SA 映射到 IAM Role：</p>
+  <ul>
+    <li><strong>IRSA（IAM Roles for Service Accounts）</strong>：K8s API Server 透過 <strong>Projected Service Account Token</strong>，把一張附帶過期時間與指定 audience 的 OIDC JWT 掛載成唯讀檔案（<code>AWS_WEB_IDENTITY_TOKEN_FILE</code>）。Pod 內的 AWS SDK 讀出這份 JWT，呼叫 <code>STS:AssumeRoleWithWebIdentity</code>。STS 會向該叢集登記的 OIDC Provider 驗證簽章（JWKS），再核對 IAM Role 的 Trust Policy 是否匹配 <code>sub</code>（格式為 <code>system:serviceaccount:&lt;namespace&gt;:&lt;sa&gt;</code>）與 <code>aud</code>（<code>sts.amazonaws.com</code>）。IRSA 最大的維運痛點在於<strong>Trust Policy 必須寫死每個 EKS 叢集的 OIDC Issuer URL</strong>——當組織有幾十個叢集時，跨叢集共用 Role 會讓 Trust Policy 膨脹且難以管理。</li>
+    <li><strong>EKS Pod Identity</strong>：AWS 新一代做法把 OIDC Provider 的管理拿掉。叢集內由 DaemonSet 跑 <strong>Pod Identity Agent</strong>，管理員透過 AWS API 建立 <code>Pod Identity Association</code>（綁定 Cluster ＋ Namespace ＋ ServiceAccount → IAM Role）。Role 的 Trust Policy 只需統一信任服務主體 <code>pods.eks.amazonaws.com</code>，可直接跨多叢集重用，而且在換發憑證時會自動注入 <strong>Session Tags</strong>（包含 cluster、namespace、service account 與 pod 名稱），讓 IAM Policy 可以直接做 ABAC（例如只允許讀寫 <code>s3://bucket/${aws:PrincipalTag/eks-cluster-name}/*</code>）。</li>
+  </ul>
+
+  <pre class="mermaid">
+sequenceDiagram
+    participant K8s as K8s API
+    participant Pod as App Pod
+    participant STS as Cloud STS
+    participant Res as S3 / KMS
+    K8s->>Pod: 掛載短效 OIDC JWT
+    Pod->>STS: AssumeRoleWithWebIdentity
+    STS->>K8s: 驗 JWKS 與 Trust Policy
+    STS-->>Pod: 核發 ASIA 短效憑證
+    Pod->>Res: 持臨時憑證存取資源
+</pre>
+  <p class="cap">IRSA 換發時序：Pod 從頭到尾不持有任何長期 AWS 金鑰，只拿 Kubernetes 核發的短效 OIDC JWT 向 STS 換取幾十分鐘即失效的臨時憑證。</p>
+
+  <h3>4. Workload Identity Federation for GKE 與跨雲聯邦</h3>
+  <p>Google Cloud 在 GKE 上採用 <strong>Workload Identity Federation for GKE</strong>：節點上的 GKE Metadata Server 會攔截 Pod 打向 <code>169.254.169.254</code> 的請求，改以該 Pod 綁定的 Kubernetes Service Account（KSA）身分換發短效 Google OAuth 2.0 Access Token。新一代 GKE 甚至允許直接在 GCP IAM Policy 中以 <strong>Principal Identifier</strong> 授權給特定叢集、Namespace 與 KSA（免去維護一對一對應的 Google Service Account 模擬層），大幅減少帳號映射負擔。</p>
+  <p>這套 OIDC Federation 思維同樣適用於<strong>跨雲與 CI/CD 場景</strong>（例如 GitHub Actions 部署至 AWS 或 GCP、或地端 Kubernetes 呼叫雲端儲存）：來源平台簽發帶 repository、branch 或 namespace 宣告的短期 OIDC JWT，目標雲端的 STS / Security Token Service 驗證後直接核發臨時憑證——徹底消滅過去貼在 GitHub Secrets 裡的萬年 <code>AWS_ACCESS_KEY_ID</code>。</p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>機制</th>
+          <th>身分顆粒度</th>
+          <th>信任根 / 斷言載體</th>
+          <th>跨叢集重用</th>
+          <th>核心防禦重點</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>EC2 Instance Profile</strong></td>
+          <td>單一 VM</td>
+          <td>Hypervisor ＋ IMDSv2 Session Token</td>
+          <td>不適用</td>
+          <td>強制停用 IMDSv1、設 <code>HopLimit=1</code> 防 SSRF</td>
+        </tr>
+        <tr>
+          <td><strong>ECS Task Role</strong></td>
+          <td class="hl">單一 Task</td>
+          <td>ECS Agent（<code>169.254.170.2</code>）</td>
+          <td>高</td>
+          <td>同機多容器隔離，避免共享 Node 權限</td>
+        </tr>
+        <tr>
+          <td><strong>EKS IRSA</strong></td>
+          <td class="hl">Namespace ＋ SA</td>
+          <td>Projected OIDC JWT 檔案</td>
+          <td>低（綁叢集 OIDC URL）</td>
+          <td>Trust Policy 必鎖死 <code>sub</code> 與 <code>aud</code></td>
+        </tr>
+        <tr>
+          <td><strong>EKS Pod Identity</strong></td>
+          <td class="hl">Namespace ＋ SA ＋ Tag</td>
+          <td>Pod Identity Agent ＋ EKS Association</td>
+          <td class="hl">高（Trust 固定主體）</td>
+          <td>內建 Session Tags 支援 ABAC 細粒度隔離</td>
+        </tr>
+        <tr>
+          <td><strong>GKE Workload Identity</strong></td>
+          <td class="hl">Cluster ＋ NS ＋ KSA</td>
+          <td>GKE Metadata Server 攔截換發</td>
+          <td class="hl">高（支援直接授權 KSA）</td>
+          <td>阻斷 Pod 直連底層 GCE Node Metadata</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">選型原則是「身分顆粒度要與工作負載的信任邊界對齊」：跑容器時就該把身分縮到 Task 或 ServiceAccount，絕不退回整台 Node 共用。</p>
+
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">陷阱</span>上了 IRSA 卻忘了鎖底層節點的 IMDSv2 Hop Limit</div>
+    <p>如果 EKS 節點仍允許 IMDSv2 <code>HttpPutResponseHopLimit=2</code>（容器經一次 bridge 轉發仍可到達節點 Metadata），那麼一個完全沒配 IRSA 的低權限 Pod 只要直接打 <code>169.254.169.254</code>，就能順理成章領走整台 EC2 Worker Node 的 IAM Role。在 EKS 啟用 IRSA 或 Pod Identity 時，務必把節點 IMDSv2 Hop Limit 壓到 <code>1</code>（或透過 NetworkPolicy 封鎖非必要 Pod 存取 <code>169.254.169.254</code>）。</p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>Workload Identity 把工作負載身分交給底層運算平台背書（IMDSv2、Projected OIDC JWT、Pod Identity Agent、GKE Metadata Server），透過 STS 動態換發分鐘級臨時憑證，同時把顆粒度從整台主機縮到單一 Task 或 ServiceAccount。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s3">
+  <div class="sec-head">
+    <span class="sec-num">03</span>
+    <h2>互動拆解器：OIDC 身分換發與信任策略驗證</h2>
+  </div>
+  <p class="sec-sub">切換部署平台並改動 Token 宣告、時鐘偏移與 KMS Encryption Context，逐層觀察 IAM 控制面在哪一關放行或攔截。</p>
+    <p>光看架構圖容易把 Workload Identity 當成黑盒，實務排錯時幾乎所有 <code>AccessDenied</code> 或跨權限漏洞都藏在<strong>身分斷言的幾個欄位</strong>與 <strong>Trust Policy 條件比對</strong>之間。下方拆解器會依你選擇的部署平台與竄改條件，逐欄攤開 OIDC Token、IAM 信任策略檢查、以及最後是否成功換發短效憑證並解密 KMS Secret。</p>
+
+  <div class="demo" id="demo-oidc-decomposer">
+    <div class="demo-bar">
+      <span class="label">互動 · Workload Identity 換發拆解器</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;color:var(--text-2)">切換平台或竄改宣告，觀察哪一關擋下越權請求</span>
+    </div>
+    <div class="demo-body">
+      <div class="s2s-ctl-head">
+        <div class="seg" id="dec-plat-seg" role="group" aria-label="部署平台">
+          <button type="button" data-plat="eks-irsa" aria-pressed="true">EKS IRSA</button>
+          <button type="button" data-plat="eks-pod-id" aria-pressed="false">EKS Pod Identity</button>
+          <button type="button" data-plat="gke-wif" aria-pressed="false">GKE WIF</button>
+          <button type="button" data-plat="github-oidc" aria-pressed="false">GitHub OIDC</button>
+        </div>
+        <button type="button" class="btn" id="dec-reset">重置</button>
+      </div>
+
+      <div class="s2s-ctl-grid">
+        <div class="s2s-field">
+          <div class="s2s-field-top">
+            <label for="dec-sa-sel">工作負載主體（sub 宣告）</label>
+          </div>
+          <select id="dec-sa-sel" class="s2s-select">
+            <option value="matched">合法：prod / checkout-sa（完全匹配策略）</option>
+            <option value="wrong-ns">竄改：staging / checkout-sa（跨 Namespace 冒充）</option>
+            <option value="wrong-sa">竄改：prod / debug-shell（未授權 ServiceAccount）</option>
+          </select>
+        </div>
+
+        <div class="s2s-field">
+          <div class="s2s-field-top">
+            <label for="dec-aud-sel">目標受眾（aud 宣告）</label>
+          </div>
+          <select id="dec-aud-sel" class="s2s-select">
+            <option value="valid">合法：與雲端 STS 預期 Audience 一致</option>
+            <option value="mismatch">竄改：拿給內部 API 的 Token 重放打 STS</option>
+          </select>
+        </div>
+
+        <div class="s2s-field">
+          <div class="s2s-field-top">
+            <label for="dec-elapsed">Token 簽發後經過時間（總壽命 60m）</label>
+            <span class="s2s-field-val" id="dec-elapsed-val">12 分鐘</span>
+          </div>
+          <input type="range" id="dec-elapsed" class="s2s-range" min="0" max="90" step="3" value="12">
+        </div>
+
+        <div class="s2s-field">
+          <div class="s2s-field-top">
+            <label for="dec-max-ttl">IAM Role MaxSessionDuration 上限</label>
+            <span class="s2s-field-val" id="dec-max-ttl-val">60 分鐘</span>
+          </div>
+          <input type="range" id="dec-max-ttl" class="s2s-range" min="15" max="360" step="15" value="60">
+        </div>
+
+        <div class="s2s-field" style="grid-column: 1 / -1;">
+          <div class="s2s-field-top">
+            <label for="dec-kms-sel">呼叫 KMS 解密 Secret 時附帶的 EncryptionContext（AAD）</label>
+          </div>
+          <select id="dec-kms-sel" class="s2s-select">
+            <option value="match">一致：env=prod, service=checkout（符合信封認證標籤）</option>
+            <option value="tampered">不符：缺少或改寫為 env=staging（模擬跨環境密文置換）</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="s2s-dec-layers">
+        <div class="s2s-dec-card">
+          <div class="s2s-dec-title">
+            <span>LAYER 1 · 平台簽發之身分斷言欄位（Projected Assertion / JWT Claims）</span>
+            <span class="s2s-pill ns-wait" id="dec-l1-badge">OIDC JWT</span>
+          </div>
+          <div class="s2s-claim-grid">
+            <div class="s2s-claim-cell" id="dec-box-iss">
+              <div class="s2s-claim-key">iss（信任簽發者）</div>
+              <div class="s2s-claim-val" id="dec-c-iss">—</div>
+            </div>
+            <div class="s2s-claim-cell" id="dec-box-sub">
+              <div class="s2s-claim-key">sub（工作負載主體）</div>
+              <div class="s2s-claim-val" id="dec-c-sub">—</div>
+            </div>
+            <div class="s2s-claim-cell" id="dec-box-aud">
+              <div class="s2s-claim-key">aud（預期受眾）</div>
+              <div class="s2s-claim-val" id="dec-c-aud">—</div>
+            </div>
+            <div class="s2s-claim-cell" id="dec-box-exp">
+              <div class="s2s-claim-key">exp（剩餘有效壽命）</div>
+              <div class="s2s-claim-val" id="dec-c-exp">—</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="s2s-dec-card">
+          <div class="s2s-dec-title">
+            <span>LAYER 2 · 雲端控制面信任策略與 KMS 條件逐關檢核</span>
+          </div>
+          <div class="s2s-check-list">
+            <div class="s2s-check-item" id="dec-chk-iss">
+              <div class="s2s-check-name">1. JWKS / 主體</div>
+              <div class="s2s-check-out" id="dec-chk-iss-v">—</div>
+            </div>
+            <div class="s2s-check-item" id="dec-chk-sub">
+              <div class="s2s-check-name">2. sub 範圍</div>
+              <div class="s2s-check-out" id="dec-chk-sub-v">—</div>
+            </div>
+            <div class="s2s-check-item" id="dec-chk-aud">
+              <div class="s2s-check-name">3. aud 比對</div>
+              <div class="s2s-check-out" id="dec-chk-aud-v">—</div>
+            </div>
+            <div class="s2s-check-item" id="dec-chk-exp">
+              <div class="s2s-check-name">4. 效期檢查</div>
+              <div class="s2s-check-out" id="dec-chk-exp-v">—</div>
+            </div>
+            <div class="s2s-check-item" id="dec-chk-kms">
+              <div class="s2s-check-name">5. KMS Context</div>
+              <div class="s2s-check-out" id="dec-chk-kms-v">—</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="s2s-dec-card">
+          <div class="s2s-dec-title">
+            <span>LAYER 3 · STS 換發結果與最小權限有效能力</span>
+            <span class="s2s-pill" id="dec-l3-badge">—</span>
+          </div>
+          <div class="s2s-out-grid">
+            <div class="s2s-out-box">
+              <div class="s2s-out-k">通過檢核數</div>
+              <div class="s2s-out-v" id="dec-out-pass">—</div>
+            </div>
+            <div class="s2s-out-box">
+              <div class="s2s-out-k">實際有效 TTL</div>
+              <div class="s2s-out-v" id="dec-out-ttl">—</div>
+            </div>
+            <div class="s2s-out-box">
+              <div class="s2s-out-k">核發憑證格式</div>
+              <div class="s2s-out-v" id="dec-out-cred">—</div>
+            </div>
+            <div class="s2s-out-box">
+              <div class="s2s-out-k">可執行敏感動作</div>
+              <div class="s2s-out-v" id="dec-out-ops">—</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="status-line" id="dec-status">載入中…</div>
+      <div class="legend">
+        <span><i class="dot ns-ok"></i>驗證通過 / 防護攔截生效</span>
+        <span><i class="dot ns-lock"></i>宣告異常或逾時（觸發攔截）</span>
+        <span><i class="dot ns-wait"></i>受策略上限截斷 / 平台綁定</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>OIDC 身分換發的安全性靠五層串聯：簽發者驗簽、<code>sub</code> 鎖定到 Namespace 與 SA、<code>aud</code> 防跨服務重放、短效 <code>exp</code> 限時，以及解密機密時再加一道 KMS <code>EncryptionContext</code> 防密文置換。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s4">
+  <div class="sec-head">
+    <span class="sec-num">04</span>
+    <h2>Secrets 管理、信封加密與無停機輪替</h2>
+  </div>
+  <p class="sec-sub">當外部 SaaS Key 與傳統資料庫密碼無法消滅時，如何靠 KMS Envelope Encryption、短效憑證與雙版本輪替把風險壓到最低。</p>
+    <p>Workload Identity 能徹底消滅<strong>雲端內部服務</strong>之間的靜態金鑰，但真實系統總有邊界外無法講 IAM 協議的相依項目：第三方金流 API Key（Stripe、Twilio）、Webhook HMAC 簽章密鑰、不支援 IAM 驗證的既有資料庫密碼。針對這類「無法完全消除」的機密，系統設計的目標轉為<strong>集中加密保存、細粒度存取控制、動態短效化，以及零停機自動輪替</strong>。</p>
+
+  <h3>1. Envelope Encryption（信封加密）與 KMS 的角色</h3>
+  <p>不論是 AWS Secrets Manager 搭配 AWS KMS，還是 GCP Secret Manager 搭配 Cloud KMS（CMEK），底層都遵循 <strong>Envelope Encryption（信封加密）</strong>，而不是直接把所有資料丟進 KMS 加密。原因有二：KMS 的硬體安全模組（HSM）API 有 payload 大小上限（例如 AWS KMS 為 4 KB），且每次加解密都要跨網路請求，高併發下很快會撞到吞吐配額與延遲瓶頸。</p>
+  <p>信封加密把金鑰拆成兩層：</p>
+  <ul>
+    <li><strong>KEK（Key Encryption Key，主金鑰）</strong>：永久駐留在雲端 KMS 的 HSM 裡，<strong>明文永遠不離開 KMS</strong>。所有權限控制、輪替策略與審計都掛在 KEK 上。</li>
+    <li><strong>DEK（Data Encryption Key，資料金鑰）</strong>：針對每一筆 Secret（或每一批資料）由 KMS <code>GenerateDataKey</code> 產生的一把專屬對稱金鑰（如 AES-256-GCM）。應用端用明文 DEK 在本機加密資料後<strong>立刻抹除記憶體中的明文 DEK</strong>，只把「密文」和「被 KEK 加密後的 Encrypted DEK」打包存進儲存層。</li>
+    <li><strong>Encryption Context（AAD）</strong>：加密與解密時同時傳入一組非機密的鍵值對（例如 <code>env=prod, service=checkout</code>），透過 AEAD 演算法綁進認證標籤。就算攻擊者偷到整包密文與 Encrypted DEK，少了完全一致的 Context 也無法透過 KMS 還原明文 DEK，同時還會在 CloudTrail 審計日誌中留下上下文紀錄。</li>
+  </ul>
+
+  <div class="s2s-svg-frame">
+    <svg role="img" viewBox="0 0 720 248" style="width:100%;height:auto;font-family:var(--mono)" xmlns="http://www.w3.org/2000/svg">
+      <title>KMS 信封加密結構：KEK 駐留 HSM，僅加密 DEK；密文與加密後 DEK 及 Encryption Context 一起保存</title>
+      <defs>
+        <marker id="s2s-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,1 L9,5 L0,9 z" fill="#6b7078"/>
+        </marker>
+        <marker id="s2s-arr-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,1 L9,5 L0,9 z" fill="#3f6188"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="720" height="248" rx="8" fill="#ffffff"/>
+
+      <!-- Left box: KMS HSM -->
+      <rect x="18" y="22" width="190" height="204" rx="8" fill="#eef2f7" stroke="#3f6188" stroke-width="1.5"/>
+      <text x="113" y="45" text-anchor="middle" font-size="12" font-weight="700" fill="#262a2f">Cloud KMS / HSM</text>
+      <text x="113" y="62" text-anchor="middle" font-size="11" fill="#6b7078">信任邊界：明文永不出境</text>
+      <rect x="36" y="82" width="154" height="58" rx="6" fill="#ffffff" stroke="#3f6188" stroke-width="1.2"/>
+      <text x="113" y="106" text-anchor="middle" font-size="12" font-weight="700" fill="#3f6188">KEK (主金鑰)</text>
+      <text x="113" y="124" text-anchor="middle" font-size="11" fill="#6b7078">IAM + 審計 + 年度輪替</text>
+      <rect x="36" y="156" width="154" height="52" rx="6" fill="#f6f0e7" stroke="#a3743e" stroke-width="1"/>
+      <text x="113" y="177" text-anchor="middle" font-size="11" font-weight="700" fill="#a3743e">核對 AAD Context</text>
+      <text x="113" y="195" text-anchor="middle" font-size="11" fill="#6b7078">env=prod, svc=pay</text>
+
+      <!-- Middle box: App Memory -->
+      <rect x="256" y="22" width="204" height="204" rx="8" fill="#fafaf9" stroke="#dedcd8" stroke-width="1.5"/>
+      <text x="358" y="45" text-anchor="middle" font-size="12" font-weight="700" fill="#262a2f">工作負載記憶體</text>
+      <text x="358" y="62" text-anchor="middle" font-size="11" fill="#6b7078">短暫存在，用畢清除</text>
+      <rect x="274" y="82" width="168" height="48" rx="6" fill="#eef4f1" stroke="#4d7d68" stroke-width="1.2"/>
+      <text x="358" y="103" text-anchor="middle" font-size="12" font-weight="700" fill="#4d7d68">明文 DEK (AES-256)</text>
+      <text x="358" y="120" text-anchor="middle" font-size="11" fill="#6b7078">本機高速加解密</text>
+      <rect x="274" y="150" width="168" height="58" rx="6" fill="#ffffff" stroke="#dedcd8" stroke-width="1.2"/>
+      <text x="358" y="174" text-anchor="middle" font-size="12" font-weight="700" fill="#262a2f">Secret 明文</text>
+      <text x="358" y="193" text-anchor="middle" font-size="11" fill="#6b7078">只在連線建立時使用</text>
+
+      <!-- Right box: Secret Store Envelope -->
+      <rect x="508" y="22" width="194" height="204" rx="8" fill="#ffffff" stroke="#dedcd8" stroke-width="1.5"/>
+      <text x="605" y="45" text-anchor="middle" font-size="12" font-weight="700" fill="#262a2f">Secrets Store 信封</text>
+      <text x="605" y="62" text-anchor="middle" font-size="11" fill="#6b7078">落盤靜態儲存</text>
+      <rect x="524" y="82" width="162" height="42" rx="6" fill="#eef2f7" stroke="#cdd9e6" stroke-width="1.2"/>
+      <text x="605" y="107" text-anchor="middle" font-size="11.5" font-weight="700" fill="#3f6188">Encrypted DEK</text>
+      <rect x="524" y="132" width="162" height="42" rx="6" fill="#f6f5f3" stroke="#dedcd8" stroke-width="1.2"/>
+      <text x="605" y="157" text-anchor="middle" font-size="11.5" font-weight="700" fill="#262a2f">Ciphertext + GCM Tag</text>
+      <rect x="524" y="182" width="162" height="30" rx="6" fill="#f6f0e7" stroke="#a3743e" stroke-width="1"/>
+      <text x="605" y="201" text-anchor="middle" font-size="11" fill="#a3743e">Version: AWSCURRENT</text>
+
+      <!-- Arrows -->
+      <line x1="208" y1="106" x2="254" y2="106" stroke="#3f6188" stroke-width="1.5" marker-end="url(#s2s-arr-acc)"/>
+      <text x="231" y="98" text-anchor="middle" font-size="11" fill="#3f6188">Decrypt</text>
+      <line x1="460" y1="106" x2="506" y2="106" stroke="#6b7078" stroke-width="1.5" marker-start="url(#s2s-arr)"/>
+      <text x="483" y="98" text-anchor="middle" font-size="11" fill="#6b7078">讀信封</text>
+      <line x1="358" y1="130" x2="358" y2="148" stroke="#4d7d68" stroke-width="1.5" marker-end="url(#s2s-arr)"/>
+    </svg>
+  </div>
+  <p class="cap">信封加密讓 KMS 只處理極小的 DEK：即使儲存層外洩，缺少 KEK 的 IAM 權限與正確 EncryptionContext 也無法還原任何機密；同時工作負載可搭配有時間與次數上限的 Data Key Caching 降低 KMS 配額壓力。</p>
+
+  <h3>2. 主流 Secrets 管理服務與短效動態憑證</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>方案</th>
+          <th>核心強項</th>
+          <th>版本與輪替模型</th>
+          <th>典型適用場景</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>AWS Secrets Manager</strong></td>
+          <td>與 RDS / Redshift / KMS 深度整合</td>
+          <td class="hl">標籤指標（<code>AWSCURRENT</code> / <code>AWSPENDING</code> / <code>AWSPREVIOUS</code>）＋ Lambda 自動輪替</td>
+          <td>AWS 原生架構的 DB 密碼、第三方 API Key 定期輪替</td>
+        </tr>
+        <tr>
+          <td><strong>GCP Secret Manager</strong></td>
+          <td>不可變版本控管、全球多區複製</td>
+          <td class="hl">不可變版本號（<code>v1</code>, <code>v2</code>, <code>latest</code>）＋ Pub/Sub 輪替通知事件</td>
+          <td>需要嚴格 pin 版本號、確保部署可重現的 GCP 服務</td>
+        </tr>
+        <tr>
+          <td><strong>動態短效憑證</strong><br>（RDS IAM Auth / Vault Dynamic Secrets）</td>
+          <td class="hl">完全沒有長期靜態密碼可偷</td>
+          <td>每次連線現簽 15 分鐘 Token 或動態建立有時限的 DB 帳號，過期自動回收</td>
+          <td>高安全等級資料庫、多服務隔離存取與短期維運除錯</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">能用動態短效憑證（例如 RDS IAM Auth 或 Cloud SQL IAM Auth）就不要存靜態密碼；存下來的靜態機密則必須納入集中版本管理與自動輪替。</p>
+
+  <h3>3. 無停機輪替（Zero-Downtime Rotation）：為什麼單版本覆蓋必釀災</h3>
+  <p>許多團隊第一次做自動輪替，是直接把資料庫密碼改成新密碼、再覆寫 Secrets Manager。結果是<strong>線上正在跑的數百個容器還在用快取的舊密碼開新連線，瞬間全部報 <code>Access Denied</code></strong>。標準解是<strong>雙版本並存（Dual-Secret / Alternating Users）</strong>四階段輪替：</p>
+
+  <div class="s2s-rot-lane">
+    <div class="lh">階段</div><div class="lh">輪替器（Lambda / Job）</div><div class="lh">Secrets Manager</div><div class="lh">資料庫 / 下游</div><div class="lh">線上應用 Pod</div>
+    <div class="lt">t1</div>
+    <div class="lc act">產生新密碼（v2）</div>
+    <div class="lc">寫入 <code>AWSPENDING</code>（v2）</div>
+    <div class="lc">仍只認 v1（<code>AWSCURRENT</code>）</div>
+    <div class="lc">正常使用 v1</div>
+    <div class="lt">t2</div>
+    <div class="lc act">寫入下游並驗證連線</div>
+    <div class="lc">v1=CURRENT，v2=PENDING</div>
+    <div class="lc warn"><strong>同時接受 v1 與 v2</strong>（雙帳號／雙密鑰）</div>
+    <div class="lc">平滑無感，v1 持續有效</div>
+    <div class="lt">t3</div>
+    <div class="lc ok">檢核通過，切換標籤</div>
+    <div class="lc ok">v2→<code>CURRENT</code>，v1→<code>PREVIOUS</code></div>
+    <div class="lc warn">寬限窗內仍維持接受 v1</div>
+    <div class="lc act">快取過期或遇驗證錯誤，主動重拉 v2</div>
+    <div class="lt">t4</div>
+    <div class="lc">寬限期滿，停用舊憑證</div>
+    <div class="lc">保留稽核版本紀錄</div>
+    <div class="lc ok">撤銷 v1，只認 v2</div>
+    <div class="lc ok">全量切至 v2，零 500 切換完成</div>
+  </div>
+  <p class="cap">關鍵在 t2 到 t3 的「雙憑證重疊寬限窗」：下游在切換後一段時間內同時接受新舊兩把金鑰，並由應用端在快取 TTL 到期或收到認證失敗時自動重抓新版，才能真正零停機。</p>
+
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">陷阱</span>把 Secret 寫進靜態環境變數，或每次請求直打 Secrets Manager</div>
+    <p>兩個極端都會出事：若只在容器啟動時透過 K8s <code>envFrom</code> 把 Secret 注入環境變數，輪替發生時線上行程永遠讀不到新密碼，被迫重啟全體 Pod；反過來若完全不做快取、每個 HTTP 請求都呼叫 Secrets Manager，不僅增加數十毫秒延遲，更會在流量尖峰或全叢集擴容時打爆 API 配額造成級聯故障。正確模式是<strong>SDK 本機記憶體快取（搭配 TTL）＋ 遇到認證錯誤（401 / DB Auth Fail）立即強制刷新重試一次</strong>。</p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>無法消滅的靜態機密交給 Secrets Manager 搭配 KMS 信封加密（KEK 駐 HSM、DEK 加密資料、EncryptionContext 防置換），並靠雙版本重疊寬限窗＋應用端快取失效重拉達成零停機自動輪替。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s5">
+  <div class="sec-head">
+    <span class="sec-num">05</span>
+    <h2>服務間授權與爆炸半徑設計</h2>
+  </div>
+  <p class="sec-sub">身分認證只回答「你是誰」；用三層授權防線與爆炸半徑公式，決定單一服務淪陷時最多只能傷到哪裡。</p>
+    <p>拿到了短效的 Workload Identity 憑證，只代表系統確認了<strong>Authentication（你是 <code>checkout-service</code>）</strong>；但如果沒有嚴謹的<strong>Authorization（誰可以呼叫誰、能對哪些資料做什麼動作）</strong>，只要任何一個邊緣服務出現遠端程式碼執行漏洞，攻擊者依然能順著內網橫向移動，搬走整個資料庫。</p>
+
+  <h3>三層服務間授權防線（Defense in Depth）</h3>
+  <p>成熟的微服務架構不會把「誰可以呼叫誰」只押在單一層，而是拆成三道互相兜底的防線：</p>
+  <ol>
+    <li><strong>雲端資源與 IAM 策略層（Control-Plane AuthZ）</strong>：嚴格奉行<strong>一服務一身分</strong>（One Service, One Role / SA），並從三個維度收窄權限：精準的 <code>Action</code>（禁用 <code>s3:*</code>、<code>kms:*</code>）、限定前綴的 <code>Resource</code>（例如只給 <code>arn:aws:s3:::orders-prod/checkout/*</code>），以及 <code>Condition</code>（限定 <code>aws:SourceVpc</code>、<code>kms:EncryptionContext</code> 或 ABAC 的 <code>aws:PrincipalTag</code>）。跨帳號委派時必須檢查 <code>aws:SourceAccount</code> / <code>aws:SourceArn</code> 防止 Confused Deputy 攻擊。</li>
+    <li><strong>網路與 Service Mesh 層（L4 / L7 AuthZ）</strong>：在 Kubernetes 中先以 <code>NetworkPolicy</code> 鎖住 L3/L4 拓樸（<code>checkout</code> Pod 只能連 <code>payment</code> 的 8443 埠，不能直連 <code>ledger-db</code>），再於 L7 透過 Mesh 的 <code>AuthorizationPolicy</code> 驗證 mTLS 憑證中的 SPIFFE ID，精確放行 <code>POST /v1/charges</code> 而拒絕 <code>DELETE</code> 或管理端點。如「TLS 與 HTTPS 基礎篇」所述，mTLS 憑證只解決認證，L7 授權規則仍必須明確宣告為 deny-by-default 白名單。</li>
+    <li><strong>應用層上下文與委派授權（Application-Layer AuthZ）</strong>：服務間呼叫必須嚴格區分「系統背景批次（純服務身分，對應「OAuth 2.0 與 OIDC 篇」的 Client Credentials 場景）」與「代表某位終端使用者（Delegated User Context）」。當 <code>api-gateway</code> 幫使用者 A 呼叫 <code>order-service</code> 再轉呼 <code>billing-service</code> 時，必須沿路傳遞已簽章的使用者上下文或做 <strong>Scope Attenuation（權限遞減交換）</strong>，避免下游看到呼叫者是可信微服務就跳過資源擁有權檢查——這與「Agent Tool Gateway 安全篇」防範越權代理的原則完全一致。</li>
+  </ol>
+
+  <h3>爆炸半徑（Blast Radius）的量化拆解</h3>
+  <p>在系統設計評審與安全演練時，與其籠統地說「更安全」，不如把單次憑證外洩的最大預期傷害拆成三個可獨立壓縮的工程維度：</p>
+
+  <div class="formula">Blast Radius = Exposure Window &times; Reachable Scope &times; Action Privilege</div>
+
+  <p>公式中的三個因子各自對應一組具體設計手段：縮短 <var>Exposure Window</var> 靠分鐘級短效憑證、自動輪替與即時會話吊銷；縮小 <var>Reachable Scope</var> 靠一服務一身分、NetworkPolicy 隔離與 Resource 條件白名單；壓低 <var>Action Privilege</var> 則靠讀寫分離身分、高危操作拆分獨立 Role，以及禁止萬用字元權限。只要其中任一項未收緊（例如用了 15 分鐘短效 Token，卻綁在一張 <code>AdministratorAccess</code> Role 上），爆炸半徑依然不可控。</p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>真實外洩情境</th>
+          <th>靜態長期金鑰的後果</th>
+          <th>Workload Identity ＋ 授權防線如何壓縮爆炸半徑</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>誤把設定檔推進 Git 倉庫</strong></td>
+          <td>掃描器數分鐘內撿走金鑰，暴露至人工察覺並全線更換為止</td>
+          <td class="hl">倉庫裡根本不存在雲端金鑰，外洩面直接歸零</td>
+        </tr>
+        <tr>
+          <td><strong>應用存在 SSRF 漏洞</strong></td>
+          <td>若開 IMDSv1 或讀環境變數檔，整台主機權限被一次打包</td>
+          <td class="hl">IMDSv2 強制 <code>PUT</code> 標頭＋<code>HopLimit=1</code>，SSRF 無法換發憑證</td>
+        </tr>
+        <tr>
+          <td><strong>容器 RCE 讀走執行期憑證</strong></td>
+          <td>長期金鑰被帶出容器外，攻擊者可從任意公網持續提權與撈資料</td>
+          <td class="hl">Token 剩餘 TTL 僅數十分鐘，且 <code>aws:SourceVpc</code> 條件限制離網即失效</td>
+        </tr>
+        <tr>
+          <td><strong>單一微服務遭攻陷橫向移動</strong></td>
+          <td>共用高權限 DB 帳號與寬鬆內網，一次打穿全部下游資料表</td>
+          <td class="hl">NetworkPolicy ＋ L7 SPIFFE 白名單 ＋ 獨立最小權限 Role 關死在單一服務</td>
+        </tr>
+        <tr>
+          <td><strong>懷疑外洩需緊急吊銷憑證</strong></td>
+          <td>多服務共用同一把金鑰，立即吊銷等同親手打掛線上服務</td>
+          <td class="hl">對單一 Role 加 Deny 條件（按簽發時間 <code>aws:TokenIssueTime</code> 切斷舊會話）或走雙版本快速切換，不波及鄰居</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">止血速度與爆炸半徑一體兩面：獨立身分加上短效憑證，讓事故回應從「不敢撤銷共用金鑰」變成「精準切斷單一工作負載的舊會話」。</p>
+
+  <div class="oneliner">
+    <b>一句話答法</b>服務間安全靠「短效身分（壓縮時間窗）＋ 最小權限與三層授權（壓縮可觸及範圍與動作權限）」共同收窄爆炸半徑，並確保一服務一身分讓緊急止血不必波及無辜服務。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s6">
+  <div class="sec-head">
+    <span class="sec-num">06</span>
+    <h2>互動並排實驗室：靜態金鑰 vs 短效 Workload Identity</h2>
+  </div>
+  <p class="sec-sub">同一場外洩事故同時餵給兩種架構，即時比較暴露時間窗、可觸及下游範圍、緊急撤換代價與 STS 換發負擔。</p>
+    <p>把同一場憑證外洩事件，同時輸入「傳統靜態長期金鑰（共用高權限帳號）」與「短效 Workload Identity（最小權限＋IMDSv2／Pod Identity）」兩種架構。你可以調整外洩途徑、輪替週期、短效 TTL、監控偵測速度與下游敏感服務數，即時觀察<strong>暴露時間窗的落差</strong>，以及把 TTL 壓得過短時在 STS 控制面換發頻率上的真實工程折衷。</p>
+
+  <div class="demo" id="demo-blast-compare">
+    <div class="demo-bar">
+      <span class="label">互動 · 爆炸半徑並排實驗室</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;color:var(--text-2)">同一組事故參數，對照靜態長期金鑰與短效 Workload Identity</span>
+    </div>
+    <div class="demo-body">
+      <div class="s2s-ctl-head">
+        <div class="seg" id="cmp-vec-seg" role="group" aria-label="外洩途徑">
+          <button type="button" data-vec="runtime" aria-pressed="true">執行期外洩（RCE / 日誌）</button>
+          <button type="button" data-vec="ssrf" aria-pressed="false">SSRF 打 Metadata</button>
+          <button type="button" data-vec="repo" aria-pressed="false">誤推 Git 倉庫</button>
+        </div>
+        <button type="button" class="btn" id="cmp-reset">重置</button>
+      </div>
+
+      <div class="s2s-ctl-grid">
+        <div class="s2s-field">
+          <div class="s2s-field-top">
+            <label for="cmp-rot-days">左側：靜態金鑰人工輪替週期</label>
+            <span class="s2s-field-val" id="cmp-rot-days-val">90 天</span>
+          </div>
+          <input type="range" id="cmp-rot-days" class="s2s-range" min="7" max="365" step="1" value="90">
+        </div>
+
+        <div class="s2s-field">
+          <div class="s2s-field-top">
+            <label for="cmp-ttl-min">右側：Workload Identity 短效 TTL</label>
+            <span class="s2s-field-val" id="cmp-ttl-min-val">60 分鐘</span>
+          </div>
+          <input type="range" id="cmp-ttl-min" class="s2s-range" min="15" max="360" step="15" value="60">
+        </div>
+
+        <div class="s2s-field">
+          <div class="s2s-field-top">
+            <label for="cmp-detect-hr">監控發現異常並介入時間（MTTD）</label>
+            <span class="s2s-field-val" id="cmp-detect-hr-val">6 小時</span>
+          </div>
+          <input type="range" id="cmp-detect-hr" class="s2s-range" min="1" max="72" step="1" value="6">
+        </div>
+
+        <div class="s2s-field">
+          <div class="s2s-field-top">
+            <label for="cmp-svcs">系統內敏感下游服務／資料表數</label>
+            <span class="s2s-field-val" id="cmp-svcs-val">8 個</span>
+          </div>
+          <input type="range" id="cmp-svcs" class="s2s-range" min="2" max="12" step="1" value="8">
+        </div>
+      </div>
+
+      <div class="s2s-cmp-grid">
+        <div class="s2s-cmp-card naive">
+          <div class="s2s-cmp-title">
+            <span>靜態長期金鑰（共用帳號）</span>
+            <span class="s2s-pill ns-bad" id="cmp-l-badge">高暴露</span>
+          </div>
+          <div class="s2s-kpi-grid">
+            <div class="s2s-kpi-cell">
+              <div class="s2s-kpi-k">實際暴露時間窗</div>
+              <div class="s2s-kpi-v" id="cmp-l-win">—</div>
+              <div class="s2s-kpi-s" id="cmp-l-win-sub">—</div>
+            </div>
+            <div class="s2s-kpi-cell">
+              <div class="s2s-kpi-k">可觸及敏感下游</div>
+              <div class="s2s-kpi-v" id="cmp-l-svcs">—</div>
+              <div class="s2s-kpi-s" id="cmp-l-svcs-sub">—</div>
+            </div>
+            <div class="s2s-kpi-cell">
+              <div class="s2s-kpi-k">暴露窗內潛在惡意呼叫</div>
+              <div class="s2s-kpi-v" id="cmp-l-calls">—</div>
+              <div class="s2s-kpi-s" id="cmp-l-calls-sub">—</div>
+            </div>
+            <div class="s2s-kpi-cell">
+              <div class="s2s-kpi-k">直接吊銷之誤傷比例</div>
+              <div class="s2s-kpi-v" id="cmp-l-break">—</div>
+              <div class="s2s-kpi-s" id="cmp-l-break-sub">—</div>
+            </div>
+          </div>
+          <div class="s2s-cmp-note" id="cmp-l-note">—</div>
+        </div>
+
+        <div class="s2s-cmp-card modern">
+          <div class="s2s-cmp-title">
+            <span>短效 Workload Identity（最小權限）</span>
+            <span class="s2s-pill ns-ok" id="cmp-r-badge">受控</span>
+          </div>
+          <div class="s2s-kpi-grid">
+            <div class="s2s-kpi-cell">
+              <div class="s2s-kpi-k">實際暴露時間窗</div>
+              <div class="s2s-kpi-v" id="cmp-r-win">—</div>
+              <div class="s2s-kpi-s" id="cmp-r-win-sub">—</div>
+            </div>
+            <div class="s2s-kpi-cell">
+              <div class="s2s-kpi-k">可觸及敏感下游</div>
+              <div class="s2s-kpi-v" id="cmp-r-svcs">—</div>
+              <div class="s2s-kpi-s" id="cmp-r-svcs-sub">—</div>
+            </div>
+            <div class="s2s-kpi-cell">
+              <div class="s2s-kpi-k">暴露窗內潛在惡意呼叫</div>
+              <div class="s2s-kpi-v" id="cmp-r-calls">—</div>
+              <div class="s2s-kpi-s" id="cmp-r-calls-sub">—</div>
+            </div>
+            <div class="s2s-kpi-cell">
+              <div class="s2s-kpi-k">STS 換發負載（200 Pods）</div>
+              <div class="s2s-kpi-v" id="cmp-r-sts">—</div>
+              <div class="s2s-kpi-s" id="cmp-r-sts-sub">—</div>
+            </div>
+          </div>
+          <div class="s2s-cmp-note" id="cmp-r-note">—</div>
+        </div>
+      </div>
+
+      <div class="s2s-delta-panel">
+        <div class="s2s-delta-head">
+          <span>暴露時間軸並排視覺化（對數刻度，方便同框對照分鐘級與小時級差異）</span>
+          <span class="s2s-delta-stat"><span id="cmp-delta-win">—</span> ｜ <span id="cmp-delta-blast">—</span></span>
+        </div>
+        <svg id="cmp-svg" role="img" viewBox="0 0 680 112" style="width:100%;height:auto;font-family:var(--mono)" xmlns="http://www.w3.org/2000/svg">
+          <title>靜態長期金鑰與短效 Workload Identity 外洩暴露時間軸對照</title>
+          <rect x="0" y="0" width="680" height="112" rx="6" fill="#ffffff" stroke="#ecebe8" stroke-width="1"/>
+          <text x="14" y="34" font-size="11.5" fill="#6b7078">靜態金鑰</text>
+          <rect x="96" y="18" width="554" height="22" rx="4" fill="#fafaf9" stroke="#ecebe8" stroke-width="1"/>
+          <rect id="cmp-svg-l-rect" x="96" y="18" width="220" height="22" rx="4" fill="#f6ecea" stroke="#a8554f" stroke-width="1.2"/>
+          <text id="cmp-svg-l-txt" x="104" y="33" font-size="11" font-weight="700" fill="#a8554f">—</text>
+
+          <text x="14" y="72" font-size="11.5" fill="#6b7078">短效身分</text>
+          <rect x="96" y="56" width="554" height="22" rx="4" fill="#fafaf9" stroke="#ecebe8" stroke-width="1"/>
+          <rect id="cmp-svg-r-rect" x="96" y="56" width="60" height="22" rx="4" fill="#eef4f1" stroke="#4d7d68" stroke-width="1.2"/>
+          <text id="cmp-svg-r-txt" x="104" y="71" font-size="11" font-weight="700" fill="#4d7d68">—</text>
+
+          <line id="cmp-svg-det-line" x1="280" y1="10" x2="280" y2="88" stroke="#3f6188" stroke-width="1.5" stroke-dasharray="4 3"/>
+          <text id="cmp-svg-det-txt" x="284" y="103" font-size="11" fill="#3f6188">MTTD 介入線</text>
+        </svg>
+      </div>
+
+      <div class="status-line" id="cmp-status">載入中…</div>
+      <div class="legend">
+        <span><i class="dot ns-bad"></i>靜態長期金鑰暴露 / 橫向失控風險</span>
+        <span><i class="dot ns-ok"></i>短效身分自動過期或外洩途徑被阻斷</span>
+        <span><i class="dot ns-wait"></i>MTTD 人工監控介入時間點</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>把 TTL 縮到 15–60 分鐘能讓執行期外洩在監控發現前就自動失效，並消滅 Repo 與 SSRF 兩大靜態外洩面；代價是 STS 換發請求量隨 Pod 數與短 TTL 線性上升，必須搭配本機快取與預先續期（例如 80% TTL 提早刷新）避開控制面限流。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s7">
+  <div class="sec-head">
+    <span class="sec-num">07</span>
+    <h2>架構選型決策矩陣與落地陷阱</h2>
+  </div>
+  <p class="sec-sub">依部署平台、信任域與合規要求挑選身分與機密方案，避開線上最常釀成事故的四個反模式。</p>
+    <p>實務落地時沒有單一銀彈：部署平台、是否跨信任域、以及合規審計要求決定了你該選哪一套身分與機密組合。下表依場景整理出可直接照搬的架構決策矩陣。</p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>部署平台與信任域</th>
+          <th>建議 Workload Identity</th>
+          <th>Secrets / 憑證管理</th>
+          <th>授權與合規補強</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>單雲 AWS（ECS / EKS）</strong></td>
+          <td class="hl">ECS Task Role；EKS 優先用 Pod Identity（舊叢集用 IRSA）</td>
+          <td>RDS 優先 IAM Auth；外部 Key 放 AWS Secrets Manager ＋ KMS CMEK</td>
+          <td>鎖節點 IMDSv2 <code>HopLimit=1</code>；Session Tags 做 ABAC 隔離</td>
+        </tr>
+        <tr>
+          <td><strong>單雲 GCP（GKE / Cloud Run）</strong></td>
+          <td class="hl">Workload Identity Federation for GKE（直接授權 KSA）；Cloud Run 綁專屬 SA</td>
+          <td>GCP Secret Manager 鎖定版本號 ＋ Cloud KMS CMEK</td>
+          <td>搭配 Pub/Sub 輪替通知；VPC Service Controls 封鎖資料外帶</td>
+        </tr>
+        <tr>
+          <td><strong>跨雲 / 地端混合叢集</strong></td>
+          <td class="hl">SPIFFE / SPIRE 簽發 X.509 SVID ＋ OIDC Federation 換發雲端 STS</td>
+          <td>HashiCorp Vault（Dynamic Secrets）或跨雲 KMS 聯邦</td>
+          <td>以統一的 SPIFFE ID 作為 Mesh 與雲端邊界的共用主體</td>
+        </tr>
+        <tr>
+          <td><strong>外部 CI/CD（GitHub / GitLab）</strong></td>
+          <td class="hl">CI OIDC Provider ＋ IAM Trust Policy 鎖定 <code>repo</code> 與 <code>ref:main</code></td>
+          <td>零長期部署金鑰；僅於部署期換發 15 分鐘短效 Role</td>
+          <td>區分 PR 預覽 Role（唯讀）與正式發佈 Role（受分支保護條件限制）</td>
+        </tr>
+        <tr>
+          <td><strong>金融 / 高合規審計（PCI / SOC2）</strong></td>
+          <td class="hl">短效身分（TTL ≤ 60m）＋ mTLS 雙向連線綁定</td>
+          <td>客戶自管金鑰（CMEK / HSM）＋ 強制 EncryptionContext ＋ 雙版本自動輪替</td>
+          <td>強制 VPC Endpoint 存取 KMS/STS，所有解密事件進不可竄改審計日誌</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">決策口訣：先問「能不能徹底不要靜態金鑰（Workload Identity / Dynamic Secrets）」，做不到才放進 Secrets Manager 並強制信封加密與雙版本輪替。</p>
+
+  <h3>線上最常釀成事故的四個落地陷阱</h3>
+  <div class="trap">
+    <span class="tn">陷阱 01</span>
+    <div><strong>把 Secrets Manager 當成即時 KV 每次請求直查</strong>：沒做本機記憶體快取，遇到大促流量或全叢集重啟時瞬間撞上 API Rate Limit 或 KMS <code>Decrypt</code> 配額，引發級聯逾時。解法是在 SDK 層做 TTL 快取＋遇認證失敗才主動失效重拉。</div>
+  </div>
+  <div class="trap">
+    <span class="tn">陷阱 02</span>
+    <div><strong>開了 IRSA / Pod Identity 卻漏關節點 IMDSv1 或維持 <code>HopLimit=2</code></strong>：攻擊者只要透過 SSRF 或容器內執行指令打 <code>169.254.169.254</code>，立刻跳出 Pod 權限邊界接管整台 Worker Node Role。</div>
+  </div>
+  <div class="trap">
+    <span class="tn">陷阱 03</span>
+    <div><strong>自動輪替只改 Secrets Manager，應用端卻用靜態 Env Var 啟動注入</strong>：Pod 必須全體滾動重啟才吃得到新密碼，而且單版本直接覆蓋會讓還沒重啟的舊 Pod 瞬間爆出大面積 500 錯誤。</div>
+  </div>
+  <div class="trap">
+    <span class="tn">陷阱 04</span>
+    <div><strong>所有服務共用一把「萬能 Role」或共享資料庫帳號</strong>：就算導入了短效憑證，只要任一低敏感服務被攻陷，攻擊者仍能橫向存取核心帳務資料；事故後 CloudTrail 與 DB 稽核也無從區分肇事來源。</div>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>架構選型的優先序是「原生 Workload Identity → 動態短效憑證 → Secrets Manager＋雙版本輪替」，落地必查四件事：本機快取、IMDSv2 封鎖、熱重載雙版本、以及一服務一身分。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s8">
+  <div class="sec-head">
+    <span class="sec-num">08</span>
+    <h2>面試高頻考題與一句話總結</h2>
+  </div>
+  <p class="sec-sub">五道直擊系統設計深水區的追問，把無金鑰架構、信封加密與零停機輪替講到到位。</p>
+    <details class="faq" open>
+    <summary><span class="q">Q1</span><span>已經導入 Service Mesh 的 mTLS，為什麼還需要雲端 Workload Identity（如 IRSA / GKE WIF）？</span><span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>兩者解決的是不同信任域的問題。Service Mesh 的 mTLS（如「TLS 與 HTTPS 基礎篇」所述）靠私有 CA 與 SPIFFE ID 解決<strong>叢集內部服務對服務</strong>的傳輸加密與雙向認證；但當 Pod 需要存取<strong>雲端託管資源</strong>（S3、DynamoDB、KMS、Cloud SQL、Pub/Sub）時，雲端 API 看的是雲端 IAM 臨時憑證，而不是叢集私有 CA 的 mTLS 憑證。</p>
+      <p>因此實務上兩者是互補的：內部微服務互打靠 Mesh mTLS ＋ L7 <code>AuthorizationPolicy</code>，存取雲端資源與 Secrets Manager 則靠 EKS Pod Identity / IRSA / GKE WIF 換發短效 IAM 憑證。</p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary><span class="q">Q2</span><span>什麼是 Secret Zero 問題？為什麼把解密密鑰放在環境變數或 Kubernetes Secret 不算解決？</span><span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>Secret Zero 指的是「工作負載啟動時需要第一把憑證，才能去向保險庫（Secrets Manager / Vault）領取其他機密」的雞生蛋問題。如果你把那把用來登入保險庫的靜態金鑰放進環境變數或靜態設定檔，它本質上仍是長期金鑰，只是換了地方存放，一樣面臨外洩、難輪替與共用問題。</p>
+      <p>真正的解法是把第一道信任移交給<strong>底層運算平台</strong>（Hypervisor 的 IMDSv2、Kubernetes API Server 簽發的 Projected OIDC JWT、或 TPM / 平台證明機制），讓工作負載在啟動當下自動獲得一份短效、不可偽造的平台身分斷言，再拿去換取雲端臨時憑證。</p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary><span class="q">Q3</span><span>要設計一個「零停機」的資料庫密碼自動輪替流程，會遇到什麼競態問題？該怎麼解？</span><span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>最大的競態問題是「儲存層已經換新密碼、但數百個線上 Pod 的記憶體快取與連線池仍握著舊密碼」。如果在資料庫端直接覆寫原帳號密碼，所有正在擴容或新建連線的 Pod 會立刻大面積失敗。</p>
+      <p>標準解法是<strong>雙使用者／雙版本重疊輪替</strong>（如第 4 節的 Swimlane）：輪替器先建立或更新備用帳號密碼寫入 <code>AWSPENDING</code>，驗證可連上後才切換 <code>AWSCURRENT</code> 標籤，並在寬限期內讓資料庫同時接受新舊兩組憑證；應用端在快取 TTL 到期或收到認證失敗時自動重抓新版憑證重連，等所有舊連線自然排空後再停用舊版本。</p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary><span class="q">Q4</span><span>為什麼 KMS 要用 Envelope Encryption（信封加密）？Encryption Context 有什麼用？</span><span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>KMS 的 HSM API 有資料大小上限且具網路往返與配額限制，不適合直接加密大量或高頻讀取的資料。信封加密讓 KEK 永不離開 HSM，只負責加密／解密很小的對稱資料金鑰 DEK，真正的大宗加解密由應用端拿明文 DEK 在本機完成後立刻抹除。</p>
+      <p><code>EncryptionContext</code> 是寫入 AEAD 認證標籤的額外驗證資料（AAD），例如 <code>env=prod, service=checkout</code>。它有兩個關鍵作用：第一，就算攻擊者把生產環境密文搬到測試環境或另一個服務去呼叫解密，只要 Context 對不上就會失敗；第二，它會完整寫入審計日誌，讓安全團隊看得出每一次解密是哪個服務在什麼脈絡下發起的。</p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary><span class="q">Q5</span><span>假設某個擁有 EKS Pod Identity 的容器被攻陷（RCE），攻擊者偷走了短效 STS Token，系統該如何止血與壓低損失？</span><span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>第一時間要做的不是去重啟所有服務，而是<strong>精準切斷該 Role 的既有會話</strong>：在該服務專屬 IAM Role 掛上一條顯式 Deny 策略，條件設為 <code>aws:TokenIssueTime &lt; 當前時間</code>，所有早於此時間點簽發的短效 Token 立即失效（即使還沒到 TTL），同時只影響這個單一服務的 Role。</p>
+      <p>事前的架構防線則決定了止血前的最大損失：透過 <code>aws:SourceVpc</code> 條件讓被帶出 VPC 外的 Token 當場無效、透過最小權限把可觸及資源鎖死在該服務自己的 prefix 與資料庫帳號、並把 TTL 控制在 15–60 分鐘內讓未察覺的外洩也能快速自癒。</p>
+    </div>
+  </details>
+
+  <div class="oneliner">
+    <b>全篇總結</b>服務間安全的黃金準則是「零長期金鑰（平台背書換發短效身分）＋ 信封加密與雙版本輪替（管好剩餘機密）＋ 一服務一身分與三層授權（把爆炸半徑關進籠子）」。
+  </div>
+</section>
+
+        <footer class="article-foot" aria-label="閱讀進度與導覽">
+          <div class="article-foot-left">
+            <button class="read-toggle read-toggle-lg" type="button" data-read-toggle aria-pressed="false">
+              <span class="read-dot" aria-hidden="true"></span>
+              <span class="read-label">標記為已讀</span>
+            </button>
+            <span class="article-foot-hint" data-read-hint>讀完本篇後可標記為已讀；進度只存在這個瀏覽器，首頁學習地圖會依此顯示。</span>
+          </div>
+          <a class="article-foot-back" href="../index.html">← 返回系統設計知識地圖</a>
+        </footer>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    "use strict";
+    document.addEventListener("DOMContentLoaded", function () {
+      /* ===== TOC scrollspy, mobile accordion & desktop collapse ===== */
+      (function () {
+        var links = Array.prototype.slice.call(document.querySelectorAll(".toc-nav a"));
+        var map = {};
+        links.forEach(function (a) {
+          var href = a.getAttribute("href");
+          if (href && href.startsWith("#")) {
+            map[href.slice(1)] = a;
+          }
+        });
+        var secs = links.map(function (a) {
+          var href = a.getAttribute("href");
+          return href && href.startsWith("#") ? document.getElementById(href.slice(1)) : null;
+        }).filter(Boolean);
+
+        if (secs.length > 0 && typeof IntersectionObserver !== "undefined") {
+          var obs = new IntersectionObserver(function (entries) {
+            entries.forEach(function (e) {
+              if (e.isIntersecting) {
+                links.forEach(function (l) { l.classList.remove("active"); });
+                var act = map[e.target.id];
+                if (act) act.classList.add("active");
+              }
+            });
+          }, { rootMargin: "-20% 0px -70% 0px", threshold: 0 });
+          secs.forEach(function (s) { obs.observe(s); });
+        }
+
+        /* mobile：目錄 accordion（≤920px） */
+        var toggle = document.querySelector(".toc-toggle");
+        var nav = document.querySelector(".toc-nav");
+        if (toggle && nav) {
+          toggle.addEventListener("click", function () {
+            var open = nav.classList.toggle("open");
+            toggle.setAttribute("aria-expanded", open ? "true" : "false");
+          });
+          nav.addEventListener("click", function (e) {
+            if (e.target.closest("a") && window.innerWidth <= 920) {
+              nav.classList.remove("open");
+              toggle.setAttribute("aria-expanded", "false");
+            }
+          });
+        }
+
+        /* desktop：收合側欄（預設展開；不持久化） */
+        var collapseBtn = document.querySelector(".toc-collapse");
+        var reopenBtn = document.querySelector(".toc-reopen");
+        function setTocCollapsed(collapsed) {
+          document.body.classList.toggle("toc-collapsed", collapsed);
+          if (collapseBtn) collapseBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+          if (reopenBtn) reopenBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+          if (collapsed && reopenBtn) reopenBtn.focus();
+          else if (!collapsed && collapseBtn) collapseBtn.focus();
+        }
+        if (collapseBtn) {
+          collapseBtn.addEventListener("click", function () { setTocCollapsed(true); });
+        }
+        if (reopenBtn) {
+          reopenBtn.addEventListener("click", function () { setTocCollapsed(false); });
+        }
+
+        /* ===== 已讀狀態追蹤（localStorage + file:// fallback） =====
+           儲存格式（key、envelope、window.name 前綴）與 templates/home-learning-map.js 的同名函式共用，改動須兩邊同步。 */
+        var STORAGE_KEY = "sded.read.v1";
+        var WIN_PREFIX = "sded.read.v1:";
+        var topicId = document.body.getAttribute("data-topic-id") || "";
+        var readBtns = Array.prototype.slice.call(document.querySelectorAll("[data-read-toggle]"));
+        var readHint = document.querySelector("[data-read-hint]");
+
+        function parseEnvelope(raw) {
+          if (!raw || typeof raw !== "string") return null;
+          try {
+            var parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+            if (parsed.v === 1 && parsed.items && typeof parsed.items === "object" && !Array.isArray(parsed.items)) {
+              return { updatedAt: Number(parsed.updatedAt) || 0, items: parsed.items };
+            }
+            return { updatedAt: 1, items: parsed };
+          } catch (e) {
+            return null;
+          }
+        }
+
+        function loadReadMap() {
+          var fromLs = null;
+          var fromWin = null;
+          try { fromLs = parseEnvelope(window.localStorage.getItem(STORAGE_KEY)); } catch (e) {}
+          if (window.location.protocol === "file:") {
+            try {
+              if (typeof window.name === "string" && window.name.indexOf(WIN_PREFIX) === 0) {
+                fromWin = parseEnvelope(window.name.slice(WIN_PREFIX.length));
+              }
+            } catch (e) {}
+          }
+          var chosen = fromLs;
+          if (fromWin && (!chosen || fromWin.updatedAt > chosen.updatedAt)) {
+            chosen = fromWin;
+            try {
+              window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ v: 1, updatedAt: chosen.updatedAt, items: chosen.items }));
+            } catch (e) {}
+          } else if (chosen && window.location.protocol === "file:") {
+            try {
+              window.name = WIN_PREFIX + JSON.stringify({ v: 1, updatedAt: chosen.updatedAt, items: chosen.items });
+            } catch (e) {}
+          }
+          return chosen && chosen.items ? Object.assign({}, chosen.items) : {};
+        }
+
+        function saveReadMap(items) {
+          var env = JSON.stringify({ v: 1, updatedAt: Date.now(), items: items });
+          try { window.localStorage.setItem(STORAGE_KEY, env); } catch (e) {}
+          if (window.location.protocol === "file:") {
+            try { window.name = WIN_PREFIX + env; } catch (e) {}
+          }
+        }
+
+        function todayLocal() {
+          var d = new Date();
+          return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+        }
+
+        function syncReadUi() {
+          if (!topicId || !readBtns.length) return;
+          var map = loadReadMap();
+          var val = map[topicId];
+          var isRead = Boolean(val);
+          var dateStr = typeof val === "string" && /^\d{4}-\d{2}-\d{2}$/.test(val) ? val : "";
+          readBtns.forEach(function (btn) {
+            btn.setAttribute("aria-pressed", isRead ? "true" : "false");
+            var label = btn.querySelector(".read-label");
+            if (label) {
+              label.textContent = isRead ? "✓ 已讀" : "標記為已讀";
+            }
+          });
+          if (readHint) {
+            readHint.textContent = isRead
+              ? ("已標記為已讀" + (dateStr ? "（" + dateStr + "）" : "") + "。進度只存在這個瀏覽器，首頁學習地圖會依此顯示。")
+              : "讀完本篇後可標記為已讀；進度只存在這個瀏覽器，首頁學習地圖會依此顯示。";
+          }
+        }
+
+        function toggleRead() {
+          if (!topicId) return;
+          var map = loadReadMap();
+          if (map[topicId]) {
+            delete map[topicId];
+          } else {
+            map[topicId] = todayLocal();
+          }
+          saveReadMap(map);
+          syncReadUi();
+        }
+
+        readBtns.forEach(function (btn) {
+          btn.addEventListener("click", toggleRead);
+        });
+        window.addEventListener("pageshow", syncReadUi);
+        window.addEventListener("storage", function (e) {
+          if (!e.key || e.key === STORAGE_KEY) syncReadUi();
+        });
+        syncReadUi();
+      })();
+    });
+  </script>
+
+  
+<script>
+(function () {
+  "use strict";
+
+  /* (1) 常數與參數表 */
+    var PLAT_CFG = {
+    "eks-irsa": {
+      label: "EKS IRSA",
+      badge: "Projected OIDC JWT",
+      issuer: "https://oidc.eks.ap-northeast-1.amazonaws.com/id/A1B2C3D4",
+      validSub: "system:serviceaccount:prod:checkout-sa",
+      wrongNsSub: "system:serviceaccount:staging:checkout-sa",
+      wrongSaSub: "system:serviceaccount:prod:debug-shell",
+      validAud: "sts.amazonaws.com",
+      wrongAud: "https://internal-api.corp.local",
+      credPrefix: "ASIA7X9K",
+      maxIssuedMin: 360,
+      baseOps: 3
+    },
+    "eks-pod-id": {
+      label: "EKS Pod Identity",
+      badge: "Pod Identity Agent + Session Tags",
+      issuer: "pods.eks.amazonaws.com (cluster=prod-apne1)",
+      validSub: "ns=prod / sa=checkout-sa / tag:tier=core",
+      wrongNsSub: "ns=staging / sa=checkout-sa / tag:tier=dev",
+      wrongSaSub: "ns=prod / sa=debug-shell / tag:tier=ops",
+      validAud: "pods.eks.amazonaws.com",
+      wrongAud: "https://internal-api.corp.local",
+      credPrefix: "ASIA9P4M",
+      maxIssuedMin: 720,
+      baseOps: 4
+    },
+    "gke-wif": {
+      label: "GKE WIF",
+      badge: "GKE Metadata Server Federation",
+      issuer: "https://container.googleapis.com/v1/projects/pay-prod/locations/asia-east1/clusters/main",
+      validSub: "principal://iam.googleapis.com/projects/1042/locations/global/workloadIdentityPools/pay-prod.svc.id.goog/subject/ns/prod/sa/checkout-sa",
+      wrongNsSub: "principal://iam.googleapis.com/projects/1042/locations/global/workloadIdentityPools/pay-prod.svc.id.goog/subject/ns/staging/sa/checkout-sa",
+      wrongSaSub: "principal://iam.googleapis.com/projects/1042/locations/global/workloadIdentityPools/pay-prod.svc.id.goog/subject/ns/prod/sa/debug-shell",
+      validAud: "//iam.googleapis.com/projects/1042/locations/global/workloadIdentityPools/pay-prod.svc.id.goog",
+      wrongAud: "https://internal-api.corp.local",
+      credPrefix: "ya29.c.b0A",
+      maxIssuedMin: 60,
+      baseOps: 3
+    },
+    "github-oidc": {
+      label: "GitHub OIDC",
+      badge: "CI/CD Federation JWT",
+      issuer: "https://token.actions.githubusercontent.com",
+      validSub: "repo:acme/checkout-svc:ref:refs/heads/main",
+      wrongNsSub: "repo:acme/checkout-svc:ref:refs/heads/feat-dev",
+      wrongSaSub: "repo:acme/playground:ref:refs/heads/main",
+      validAud: "sts.amazonaws.com",
+      wrongAud: "https://github.com/acme",
+      credPrefix: "ASIA4G2C",
+      maxIssuedMin: 120,
+      baseOps: 2
+    }
+  };
+
+  var TOKEN_LIFE_MIN = 60;
+  var ATTACK_CALLS_PER_MIN = 4;
+  var POD_FLEET_SIZE = 200;
+  var LOG_SCALE_MAX_MIN = 6000;
+
+  var DEC_DEFAULTS = {
+    platform: "eks-irsa",
+    saMode: "matched",
+    audValid: "valid",
+    elapsedMin: 12,
+    roleMaxTtlMin: 60,
+    kmsCtxMatch: "match"
+  };
+
+  var CMP_DEFAULTS = {
+    compromiseVec: "runtime",
+    staticRotDays: 90,
+    shortTtlMin: 60,
+    detectHours: 6,
+    downstreamSvcs: 8
+  };
+
+  /* (2) compute* 純函式 */
+    function clampNum(val, lo, hi, fallback) {
+    var n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    if (n < lo) return lo;
+    if (n > hi) return hi;
+    return n;
+  }
+
+  function logPx(minutes, maxPx) {
+    if (minutes <= 0) return 0;
+    var ratio = Math.log(minutes + 1) / Math.log(LOG_SCALE_MAX_MIN + 1);
+    var px = Math.round(ratio * maxPx);
+    if (px < 8) return 8;
+    if (px > maxPx) return maxPx;
+    return px;
+  }
+
+  // @probe fn       computeTokenExchange
+  // @probe baseline {"platform":"eks-irsa","saMode":"matched","audValid":"valid","elapsedMin":12,"roleMaxTtlMin":60,"kmsCtxMatch":"match"}
+  // @probe sweep    {"platform":["eks-irsa","eks-pod-id","gke-wif","github-oidc"],"saMode":["matched","wrong-ns","wrong-sa"],"audValid":["valid","mismatch"],"elapsedMin":[0,75],"roleMaxTtlMin":[15,360],"kmsCtxMatch":["match","tampered"]}
+  function computeTokenExchange(p) {
+    var cfg = PLAT_CFG[p.platform] || PLAT_CFG["eks-irsa"];
+    var saMode = p.saMode || "matched";
+    var audValid = p.audValid || "valid";
+    var elapsed = clampNum(p.elapsedMin, 0, 90, 12);
+    var roleMax = clampNum(p.roleMaxTtlMin, 15, 360, 60);
+    var kmsMatch = p.kmsCtxMatch !== "tampered";
+
+    var subText = cfg.validSub;
+    if (saMode === "wrong-ns") subText = cfg.wrongNsSub;
+    else if (saMode === "wrong-sa") subText = cfg.wrongSaSub;
+
+    var audText = audValid === "valid" ? cfg.validAud : cfg.wrongAud;
+    var tokenRemMin = Math.max(0, TOKEN_LIFE_MIN - elapsed);
+
+    var issPass = true;
+    var subPass = saMode === "matched";
+    var audPass = audValid === "valid";
+    var expPass = tokenRemMin > 0;
+    var stsIssued = issPass && subPass && audPass && expPass;
+    var kmsPass = stsIssued && kmsMatch;
+
+    var passedChecks = (issPass ? 1 : 0) + (subPass ? 1 : 0) + (audPass ? 1 : 0) + (expPass ? 1 : 0) + (kmsPass ? 1 : 0);
+
+    var effectiveTtlMin = 0;
+    var clampedByPlatform = false;
+    var renewalsPerDay = 0;
+    if (stsIssued) {
+      effectiveTtlMin = Math.min(roleMax, cfg.maxIssuedMin);
+      clampedByPlatform = roleMax > cfg.maxIssuedMin;
+      renewalsPerDay = Math.ceil(1440 / Math.max(1, effectiveTtlMin * 0.8));
+    }
+
+    var blockedStage = "none";
+    if (!subPass) blockedStage = "sub-scope";
+    else if (!audPass) blockedStage = "aud-mismatch";
+    else if (!expPass) blockedStage = "token-expired";
+    else if (!kmsMatch) blockedStage = "kms-context";
+
+    var allowedOpsCount = 0;
+    if (stsIssued) {
+      allowedOpsCount = kmsPass ? cfg.baseOps : Math.max(1, cfg.baseOps - 1);
+    }
+
+    var credSample = stsIssued ? (cfg.credPrefix + "... (短效)") : "DENIED";
+
+    return {
+      platformLabel: cfg.label,
+      badgeText: cfg.badge,
+      issuerText: cfg.issuer,
+      subjectText: subText,
+      audienceText: audText,
+      tokenRemainingMin: tokenRemMin,
+      issPass: issPass,
+      subPass: subPass,
+      audPass: audPass,
+      expPass: expPass,
+      kmsPass: kmsPass,
+      stsIssued: stsIssued,
+      secretDecryptAllowed: kmsPass,
+      passedChecks: passedChecks,
+      effectiveTtlMin: effectiveTtlMin,
+      clampedByPlatform: clampedByPlatform,
+      renewalsPerDay: renewalsPerDay,
+      allowedOpsCount: allowedOpsCount,
+      credSample: credSample,
+      blockedStage: blockedStage
+    };
+  }
+
+  // @probe fn       computeBlastComparison
+  // @probe baseline {"compromiseVec":"runtime","staticRotDays":90,"shortTtlMin":60,"detectHours":6,"downstreamSvcs":8}
+  // @probe sweep    {"compromiseVec":["repo","ssrf","runtime"],"staticRotDays":[7,365],"shortTtlMin":[15,360],"detectHours":[1,72],"downstreamSvcs":[2,12]}
+  function computeBlastComparison(p) {
+    var vec = p.compromiseVec || "runtime";
+    var rotDays = clampNum(p.staticRotDays, 7, 365, 90);
+    var ttlMin = clampNum(p.shortTtlMin, 15, 360, 60);
+    var detectHr = clampNum(p.detectHours, 1, 72, 6);
+    var svcs = Math.round(clampNum(p.downstreamSvcs, 2, 12, 8));
+
+    var leftCopySprawl = Math.round((1 + (Math.log(rotDays / 7 + 1) / Math.LN2) * 1.6) * 10) / 10;
+    var vecLagHr = vec === "repo" ? 2.5 : (vec === "ssrf" ? 1.0 : 0.5);
+    var leftRevokeLagHr = Math.round((1.0 + svcs * 0.4 + leftCopySprawl * 0.35 + vecLagHr) * 10) / 10;
+    var leftSilentMaxHr = rotDays * 12;
+    var leftWindowHr = Math.round(Math.min(leftSilentMaxHr, detectHr + leftRevokeLagHr) * 10) / 10;
+    var leftWindowMin = Math.round(leftWindowHr * 60);
+    var leftPivotPaths = (svcs * (svcs - 1)) / 2;
+    var leftCallsAtRisk = Math.round(leftWindowMin * ATTACK_CALLS_PER_MIN * svcs);
+    var leftBreakPct = Math.min(96, Math.round(32 + svcs * 4 + leftCopySprawl * 2.5));
+
+    var rightWindowMin = 0;
+    var rightReachableSvcs = 0;
+    var rightCallsAtRisk = 0;
+    var rightAutoExpired = true;
+    var rightMode = "short-ttl-contained";
+
+    if (vec === "repo") {
+      rightMode = "no-static-secret";
+    } else if (vec === "ssrf") {
+      rightMode = "imdsv2-blocked";
+    } else {
+      var expectedRemMin = Math.round(ttlMin * 0.5);
+      rightWindowMin = Math.min(expectedRemMin, detectHr * 60);
+      rightReachableSvcs = Math.max(1, Math.min(2, Math.ceil(svcs * 0.2)));
+      rightCallsAtRisk = Math.round(rightWindowMin * ATTACK_CALLS_PER_MIN * rightReachableSvcs);
+      rightAutoExpired = expectedRemMin < detectHr * 60;
+      rightMode = rightAutoExpired ? "auto-expired" : "detected-revoked";
+    }
+
+    var rightStsCallsPerDay = Math.round((POD_FLEET_SIZE * 1440) / (ttlMin * 0.8));
+    var rightStsBurstRps = Math.round((POD_FLEET_SIZE / Math.max(5, ttlMin * 0.1)) * 10) / 10;
+
+    var windowReductionPct = leftWindowMin > 0 ? Math.round((1 - rightWindowMin / leftWindowMin) * 1000) / 10 : 0;
+    var blastReductionPct = leftCallsAtRisk > 0 ? Math.round((1 - rightCallsAtRisk / leftCallsAtRisk) * 1000) / 10 : 0;
+
+    var svgLeftPx = logPx(leftWindowMin, 554);
+    var svgRightPx = logPx(rightWindowMin, 554);
+    var svgDetectX = 96 + Math.min(540, logPx(detectHr * 60, 554));
+
+    return {
+      leftCopySprawl: leftCopySprawl,
+      leftRevokeLagHr: leftRevokeLagHr,
+      leftSilentMaxHr: leftSilentMaxHr,
+      leftWindowHr: leftWindowHr,
+      leftWindowMin: leftWindowMin,
+      leftPivotPaths: leftPivotPaths,
+      leftCallsAtRisk: leftCallsAtRisk,
+      leftBreakPct: leftBreakPct,
+      rightWindowMin: rightWindowMin,
+      rightReachableSvcs: rightReachableSvcs,
+      rightCallsAtRisk: rightCallsAtRisk,
+      rightAutoExpired: rightAutoExpired,
+      rightMode: rightMode,
+      rightStsCallsPerDay: rightStsCallsPerDay,
+      rightStsBurstRps: rightStsBurstRps,
+      windowReductionPct: windowReductionPct,
+      blastReductionPct: blastReductionPct,
+      svgLeftPx: svgLeftPx,
+      svgRightPx: svgRightPx,
+      svgDetectX: svgDetectX
+    };
+  }
+
+  /* (3) DOM 參照 */
+    var decDom = {
+    platSeg: document.getElementById("dec-plat-seg"),
+    resetBtn: document.getElementById("dec-reset"),
+    saSel: document.getElementById("dec-sa-sel"),
+    audSel: document.getElementById("dec-aud-sel"),
+    elapsedInput: document.getElementById("dec-elapsed"),
+    elapsedVal: document.getElementById("dec-elapsed-val"),
+    maxTtlInput: document.getElementById("dec-max-ttl"),
+    maxTtlVal: document.getElementById("dec-max-ttl-val"),
+    kmsSel: document.getElementById("dec-kms-sel"),
+    l1Badge: document.getElementById("dec-l1-badge"),
+    boxIss: document.getElementById("dec-box-iss"),
+    boxSub: document.getElementById("dec-box-sub"),
+    boxAud: document.getElementById("dec-box-aud"),
+    boxExp: document.getElementById("dec-box-exp"),
+    cIss: document.getElementById("dec-c-iss"),
+    cSub: document.getElementById("dec-c-sub"),
+    cAud: document.getElementById("dec-c-aud"),
+    cExp: document.getElementById("dec-c-exp"),
+    chkIss: document.getElementById("dec-chk-iss"),
+    chkSub: document.getElementById("dec-chk-sub"),
+    chkAud: document.getElementById("dec-chk-aud"),
+    chkExp: document.getElementById("dec-chk-exp"),
+    chkKms: document.getElementById("dec-chk-kms"),
+    chkIssV: document.getElementById("dec-chk-iss-v"),
+    chkSubV: document.getElementById("dec-chk-sub-v"),
+    chkAudV: document.getElementById("dec-chk-aud-v"),
+    chkExpV: document.getElementById("dec-chk-exp-v"),
+    chkKmsV: document.getElementById("dec-chk-kms-v"),
+    l3Badge: document.getElementById("dec-l3-badge"),
+    outPass: document.getElementById("dec-out-pass"),
+    outTtl: document.getElementById("dec-out-ttl"),
+    outCred: document.getElementById("dec-out-cred"),
+    outOps: document.getElementById("dec-out-ops"),
+    status: document.getElementById("dec-status")
+  };
+
+  var cmpDom = {
+    vecSeg: document.getElementById("cmp-vec-seg"),
+    resetBtn: document.getElementById("cmp-reset"),
+    rotInput: document.getElementById("cmp-rot-days"),
+    rotVal: document.getElementById("cmp-rot-days-val"),
+    ttlInput: document.getElementById("cmp-ttl-min"),
+    ttlVal: document.getElementById("cmp-ttl-min-val"),
+    detInput: document.getElementById("cmp-detect-hr"),
+    detVal: document.getElementById("cmp-detect-hr-val"),
+    svcsInput: document.getElementById("cmp-svcs"),
+    svcsVal: document.getElementById("cmp-svcs-val"),
+    lBadge: document.getElementById("cmp-l-badge"),
+    lWin: document.getElementById("cmp-l-win"),
+    lWinSub: document.getElementById("cmp-l-win-sub"),
+    lSvcs: document.getElementById("cmp-l-svcs"),
+    lSvcsSub: document.getElementById("cmp-l-svcs-sub"),
+    lCalls: document.getElementById("cmp-l-calls"),
+    lCallsSub: document.getElementById("cmp-l-calls-sub"),
+    lBreak: document.getElementById("cmp-l-break"),
+    lBreakSub: document.getElementById("cmp-l-break-sub"),
+    lNote: document.getElementById("cmp-l-note"),
+    rBadge: document.getElementById("cmp-r-badge"),
+    rWin: document.getElementById("cmp-r-win"),
+    rWinSub: document.getElementById("cmp-r-win-sub"),
+    rSvcs: document.getElementById("cmp-r-svcs"),
+    rSvcsSub: document.getElementById("cmp-r-svcs-sub"),
+    rCalls: document.getElementById("cmp-r-calls"),
+    rCallsSub: document.getElementById("cmp-r-calls-sub"),
+    rSts: document.getElementById("cmp-r-sts"),
+    rStsSub: document.getElementById("cmp-r-sts-sub"),
+    rNote: document.getElementById("cmp-r-note"),
+    deltaWin: document.getElementById("cmp-delta-win"),
+    deltaBlast: document.getElementById("cmp-delta-blast"),
+    svg: document.getElementById("cmp-svg"),
+    svgLRect: document.getElementById("cmp-svg-l-rect"),
+    svgLTxt: document.getElementById("cmp-svg-l-txt"),
+    svgRRect: document.getElementById("cmp-svg-r-rect"),
+    svgRTxt: document.getElementById("cmp-svg-r-txt"),
+    svgDetLine: document.getElementById("cmp-svg-det-line"),
+    svgDetTxt: document.getElementById("cmp-svg-det-txt"),
+    status: document.getElementById("cmp-status")
+  };
+
+  var decState = {
+    platform: DEC_DEFAULTS.platform,
+    saMode: DEC_DEFAULTS.saMode,
+    audValid: DEC_DEFAULTS.audValid,
+    elapsedMin: DEC_DEFAULTS.elapsedMin,
+    roleMaxTtlMin: DEC_DEFAULTS.roleMaxTtlMin,
+    kmsCtxMatch: DEC_DEFAULTS.kmsCtxMatch
+  };
+
+  var cmpState = {
+    compromiseVec: CMP_DEFAULTS.compromiseVec,
+    staticRotDays: CMP_DEFAULTS.staticRotDays,
+    shortTtlMin: CMP_DEFAULTS.shortTtlMin,
+    detectHours: CMP_DEFAULTS.detectHours,
+    downstreamSvcs: CMP_DEFAULTS.downstreamSvcs
+  };
+
+  /* (4) render 函式 */
+    function fmtInt(n) {
+    return Number(n).toLocaleString("en-US");
+  }
+
+  function setStateClass(node, baseClass, stateClass) {
+    if (!node) return;
+    node.className = stateClass ? (baseClass + " " + stateClass) : baseClass;
+  }
+
+  function renderDecomposer() {
+    if (!decDom.cIss) return;
+    var res = computeTokenExchange(decState);
+
+    decDom.elapsedVal.textContent = decState.elapsedMin + " 分鐘";
+    decDom.maxTtlVal.textContent = decState.roleMaxTtlMin + " 分鐘";
+    decDom.l1Badge.textContent = res.badgeText;
+
+    decDom.cIss.textContent = res.issuerText;
+    decDom.cSub.textContent = res.subjectText;
+    decDom.cAud.textContent = res.audienceText;
+    decDom.cExp.textContent = res.expPass
+      ? ("剩餘 " + res.tokenRemainingMin + " 分鐘（未過期）")
+      : ("已逾期 " + (decState.elapsedMin - TOKEN_LIFE_MIN) + " 分鐘（無效）");
+
+    setStateClass(decDom.boxIss, "s2s-claim-cell", "ns-ok");
+    setStateClass(decDom.boxSub, "s2s-claim-cell", res.subPass ? "ns-ok" : "ns-lock");
+    setStateClass(decDom.boxAud, "s2s-claim-cell", res.audPass ? "ns-ok" : "ns-lock");
+    setStateClass(decDom.boxExp, "s2s-claim-cell", res.expPass ? "ns-ok" : "ns-lock");
+
+    decDom.chkIssV.textContent = "PASS";
+    setStateClass(decDom.chkIss, "s2s-check-item", "ns-ok");
+
+    decDom.chkSubV.textContent = res.subPass ? "PASS" : "攔截生效";
+    setStateClass(decDom.chkSub, "s2s-check-item", "ns-ok");
+
+    decDom.chkAudV.textContent = res.audPass ? "PASS" : "攔截生效";
+    setStateClass(decDom.chkAud, "s2s-check-item", "ns-ok");
+
+    decDom.chkExpV.textContent = res.expPass ? "PASS" : "攔截生效";
+    setStateClass(decDom.chkExp, "s2s-check-item", "ns-ok");
+
+    if (!res.stsIssued) {
+      decDom.chkKmsV.textContent = "未到達";
+      setStateClass(decDom.chkKms, "s2s-check-item", "ns-idle");
+    } else if (res.kmsPass) {
+      decDom.chkKmsV.textContent = "PASS";
+      setStateClass(decDom.chkKms, "s2s-check-item", "ns-ok");
+    } else {
+      decDom.chkKmsV.textContent = "攔截生效";
+      setStateClass(decDom.chkKms, "s2s-check-item", "ns-ok");
+    }
+
+    decDom.outPass.textContent = res.passedChecks + " / 5";
+    decDom.outTtl.textContent = res.stsIssued
+      ? (res.effectiveTtlMin + " 分鐘" + (res.clampedByPlatform ? "（受平台上限截斷）" : ""))
+      : "0 分鐘（拒發）";
+    decDom.outCred.textContent = res.credSample;
+    decDom.outOps.textContent = res.allowedOpsCount + " 項" + (res.stsIssued ? (" · 每日續期 " + res.renewalsPerDay + " 次") : "");
+
+    if (res.blockedStage === "none") {
+      decDom.l3Badge.textContent = res.clampedByPlatform ? "已核發（平台上限截斷）" : "全關通過 · 已核發";
+      setStateClass(decDom.l3Badge, "s2s-pill", res.clampedByPlatform ? "ns-wait" : "ns-ok");
+      decDom.status.innerHTML = "<b>" + res.platformLabel + " 換發成功：</b>五道檢核全數通過，STS 核發有效 " +
+        res.effectiveTtlMin + " 分鐘的短效憑證，並於 KMS 驗對 EncryptionContext 後放行解密。";
+    } else if (res.blockedStage === "kms-context") {
+      decDom.l3Badge.textContent = "STS 通過 · KMS 攔截";
+      setStateClass(decDom.l3Badge, "s2s-pill", "ns-ok");
+      decDom.status.innerHTML = "<b>第二道防線（KMS EncryptionContext）成功攔截：</b>工作負載雖取得 " +
+        res.effectiveTtlMin + " 分鐘短效憑證，但附帶的 AAD 與信封認證標籤不符，KMS 拒絕還原 DEK，阻斷跨環境密文置換。";
+    } else {
+      var reasonMap = {
+        "sub-scope": "主體宣告 sub 不在 IAM Trust Policy 允許的 Namespace / ServiceAccount 白名單內",
+        "aud-mismatch": "受眾宣告 aud 非雲端 STS 預期值，成功擋下跨服務 Token 重放攻擊",
+        "token-expired": "平台 OIDC JWT 已超過 60 分鐘效期，STS 拒絕換發任何臨時憑證"
+      };
+      decDom.l3Badge.textContent = "STS 攔截 · 拒絕核發";
+      setStateClass(decDom.l3Badge, "s2s-pill", "ns-ok");
+      decDom.status.innerHTML = "<b>控制面防護生效（DENIED）：</b>" + (reasonMap[res.blockedStage] || "驗證未通過") +
+        "，最終可執行敏感動作歸零。";
+    }
+  }
+
+  function renderComparison() {
+    if (!cmpDom.lWin) return;
+    var res = computeBlastComparison(cmpState);
+
+    cmpDom.rotVal.textContent = cmpState.staticRotDays + " 天";
+    cmpDom.ttlVal.textContent = cmpState.shortTtlMin + " 分鐘";
+    cmpDom.detVal.textContent = cmpState.detectHours + " 小時";
+    cmpDom.svcsVal.textContent = cmpState.downstreamSvcs + " 個";
+
+    cmpDom.lWin.textContent = res.leftWindowHr + " 小時";
+    cmpDom.lWinSub.textContent = "漏報期望上限 " + fmtInt(res.leftSilentMaxHr) + " 小時 · 撤換延遲 " + res.leftRevokeLagHr + "h";
+    cmpDom.lSvcs.textContent = cmpState.downstreamSvcs + " / " + cmpState.downstreamSvcs + " 個";
+    cmpDom.lSvcsSub.textContent = "潛在橫向跳點組合 " + res.leftPivotPaths + " 條";
+    cmpDom.lCalls.textContent = fmtInt(res.leftCallsAtRisk) + " 次";
+    cmpDom.lCallsSub.textContent = "副本擴散係數 " + res.leftCopySprawl + "×";
+    cmpDom.lBreak.textContent = res.leftBreakPct + "%";
+    cmpDom.lBreakSub.textContent = "共用金鑰硬撤恐波及鄰近服務";
+    cmpDom.lBadge.textContent = res.leftWindowHr >= 12 ? "極高暴露" : "高暴露";
+    setStateClass(cmpDom.lBadge, "s2s-pill", "ns-bad");
+    cmpDom.lNote.textContent = "靜態金鑰無法自我失效：即使 " + cmpState.detectHours +
+      " 小時內發現異常，仍須花約 " + res.leftRevokeLagHr + " 小時協調全部相依服務重佈，期間持續暴露。";
+
+    if (res.rightMode === "no-static-secret") {
+      cmpDom.rWin.textContent = "0 分鐘";
+      cmpDom.rWinSub.textContent = "倉庫內無靜態雲端金鑰";
+      cmpDom.rSvcs.textContent = "0 / " + cmpState.downstreamSvcs + " 個";
+      cmpDom.rSvcsSub.textContent = "外洩面已從根源消除";
+      cmpDom.rCalls.textContent = "0 次";
+      cmpDom.rCallsSub.textContent = "攻擊者掃不到可用憑證";
+      cmpDom.rBadge.textContent = "零靜態密鑰";
+      setStateClass(cmpDom.rBadge, "s2s-pill", "ns-ok");
+      cmpDom.rNote.textContent = "誤推程式碼倉不會洩漏雲端存取權：工作負載僅在執行期向平台換發短效憑證，設定檔不含任何長期金鑰。";
+    } else if (res.rightMode === "imdsv2-blocked") {
+      cmpDom.rWin.textContent = "0 分鐘";
+      cmpDom.rWinSub.textContent = "IMDSv2 + HopLimit=1 攔截";
+      cmpDom.rSvcs.textContent = "0 / " + cmpState.downstreamSvcs + " 個";
+      cmpDom.rSvcsSub.textContent = "SSRF 無法送出 PUT 標頭";
+      cmpDom.rCalls.textContent = "0 次";
+      cmpDom.rCallsSub.textContent = "未簽發任何臨時憑證";
+      cmpDom.rBadge.textContent = "SSRF 攔截生效";
+      setStateClass(cmpDom.rBadge, "s2s-pill", "ns-ok");
+      cmpDom.rNote.textContent = "單純 SSRF GET 無法通過 IMDSv2 兩步 Session Token 驗證，也無法跨過 Hop Limit 讀取節點憑證。";
+    } else {
+      cmpDom.rWin.textContent = res.rightWindowMin + " 分鐘";
+      cmpDom.rWinSub.textContent = res.rightAutoExpired
+        ? "在 MTTD 之前即自動過期自癒"
+        : "由監控介入吊銷（TokenIssueTime）";
+      cmpDom.rSvcs.textContent = res.rightReachableSvcs + " / " + cmpState.downstreamSvcs + " 個";
+      cmpDom.rSvcsSub.textContent = "受單服務最小權限 Role 限縮";
+      cmpDom.rCalls.textContent = fmtInt(res.rightCallsAtRisk) + " 次";
+      cmpDom.rCallsSub.textContent = "可單獨針對該 Role 立即止血";
+      cmpDom.rBadge.textContent = res.rightAutoExpired ? "自動過期自癒" : "範圍受控";
+      setStateClass(cmpDom.rBadge, "s2s-pill", res.rightAutoExpired ? "ns-ok" : "ns-wait");
+      cmpDom.rNote.textContent = "執行期外洩僅影響剩餘 TTL（約 " + res.rightWindowMin +
+        " 分鐘）與 " + res.rightReachableSvcs + " 個宣告相依下游，且單獨切斷該服務會話不會波及其他服務。";
+    }
+
+    cmpDom.rSts.textContent = fmtInt(res.rightStsCallsPerDay) + " 次/日";
+    cmpDom.rStsSub.textContent = "冷啟動尖峰約 " + res.rightStsBurstRps + " req/s";
+
+    cmpDom.deltaWin.textContent = "暴露窗縮減 " + res.windowReductionPct + "%";
+    cmpDom.deltaBlast.textContent = "潛在惡意呼叫縮減 " + res.blastReductionPct + "%";
+
+    cmpDom.svgLRect.setAttribute("width", String(res.svgLeftPx));
+    cmpDom.svgLTxt.textContent = res.leftWindowHr + " 小時（" + fmtInt(res.leftWindowMin) + "m）";
+    var lTxtX = res.svgLeftPx > 140 ? 104 : (96 + res.svgLeftPx + 8);
+    cmpDom.svgLTxt.setAttribute("x", String(lTxtX));
+
+    cmpDom.svgRRect.setAttribute("width", String(res.svgRightPx));
+    cmpDom.svgRTxt.textContent = res.rightWindowMin === 0 ? "0 分鐘（已阻斷）" : (res.rightWindowMin + " 分鐘");
+    var rTxtX = res.svgRightPx > 95 ? 104 : (96 + res.svgRightPx + 8);
+    cmpDom.svgRTxt.setAttribute("x", String(rTxtX));
+
+    cmpDom.svgDetLine.setAttribute("x1", String(res.svgDetectX));
+    cmpDom.svgDetLine.setAttribute("x2", String(res.svgDetectX));
+    var detTxtX = res.svgDetectX > 540 ? (res.svgDetectX - 108) : (res.svgDetectX + 6);
+    cmpDom.svgDetTxt.setAttribute("x", String(detTxtX));
+    cmpDom.svgDetTxt.textContent = "MTTD " + cmpState.detectHours + "h";
+
+    var ttlWarn = cmpState.shortTtlMin <= 20
+      ? " 提醒：TTL 設為 " + cmpState.shortTtlMin + " 分鐘會讓 200 個 Pod 每日產生 " + fmtInt(res.rightStsCallsPerDay) + " 次 STS 換發，務必開啟 SDK 快取與隨機抖動（jitter）避免撞上限流。"
+      : "";
+    cmpDom.status.innerHTML = "<b>並排摘要：</b>在目前參數下，短效 Workload Identity 將暴露時間窗由 " +
+      res.leftWindowHr + " 小時壓縮至 " + res.rightWindowMin + " 分鐘（縮減 " + res.windowReductionPct +
+      "%），同時將潛在未授權敏感呼叫縮減 " + res.blastReductionPct + "%。" + ttlWarn;
+  }
+
+  /* (5) 事件綁定與初始渲染 */
+    function syncSegButtons(container, attrName, activeVal) {
+    if (!container) return;
+    var btns = container.querySelectorAll("button[" + attrName + "]");
+    for (var i = 0; i < btns.length; i++) {
+      var v = btns[i].getAttribute(attrName);
+      btns[i].setAttribute("aria-pressed", v === activeVal ? "true" : "false");
+    }
+  }
+
+  function closestBtn(target, selector) {
+    var el = target && target.nodeType === 1 ? target : (target ? target.parentElement : null);
+    return el && typeof el.closest === "function" ? el.closest(selector) : null;
+  }
+
+  if (decDom.platSeg) {
+    decDom.platSeg.addEventListener("click", function (e) {
+      var btn = closestBtn(e.target, "button[data-plat]");
+      if (!btn) return;
+      decState.platform = btn.getAttribute("data-plat") || DEC_DEFAULTS.platform;
+      syncSegButtons(decDom.platSeg, "data-plat", decState.platform);
+      renderDecomposer();
+    });
+  }
+
+  if (decDom.saSel) {
+    decDom.saSel.addEventListener("change", function () {
+      decState.saMode = decDom.saSel.value;
+      renderDecomposer();
+    });
+  }
+
+  if (decDom.audSel) {
+    decDom.audSel.addEventListener("change", function () {
+      decState.audValid = decDom.audSel.value;
+      renderDecomposer();
+    });
+  }
+
+  if (decDom.elapsedInput) {
+    decDom.elapsedInput.addEventListener("input", function () {
+      decState.elapsedMin = Number(decDom.elapsedInput.value);
+      renderDecomposer();
+    });
+  }
+
+  if (decDom.maxTtlInput) {
+    decDom.maxTtlInput.addEventListener("input", function () {
+      decState.roleMaxTtlMin = Number(decDom.maxTtlInput.value);
+      renderDecomposer();
+    });
+  }
+
+  if (decDom.kmsSel) {
+    decDom.kmsSel.addEventListener("change", function () {
+      decState.kmsCtxMatch = decDom.kmsSel.value;
+      renderDecomposer();
+    });
+  }
+
+  if (decDom.resetBtn) {
+    decDom.resetBtn.addEventListener("click", function () {
+      decState.platform = DEC_DEFAULTS.platform;
+      decState.saMode = DEC_DEFAULTS.saMode;
+      decState.audValid = DEC_DEFAULTS.audValid;
+      decState.elapsedMin = DEC_DEFAULTS.elapsedMin;
+      decState.roleMaxTtlMin = DEC_DEFAULTS.roleMaxTtlMin;
+      decState.kmsCtxMatch = DEC_DEFAULTS.kmsCtxMatch;
+      syncSegButtons(decDom.platSeg, "data-plat", decState.platform);
+      if (decDom.saSel) decDom.saSel.value = decState.saMode;
+      if (decDom.audSel) decDom.audSel.value = decState.audValid;
+      if (decDom.elapsedInput) decDom.elapsedInput.value = String(decState.elapsedMin);
+      if (decDom.maxTtlInput) decDom.maxTtlInput.value = String(decState.roleMaxTtlMin);
+      if (decDom.kmsSel) decDom.kmsSel.value = decState.kmsCtxMatch;
+      renderDecomposer();
+    });
+  }
+
+  if (cmpDom.vecSeg) {
+    cmpDom.vecSeg.addEventListener("click", function (e) {
+      var btn = closestBtn(e.target, "button[data-vec]");
+      if (!btn) return;
+      cmpState.compromiseVec = btn.getAttribute("data-vec") || CMP_DEFAULTS.compromiseVec;
+      syncSegButtons(cmpDom.vecSeg, "data-vec", cmpState.compromiseVec);
+      renderComparison();
+    });
+  }
+
+  if (cmpDom.rotInput) {
+    cmpDom.rotInput.addEventListener("input", function () {
+      cmpState.staticRotDays = Number(cmpDom.rotInput.value);
+      renderComparison();
+    });
+  }
+
+  if (cmpDom.ttlInput) {
+    cmpDom.ttlInput.addEventListener("input", function () {
+      cmpState.shortTtlMin = Number(cmpDom.ttlInput.value);
+      renderComparison();
+    });
+  }
+
+  if (cmpDom.detInput) {
+    cmpDom.detInput.addEventListener("input", function () {
+      cmpState.detectHours = Number(cmpDom.detInput.value);
+      renderComparison();
+    });
+  }
+
+  if (cmpDom.svcsInput) {
+    cmpDom.svcsInput.addEventListener("input", function () {
+      cmpState.downstreamSvcs = Number(cmpDom.svcsInput.value);
+      renderComparison();
+    });
+  }
+
+  if (cmpDom.resetBtn) {
+    cmpDom.resetBtn.addEventListener("click", function () {
+      cmpState.compromiseVec = CMP_DEFAULTS.compromiseVec;
+      cmpState.staticRotDays = CMP_DEFAULTS.staticRotDays;
+      cmpState.shortTtlMin = CMP_DEFAULTS.shortTtlMin;
+      cmpState.detectHours = CMP_DEFAULTS.detectHours;
+      cmpState.downstreamSvcs = CMP_DEFAULTS.downstreamSvcs;
+      syncSegButtons(cmpDom.vecSeg, "data-vec", cmpState.compromiseVec);
+      if (cmpDom.rotInput) cmpDom.rotInput.value = String(cmpState.staticRotDays);
+      if (cmpDom.ttlInput) cmpDom.ttlInput.value = String(cmpState.shortTtlMin);
+      if (cmpDom.detInput) cmpDom.detInput.value = String(cmpState.detectHours);
+      if (cmpDom.svcsInput) cmpDom.svcsInput.value = String(cmpState.downstreamSvcs);
+      renderComparison();
+    });
+  }
+
+  renderDecomposer();
+  renderComparison();
+})();
+</script>
+
+
+<!-- 全螢幕檢視：切換按鈕、樣式與 F 鍵快捷鍵 -->
+<style>
+  .fs-toggle {
+    position: fixed;
+    top: 18px;
+    right: 18px;
+    z-index: 1000;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-family: var(--sans);
+    font-size: 12.5px;
+    line-height: 1;
+    color: var(--text-2);
+    background: var(--bg);
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+    padding: 7px 13px 7px 11px;
+    cursor: pointer;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, .06), 0 4px 12px rgba(0, 0, 0, .04);
+    transition: background .15s, border-color .15s, color .15s;
+  }
+
+  .fs-toggle:hover {
+    background: var(--bg-soft);
+    color: var(--text);
+    border-color: var(--text-3);
+  }
+
+  .fs-toggle:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .fs-toggle[aria-pressed="true"] {
+    background: var(--accent);
+    color: #fff;
+    border-color: var(--accent);
+  }
+
+  .fs-toggle .fs-ic {
+    flex: 0 0 auto;
+    display: block;
+  }
+
+  @media print {
+    .fs-toggle { display: none !important; }
+  }
+
+  @media (max-width: 480px) {
+    .fs-toggle { padding: 8px; }
+    .fs-toggle .fs-label { display: none; }
+  }
+</style>
+<button id="fs-toggle-btn" class="fs-toggle" type="button" aria-pressed="false"
+        aria-label="切換全螢幕檢視 (快捷鍵 F)" title="全螢幕檢視 (F)">
+  <svg class="fs-ic fs-ic-expand" viewBox="0 0 24 24" width="15" height="15" fill="none"
+       stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>
+  </svg>
+  <svg class="fs-ic fs-ic-compress" viewBox="0 0 24 24" width="15" height="15" fill="none"
+       stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none">
+    <path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/>
+  </svg>
+  <span class="fs-label">全螢幕</span>
+</button>
+<script>
+  "use strict";
+  (function () {
+    var btn = document.getElementById("fs-toggle-btn");
+    if (!btn) return;
+    var docEl = document.documentElement;
+    var canFs = !!(docEl.requestFullscreen || docEl.webkitRequestFullscreen);
+    // 不支援 Fullscreen API (如 iPhone Safari) → 隱藏按鈕，避免壞掉的 UI
+    if (!canFs) { btn.style.display = "none"; return; }
+
+    var expandIc = btn.querySelector(".fs-ic-expand");
+    var compressIc = btn.querySelector(".fs-ic-compress");
+    var label = btn.querySelector(".fs-label");
+
+    function isFs() {
+      return !!(document.fullscreenElement || document.webkitFullscreenElement);
+    }
+    function enter() {
+      if (docEl.requestFullscreen) docEl.requestFullscreen();
+      else if (docEl.webkitRequestFullscreen) docEl.webkitRequestFullscreen();
+    }
+    function exit() {
+      if (document.exitFullscreen) document.exitFullscreen();
+      else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+    }
+    function toggle() { isFs() ? exit() : enter(); }
+    function sync() {
+      var on = isFs();
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+      if (label) label.textContent = on ? "離開全螢幕" : "全螢幕";
+      if (expandIc) expandIc.style.display = on ? "none" : "block";
+      if (compressIc) compressIc.style.display = on ? "block" : "none";
+    }
+
+    btn.addEventListener("click", toggle);
+    document.addEventListener("fullscreenchange", sync);
+    document.addEventListener("webkitfullscreenchange", sync);
+    document.addEventListener("keydown", function (e) {
+      if (e.key !== "f" && e.key !== "F") return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      var t = e.target;
+      var tag = t && t.tagName ? t.tagName.toUpperCase() : "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || (t && t.isContentEditable)) return;
+      e.preventDefault();
+      toggle();
+    });
+    sync();
+  })();
+</script>
+</body>
+</html>

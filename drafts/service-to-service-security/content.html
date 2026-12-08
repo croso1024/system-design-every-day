@@ -1,0 +1,1031 @@
+<!-- demo-archetype: C｜並排對照（主，第 6 節）＋F｜拆解器（次，第 3 節） —
+     主 demo 將同一組外洩途徑、靜態輪替週期、短效憑證 TTL、監控偵測時間與敏感下游服務數，
+     同時輸入「靜態長期金鑰」與「短效 Workload Identity」兩組模型，並排計算外洩暴露時間窗、
+     可觸及服務範圍與緊急撤換風險；次 demo 逐欄拆解 OIDC 身分宣告、IAM 信任策略條件與 KMS
+     EncryptionContext 驗證結果。註：brief 建議之決策器與參數掃描因最近 3 篇已用而改選 C 為主、
+     F 為次，並於主 demo 保留暴露時間窗之即時重算，於第 7 節提供完整平台選型對照表。 -->
+
+<style>
+  /* --- Diagram 1: static topology row (nodes <= 6) --- */
+  .s2s-topo-row {
+    display: flex; flex-wrap: wrap; gap: 10px;
+    align-items: stretch; justify-content: center;
+    margin: 14px 0 0;
+  }
+  .s2s-node {
+    border: 1px solid var(--border-strong); border-radius: 8px;
+    background: #fff; padding: 10px 12px;
+    min-width: 112px; max-width: 150px; flex: 1 1 116px; text-align: center;
+  }
+  .s2s-node .nn { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--text); }
+  .s2s-node .ns { font-size: 11px; color: var(--text-2); margin-top: 3px; line-height: 1.4; }
+  .s2s-node.accent { border-top: 3px solid var(--accent); }
+  .s2s-node.ok     { border-top: 3px solid var(--ok); }
+  .s2s-node.warn   { border-top: 3px solid var(--warn); }
+  .s2s-arrow {
+    display: flex; align-items: center;
+    font-family: var(--mono); font-size: 12px; color: var(--text-3);
+    white-space: nowrap;
+  }
+
+  /* --- Diagram 4: zero-downtime rotation swimlane --- */
+  .s2s-rot-lane {
+    display: grid; grid-template-columns: 54px repeat(4, 1fr); gap: 1px;
+    background: var(--border); border: 1px solid var(--border);
+    border-radius: 8px; overflow: hidden; margin: 14px 0 0;
+  }
+  .s2s-rot-lane > div { background: #fff; padding: 8px 10px; font-size: 12px; line-height: 1.5; }
+  .s2s-rot-lane .lh {
+    background: var(--bg-soft); font-family: var(--mono); font-size: 11px;
+    font-weight: 700; color: var(--text-2);
+  }
+  .s2s-rot-lane .lt { background: var(--bg-soft); font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+  .s2s-rot-lane .lc.act { background: var(--accent-soft); }
+  .s2s-rot-lane .lc.ok  { background: var(--ok-soft); }
+  .s2s-rot-lane .lc.warn { background: var(--warn-soft); }
+  .s2s-rot-lane .lc.bad { background: var(--bad-soft); }
+
+  /* --- SVG figure wrapper --- */
+  .s2s-svg-frame {
+    border: 1px solid var(--border); border-radius: var(--radius);
+    background: var(--bg-soft); padding: 14px; margin: 14px 0 0;
+  }
+
+  /* --- Shared demo controls --- */
+  .s2s-ctl-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 14px;
+  }
+  .s2s-ctl-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px; margin-bottom: 16px;
+  }
+  .s2s-field {
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    background: var(--bg-soft); padding: 10px 12px;
+  }
+  .s2s-field-top {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+    font-size: 12.5px; color: var(--text-2); margin-bottom: 6px;
+  }
+  .s2s-field-val {
+    font-family: var(--mono); font-size: 12.5px; font-weight: 700; color: var(--accent);
+  }
+  .s2s-range {
+    width: 100%; accent-color: var(--accent); cursor: pointer;
+  }
+  .s2s-select {
+    width: 100%; padding: 6px 8px; font-size: 12.5px; font-family: var(--sans);
+    background: var(--bg); color: var(--text);
+    border: 1px solid var(--border-strong); border-radius: 6px;
+  }
+
+  /* --- Demo 2 (s3): Decomposer layers --- */
+  .s2s-dec-layers {
+    display: grid; grid-template-columns: 1fr; gap: 12px;
+  }
+  .s2s-dec-card {
+    border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    background: var(--bg); padding: 12px 14px;
+  }
+  .s2s-dec-title {
+    font-family: var(--mono); font-size: 11.5px; font-weight: 700;
+    letter-spacing: .04em; color: var(--text-2); margin-bottom: 10px;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  }
+  .s2s-claim-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+  }
+  .s2s-claim-cell {
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 8px 10px; background: var(--bg-soft);
+    transition: background .15s, border-color .15s;
+  }
+  .s2s-claim-key {
+    font-family: var(--mono); font-size: 11px; color: var(--text-3); margin-bottom: 3px;
+  }
+  .s2s-claim-val {
+    font-family: var(--mono); font-size: 12px; color: var(--text);
+    word-break: break-all; line-height: 1.45;
+  }
+  .s2s-check-list {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 7px;
+  }
+  .s2s-check-item {
+    border: 1px solid var(--border); border-radius: 6px; padding: 8px 9px;
+    font-size: 11.5px; background: var(--bg-soft);
+  }
+  .s2s-check-name { font-family: var(--mono); font-size: 10.5px; color: var(--text-2); }
+  .s2s-check-out { font-family: var(--mono); font-size: 12px; font-weight: 700; margin-top: 3px; color: var(--text); }
+  .s2s-out-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+  }
+  .s2s-out-box {
+    border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; background: var(--bg-soft);
+  }
+  .s2s-out-k { font-family: var(--mono); font-size: 10.5px; color: var(--text-3); }
+  .s2s-out-v { font-family: var(--mono); font-size: 13.5px; font-weight: 700; color: var(--text); margin-top: 2px; }
+
+  /* --- Demo 1 (s6): Side-by-side comparison --- */
+  .s2s-cmp-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px; margin-bottom: 14px;
+  }
+  .s2s-cmp-card {
+    border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    background: var(--bg); padding: 14px;
+  }
+  .s2s-cmp-card.naive { border-top: 3px solid var(--bad); }
+  .s2s-cmp-card.modern { border-top: 3px solid var(--ok); }
+  .s2s-cmp-title {
+    font-size: 14px; font-weight: 700; color: var(--text);
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    margin-bottom: 10px;
+  }
+  .s2s-pill {
+    font-family: var(--mono); font-size: 11px; padding: 2px 8px;
+    border-radius: 999px; border: 1px solid var(--border-strong);
+  }
+  .s2s-kpi-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+  }
+  .s2s-kpi-cell {
+    border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px;
+    background: var(--bg-soft);
+  }
+  .s2s-kpi-k { font-size: 11px; color: var(--text-2); }
+  .s2s-kpi-v { font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--text); margin-top: 2px; }
+  .s2s-kpi-s { font-family: var(--mono); font-size: 10.5px; color: var(--text-3); margin-top: 2px; }
+  .s2s-cmp-note {
+    margin-top: 10px; font-size: 12.5px; color: var(--text-2); line-height: 1.5;
+  }
+  .s2s-delta-panel {
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    background: var(--bg-soft); padding: 12px 14px;
+  }
+  .s2s-delta-head {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 10px; margin-bottom: 10px; font-size: 12.5px; color: var(--text-2);
+  }
+  .s2s-delta-stat { font-family: var(--mono); font-size: 12.5px; font-weight: 700; color: var(--accent); }
+
+  @media (max-width: 720px) {
+    .s2s-rot-lane { grid-template-columns: 44px repeat(4, minmax(0, 1fr)); font-size: 11px; }
+    .s2s-ctl-grid, .s2s-cmp-grid, .s2s-claim-grid { grid-template-columns: 1fr; }
+    .s2s-check-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .s2s-out-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+</style>
+
+<div class="hero">
+  <div class="eyebrow">IDENTITY &amp; SECURITY · SYSTEM DESIGN HANDBOOK</div>
+  <h1>服務間安全：Workload Identity 與 Secrets 管理</h1>
+  <p class="lede">沒有人類登入頁、沒有瀏覽器 Cookie，成百上千個微服務如何在「不把任何長期金鑰寫進程式碼與環境變數」的前提下，證明自己是誰、安全取得外部機密，並把憑證外洩後的爆炸半徑鎖死在分鐘等級？</p>
+  <div class="meta">
+    <span class="tag">Workload Identity</span>
+    <span class="tag">IRSA / Pod Identity</span>
+    <span class="tag">GKE WIF</span>
+    <span class="tag">Envelope Encryption</span>
+    <span class="tag">Secrets Rotation</span>
+    <span class="tag">Blast Radius</span>
+  </div>
+</div>
+
+<section id="s1">
+  <div class="sec-head">
+    <span class="sec-num">01</span>
+    <h2>總覽與定位：為什麼「靜態金鑰」是微服務的原罪</h2>
+  </div>
+  <p class="sec-sub">從 Secret Zero 問題出發，釐清 Workload Identity、Secrets 管理與服務間授權在整體安全版圖的座標。</p>
+    <p>當一個瀏覽器用戶存取系統時，他可以輸入帳號密碼或走 SSO 登入；但當你的 <code>checkout-service</code> 在半夜三點要呼叫 <code>payment-service</code>、讀取 AWS S3 物件、或連線到 PostgreSQL 時，沒有人坐在螢幕前幫它打密碼。服務間安全的核心問題只有一個：<strong>在完全不把長期金鑰交給開發者、CI 設定檔或容器映像的前提下，工作負載如何向另一個系統證明「我是誰」？</strong></p>
+
+  <h3>為什麼靜態長期金鑰一定會出事</h3>
+  <p>最直覺的做法是建一組 IAM User Access Key 或共享 API Key，塞進 <code>.env</code>、Kubernetes Secret 或 CI 變數。這種做法在小規模原型很快，但上線後會同時引爆四種結構性風險：</p>
+  <ul>
+    <li><strong>暴露時間窗以月或年計算</strong>：只要金鑰進過一次 Git 歷史、除錯日誌或備份快照，在人工察覺並撤銷之前，攻擊者隨時可用。</li>
+    <li><strong>共用造成「不敢輪替」</strong>：為了省事，五個服務共用同一把金鑰；真的懷疑外洩時，直接吊銷會讓四個無辜服務當場中斷，安全團隊被迫拖延止血。</li>
+    <li><strong>審計失去歸屬</strong>：CloudTrail 或資料庫審計日誌只看得到 <code>app-prod-user</code>，查不出究竟是哪一個微服務、哪一個 Pod 發起了異常讀取。</li>
+    <li><strong>無法解決 Secret Zero 問題</strong>：如果你說「那我把金鑰放進 Vault，服務啟動時去拿」——那服務拿來登入 Vault 的<strong>第一把憑證（Secret Zero）</strong>又該放哪裡？把一把長期金鑰換成另一把長期金鑰，問題只是往後移了一層。</li>
+  </ul>
+
+  <h3>解法主軸：用平台信任根打破 Secret Zero</h3>
+  <p>現代雲端架構破除 Secret Zero 的方式，是把「第一張身分證明」的簽發權交給<strong>底層運算平台本身</strong>（Hypervisor、容器排程器、Kubernetes 控制面）。運算平台本來就知道「這台機器／這個 Pod 是我剛剛啟動的」，由它動態注入一份只能短時間使用的身分斷言，再由工作負載拿這份斷言向雲端 STS 或 IAM 換取分鐘等級的臨時憑證。</p>
+
+  <div class="s2s-topo-row">
+    <div class="s2s-node">
+      <div class="nn">平台信任根</div>
+      <div class="ns">EC2 Hypervisor / K8s API</div>
+    </div>
+    <span class="s2s-arrow">▸</span>
+    <div class="s2s-node accent">
+      <div class="nn">短期身分斷言</div>
+      <div class="ns">IMDSv2 / OIDC JWT</div>
+    </div>
+    <span class="s2s-arrow">▸</span>
+    <div class="s2s-node accent">
+      <div class="nn">雲端 STS / IAM</div>
+      <div class="ns">驗簽與 Trust Policy</div>
+    </div>
+    <span class="s2s-arrow">▸</span>
+    <div class="s2s-node ok">
+      <div class="nn">短效臨時憑證</div>
+      <div class="ns">15m–60m 自動過期</div>
+    </div>
+    <span class="s2s-arrow">▸</span>
+    <div class="s2s-node warn">
+      <div class="nn">Secrets / 下游</div>
+      <div class="ns">KMS 解密或 API 呼叫</div>
+    </div>
+  </div>
+  <p class="cap">破除 Secret Zero 的關鍵在最左端：工作負載不持有任何長期密鑰，而是向啟動它的平台領取短期斷言，再換發短效雲端憑證去存取 Secrets Manager 或目標服務。</p>
+
+  <div class="callout accent">
+    <div class="c-title"><span class="ic">邊界</span>本篇與相關主題的分工</div>
+    <p>本篇聚焦於<strong>雲端工作負載身分換發、Secrets 管理與信封加密、無停機輪替，以及服務間授權的爆炸半徑設計</strong>。關於零信任架構的動機、Service Mesh 以私有 CA 簽發短效憑證與 SPIFFE ID、以及 mTLS 與 Bearer Token 的分層定位，請參考「TLS 與 HTTPS 基礎篇」的 mTLS 章節；OAuth 2.0 Client Credentials 的協定交換流程由「OAuth 2.0 與 OIDC 篇」負責；LLM Agent 呼叫外部工具時的憑證隔離與執行期注入，則由「Agent Tool Gateway 安全篇」深入拆解。</p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>服務間安全的首要目標是消滅靜態長期金鑰：由底層運算平台作為 Secret Zero 信任根核發短期身分斷言，再換取分鐘級短效憑證，最後把無法消滅的外部機密交由 KMS 信封加密與雙版本輪替管理。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s2">
+  <div class="sec-head">
+    <span class="sec-num">02</span>
+    <h2>工作負載身分：無長期金鑰的平台背書與換發</h2>
+  </div>
+  <p class="sec-sub">EC2 Instance Profile、ECS Task Role、EKS IRSA / Pod Identity 與 GKE Workload Identity Federation 的底層運作與演進。</p>
+    <p>工作負載身分（Workload Identity）的演進史，本質上就是<strong>身分顆粒度不斷縮小、信任邊界不斷收緊</strong>的過程：從「一整台虛擬機共用一把權限」，一路細化到「單一容器任務、單一 Kubernetes Pod 持有獨立且附帶上下文標籤的短效憑證」。</p>
+
+  <h3>1. EC2 Instance Profile 與 IMDSv2</h3>
+  <p>在 AWS EC2 上，掛載 Instance Profile 後，應用程式不需要存任何 <code>AKIA...</code> 長期金鑰；AWS SDK 會自動呼叫只對本機可見的 link-local 位址 <code>169.254.169.254</code>（Instance Metadata Service, IMDS），取得由系統自動輪換的短效 STS 憑證（<code>ASIA...</code> ＋ <code>SessionToken</code>）。</p>
+  <p>早期的 <strong>IMDSv1</strong> 只要一個普通的 <code>GET</code> 請求就能領走憑證，一旦應用存在 <strong>SSRF（Server-Side Request Forgery）</strong> 漏洞，攻擊者就能借應用之手把整台 EC2 的 IAM 權限偷走。<strong>IMDSv2</strong> 強制改成「兩步 session-oriented」機制：必須先送出帶自訂標頭 <code>X-aws-ec2-metadata-token-ttl-seconds</code> 的 <code>PUT</code> 請求拿到本機 Session Token，再拿這個 Token 去 <code>GET</code> 憑證；同時把 IP 封包的 <strong>Hop Limit 設為 1</strong>，防止跨過虛擬網卡的容器或反向代理偷渡請求。</p>
+
+  <h3>2. ECS Task Role：打破「同主機多容器」的過度授權</h3>
+  <p>EC2 Instance Profile 的顆粒度止於「一台機器」。如果在同一台 EC2 上跑五個不同微服務的 Docker 容器，五個容器共享同一個 Node Role，等於權限取聯集。<strong>ECS Task Role</strong> 把身分細化到單一 Task 定義：ECS Agent 會為每個 Task 注入環境變數 <code>AWS_CONTAINER_CREDENTIALS_RELATIVE_URI</code>，導向專屬位址 <code>169.254.170.2</code>。每個容器只能拿到自己 Task Role 對應的短效憑證，彼此完全隔離。</p>
+
+  <h3>3. EKS IRSA 與 EKS Pod Identity</h3>
+  <p>在 Kubernetes 中，工作負載的原生身分是 <code>ServiceAccount</code>（SA）。AWS 在 EKS 上提供了兩代機制將 SA 映射到 IAM Role：</p>
+  <ul>
+    <li><strong>IRSA（IAM Roles for Service Accounts）</strong>：K8s API Server 透過 <strong>Projected Service Account Token</strong>，把一張附帶過期時間與指定 audience 的 OIDC JWT 掛載成唯讀檔案（<code>AWS_WEB_IDENTITY_TOKEN_FILE</code>）。Pod 內的 AWS SDK 讀出這份 JWT，呼叫 <code>STS:AssumeRoleWithWebIdentity</code>。STS 會向該叢集登記的 OIDC Provider 驗證簽章（JWKS），再核對 IAM Role 的 Trust Policy 是否匹配 <code>sub</code>（格式為 <code>system:serviceaccount:&lt;namespace&gt;:&lt;sa&gt;</code>）與 <code>aud</code>（<code>sts.amazonaws.com</code>）。IRSA 最大的維運痛點在於<strong>Trust Policy 必須寫死每個 EKS 叢集的 OIDC Issuer URL</strong>——當組織有幾十個叢集時，跨叢集共用 Role 會讓 Trust Policy 膨脹且難以管理。</li>
+    <li><strong>EKS Pod Identity</strong>：AWS 新一代做法把 OIDC Provider 的管理拿掉。叢集內由 DaemonSet 跑 <strong>Pod Identity Agent</strong>，管理員透過 AWS API 建立 <code>Pod Identity Association</code>（綁定 Cluster ＋ Namespace ＋ ServiceAccount → IAM Role）。Role 的 Trust Policy 只需統一信任服務主體 <code>pods.eks.amazonaws.com</code>，可直接跨多叢集重用，而且在換發憑證時會自動注入 <strong>Session Tags</strong>（包含 cluster、namespace、service account 與 pod 名稱），讓 IAM Policy 可以直接做 ABAC（例如只允許讀寫 <code>s3://bucket/${aws:PrincipalTag/eks-cluster-name}/*</code>）。</li>
+  </ul>
+
+  <pre class="mermaid">
+sequenceDiagram
+    participant K8s as K8s API
+    participant Pod as App Pod
+    participant STS as Cloud STS
+    participant Res as S3 / KMS
+    K8s->>Pod: 掛載短效 OIDC JWT
+    Pod->>STS: AssumeRoleWithWebIdentity
+    STS->>K8s: 驗 JWKS 與 Trust Policy
+    STS-->>Pod: 核發 ASIA 短效憑證
+    Pod->>Res: 持臨時憑證存取資源
+</pre>
+  <p class="cap">IRSA 換發時序：Pod 從頭到尾不持有任何長期 AWS 金鑰，只拿 Kubernetes 核發的短效 OIDC JWT 向 STS 換取幾十分鐘即失效的臨時憑證。</p>
+
+  <h3>4. Workload Identity Federation for GKE 與跨雲聯邦</h3>
+  <p>Google Cloud 在 GKE 上採用 <strong>Workload Identity Federation for GKE</strong>：節點上的 GKE Metadata Server 會攔截 Pod 打向 <code>169.254.169.254</code> 的請求，改以該 Pod 綁定的 Kubernetes Service Account（KSA）身分換發短效 Google OAuth 2.0 Access Token。新一代 GKE 甚至允許直接在 GCP IAM Policy 中以 <strong>Principal Identifier</strong> 授權給特定叢集、Namespace 與 KSA（免去維護一對一對應的 Google Service Account 模擬層），大幅減少帳號映射負擔。</p>
+  <p>這套 OIDC Federation 思維同樣適用於<strong>跨雲與 CI/CD 場景</strong>（例如 GitHub Actions 部署至 AWS 或 GCP、或地端 Kubernetes 呼叫雲端儲存）：來源平台簽發帶 repository、branch 或 namespace 宣告的短期 OIDC JWT，目標雲端的 STS / Security Token Service 驗證後直接核發臨時憑證——徹底消滅過去貼在 GitHub Secrets 裡的萬年 <code>AWS_ACCESS_KEY_ID</code>。</p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>機制</th>
+          <th>身分顆粒度</th>
+          <th>信任根 / 斷言載體</th>
+          <th>跨叢集重用</th>
+          <th>核心防禦重點</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>EC2 Instance Profile</strong></td>
+          <td>單一 VM</td>
+          <td>Hypervisor ＋ IMDSv2 Session Token</td>
+          <td>不適用</td>
+          <td>強制停用 IMDSv1、設 <code>HopLimit=1</code> 防 SSRF</td>
+        </tr>
+        <tr>
+          <td><strong>ECS Task Role</strong></td>
+          <td class="hl">單一 Task</td>
+          <td>ECS Agent（<code>169.254.170.2</code>）</td>
+          <td>高</td>
+          <td>同機多容器隔離，避免共享 Node 權限</td>
+        </tr>
+        <tr>
+          <td><strong>EKS IRSA</strong></td>
+          <td class="hl">Namespace ＋ SA</td>
+          <td>Projected OIDC JWT 檔案</td>
+          <td>低（綁叢集 OIDC URL）</td>
+          <td>Trust Policy 必鎖死 <code>sub</code> 與 <code>aud</code></td>
+        </tr>
+        <tr>
+          <td><strong>EKS Pod Identity</strong></td>
+          <td class="hl">Namespace ＋ SA ＋ Tag</td>
+          <td>Pod Identity Agent ＋ EKS Association</td>
+          <td class="hl">高（Trust 固定主體）</td>
+          <td>內建 Session Tags 支援 ABAC 細粒度隔離</td>
+        </tr>
+        <tr>
+          <td><strong>GKE Workload Identity</strong></td>
+          <td class="hl">Cluster ＋ NS ＋ KSA</td>
+          <td>GKE Metadata Server 攔截換發</td>
+          <td class="hl">高（支援直接授權 KSA）</td>
+          <td>阻斷 Pod 直連底層 GCE Node Metadata</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">選型原則是「身分顆粒度要與工作負載的信任邊界對齊」：跑容器時就該把身分縮到 Task 或 ServiceAccount，絕不退回整台 Node 共用。</p>
+
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">陷阱</span>上了 IRSA 卻忘了鎖底層節點的 IMDSv2 Hop Limit</div>
+    <p>如果 EKS 節點仍允許 IMDSv2 <code>HttpPutResponseHopLimit=2</code>（容器經一次 bridge 轉發仍可到達節點 Metadata），那麼一個完全沒配 IRSA 的低權限 Pod 只要直接打 <code>169.254.169.254</code>，就能順理成章領走整台 EC2 Worker Node 的 IAM Role。在 EKS 啟用 IRSA 或 Pod Identity 時，務必把節點 IMDSv2 Hop Limit 壓到 <code>1</code>（或透過 NetworkPolicy 封鎖非必要 Pod 存取 <code>169.254.169.254</code>）。</p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>Workload Identity 把工作負載身分交給底層運算平台背書（IMDSv2、Projected OIDC JWT、Pod Identity Agent、GKE Metadata Server），透過 STS 動態換發分鐘級臨時憑證，同時把顆粒度從整台主機縮到單一 Task 或 ServiceAccount。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s3">
+  <div class="sec-head">
+    <span class="sec-num">03</span>
+    <h2>互動拆解器：OIDC 身分換發與信任策略驗證</h2>
+  </div>
+  <p class="sec-sub">切換部署平台並改動 Token 宣告、時鐘偏移與 KMS Encryption Context，逐層觀察 IAM 控制面在哪一關放行或攔截。</p>
+    <p>光看架構圖容易把 Workload Identity 當成黑盒，實務排錯時幾乎所有 <code>AccessDenied</code> 或跨權限漏洞都藏在<strong>身分斷言的幾個欄位</strong>與 <strong>Trust Policy 條件比對</strong>之間。下方拆解器會依你選擇的部署平台與竄改條件，逐欄攤開 OIDC Token、IAM 信任策略檢查、以及最後是否成功換發短效憑證並解密 KMS Secret。</p>
+
+  <div class="demo" id="demo-oidc-decomposer">
+    <div class="demo-bar">
+      <span class="label">互動 · Workload Identity 換發拆解器</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;color:var(--text-2)">切換平台或竄改宣告，觀察哪一關擋下越權請求</span>
+    </div>
+    <div class="demo-body">
+      <div class="s2s-ctl-head">
+        <div class="seg" id="dec-plat-seg" role="group" aria-label="部署平台">
+          <button type="button" data-plat="eks-irsa" aria-pressed="true">EKS IRSA</button>
+          <button type="button" data-plat="eks-pod-id" aria-pressed="false">EKS Pod Identity</button>
+          <button type="button" data-plat="gke-wif" aria-pressed="false">GKE WIF</button>
+          <button type="button" data-plat="github-oidc" aria-pressed="false">GitHub OIDC</button>
+        </div>
+        <button type="button" class="btn" id="dec-reset">重置</button>
+      </div>
+
+      <div class="s2s-ctl-grid">
+        <div class="s2s-field">
+          <div class="s2s-field-top">
+            <label for="dec-sa-sel">工作負載主體（sub 宣告）</label>
+          </div>
+          <select id="dec-sa-sel" class="s2s-select">
+            <option value="matched">合法：prod / checkout-sa（完全匹配策略）</option>
+            <option value="wrong-ns">竄改：staging / checkout-sa（跨 Namespace 冒充）</option>
+            <option value="wrong-sa">竄改：prod / debug-shell（未授權 ServiceAccount）</option>
+          </select>
+        </div>
+
+        <div class="s2s-field">
+          <div class="s2s-field-top">
+            <label for="dec-aud-sel">目標受眾（aud 宣告）</label>
+          </div>
+          <select id="dec-aud-sel" class="s2s-select">
+            <option value="valid">合法：與雲端 STS 預期 Audience 一致</option>
+            <option value="mismatch">竄改：拿給內部 API 的 Token 重放打 STS</option>
+          </select>
+        </div>
+
+        <div class="s2s-field">
+          <div class="s2s-field-top">
+            <label for="dec-elapsed">Token 簽發後經過時間（總壽命 60m）</label>
+            <span class="s2s-field-val" id="dec-elapsed-val">12 分鐘</span>
+          </div>
+          <input type="range" id="dec-elapsed" class="s2s-range" min="0" max="90" step="3" value="12">
+        </div>
+
+        <div class="s2s-field">
+          <div class="s2s-field-top">
+            <label for="dec-max-ttl">IAM Role MaxSessionDuration 上限</label>
+            <span class="s2s-field-val" id="dec-max-ttl-val">60 分鐘</span>
+          </div>
+          <input type="range" id="dec-max-ttl" class="s2s-range" min="15" max="360" step="15" value="60">
+        </div>
+
+        <div class="s2s-field" style="grid-column: 1 / -1;">
+          <div class="s2s-field-top">
+            <label for="dec-kms-sel">呼叫 KMS 解密 Secret 時附帶的 EncryptionContext（AAD）</label>
+          </div>
+          <select id="dec-kms-sel" class="s2s-select">
+            <option value="match">一致：env=prod, service=checkout（符合信封認證標籤）</option>
+            <option value="tampered">不符：缺少或改寫為 env=staging（模擬跨環境密文置換）</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="s2s-dec-layers">
+        <div class="s2s-dec-card">
+          <div class="s2s-dec-title">
+            <span>LAYER 1 · 平台簽發之身分斷言欄位（Projected Assertion / JWT Claims）</span>
+            <span class="s2s-pill ns-wait" id="dec-l1-badge">OIDC JWT</span>
+          </div>
+          <div class="s2s-claim-grid">
+            <div class="s2s-claim-cell" id="dec-box-iss">
+              <div class="s2s-claim-key">iss（信任簽發者）</div>
+              <div class="s2s-claim-val" id="dec-c-iss">—</div>
+            </div>
+            <div class="s2s-claim-cell" id="dec-box-sub">
+              <div class="s2s-claim-key">sub（工作負載主體）</div>
+              <div class="s2s-claim-val" id="dec-c-sub">—</div>
+            </div>
+            <div class="s2s-claim-cell" id="dec-box-aud">
+              <div class="s2s-claim-key">aud（預期受眾）</div>
+              <div class="s2s-claim-val" id="dec-c-aud">—</div>
+            </div>
+            <div class="s2s-claim-cell" id="dec-box-exp">
+              <div class="s2s-claim-key">exp（剩餘有效壽命）</div>
+              <div class="s2s-claim-val" id="dec-c-exp">—</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="s2s-dec-card">
+          <div class="s2s-dec-title">
+            <span>LAYER 2 · 雲端控制面信任策略與 KMS 條件逐關檢核</span>
+          </div>
+          <div class="s2s-check-list">
+            <div class="s2s-check-item" id="dec-chk-iss">
+              <div class="s2s-check-name">1. JWKS / 主體</div>
+              <div class="s2s-check-out" id="dec-chk-iss-v">—</div>
+            </div>
+            <div class="s2s-check-item" id="dec-chk-sub">
+              <div class="s2s-check-name">2. sub 範圍</div>
+              <div class="s2s-check-out" id="dec-chk-sub-v">—</div>
+            </div>
+            <div class="s2s-check-item" id="dec-chk-aud">
+              <div class="s2s-check-name">3. aud 比對</div>
+              <div class="s2s-check-out" id="dec-chk-aud-v">—</div>
+            </div>
+            <div class="s2s-check-item" id="dec-chk-exp">
+              <div class="s2s-check-name">4. 效期檢查</div>
+              <div class="s2s-check-out" id="dec-chk-exp-v">—</div>
+            </div>
+            <div class="s2s-check-item" id="dec-chk-kms">
+              <div class="s2s-check-name">5. KMS Context</div>
+              <div class="s2s-check-out" id="dec-chk-kms-v">—</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="s2s-dec-card">
+          <div class="s2s-dec-title">
+            <span>LAYER 3 · STS 換發結果與最小權限有效能力</span>
+            <span class="s2s-pill" id="dec-l3-badge">—</span>
+          </div>
+          <div class="s2s-out-grid">
+            <div class="s2s-out-box">
+              <div class="s2s-out-k">通過檢核數</div>
+              <div class="s2s-out-v" id="dec-out-pass">—</div>
+            </div>
+            <div class="s2s-out-box">
+              <div class="s2s-out-k">實際有效 TTL</div>
+              <div class="s2s-out-v" id="dec-out-ttl">—</div>
+            </div>
+            <div class="s2s-out-box">
+              <div class="s2s-out-k">核發憑證格式</div>
+              <div class="s2s-out-v" id="dec-out-cred">—</div>
+            </div>
+            <div class="s2s-out-box">
+              <div class="s2s-out-k">可執行敏感動作</div>
+              <div class="s2s-out-v" id="dec-out-ops">—</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="status-line" id="dec-status">載入中…</div>
+      <div class="legend">
+        <span><i class="dot ns-ok"></i>驗證通過 / 防護攔截生效</span>
+        <span><i class="dot ns-lock"></i>宣告異常或逾時（觸發攔截）</span>
+        <span><i class="dot ns-wait"></i>受策略上限截斷 / 平台綁定</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>OIDC 身分換發的安全性靠五層串聯：簽發者驗簽、<code>sub</code> 鎖定到 Namespace 與 SA、<code>aud</code> 防跨服務重放、短效 <code>exp</code> 限時，以及解密機密時再加一道 KMS <code>EncryptionContext</code> 防密文置換。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s4">
+  <div class="sec-head">
+    <span class="sec-num">04</span>
+    <h2>Secrets 管理、信封加密與無停機輪替</h2>
+  </div>
+  <p class="sec-sub">當外部 SaaS Key 與傳統資料庫密碼無法消滅時，如何靠 KMS Envelope Encryption、短效憑證與雙版本輪替把風險壓到最低。</p>
+    <p>Workload Identity 能徹底消滅<strong>雲端內部服務</strong>之間的靜態金鑰，但真實系統總有邊界外無法講 IAM 協議的相依項目：第三方金流 API Key（Stripe、Twilio）、Webhook HMAC 簽章密鑰、不支援 IAM 驗證的既有資料庫密碼。針對這類「無法完全消除」的機密，系統設計的目標轉為<strong>集中加密保存、細粒度存取控制、動態短效化，以及零停機自動輪替</strong>。</p>
+
+  <h3>1. Envelope Encryption（信封加密）與 KMS 的角色</h3>
+  <p>不論是 AWS Secrets Manager 搭配 AWS KMS，還是 GCP Secret Manager 搭配 Cloud KMS（CMEK），底層都遵循 <strong>Envelope Encryption（信封加密）</strong>，而不是直接把所有資料丟進 KMS 加密。原因有二：KMS 的硬體安全模組（HSM）API 有 payload 大小上限（例如 AWS KMS 為 4 KB），且每次加解密都要跨網路請求，高併發下很快會撞到吞吐配額與延遲瓶頸。</p>
+  <p>信封加密把金鑰拆成兩層：</p>
+  <ul>
+    <li><strong>KEK（Key Encryption Key，主金鑰）</strong>：永久駐留在雲端 KMS 的 HSM 裡，<strong>明文永遠不離開 KMS</strong>。所有權限控制、輪替策略與審計都掛在 KEK 上。</li>
+    <li><strong>DEK（Data Encryption Key，資料金鑰）</strong>：針對每一筆 Secret（或每一批資料）由 KMS <code>GenerateDataKey</code> 產生的一把專屬對稱金鑰（如 AES-256-GCM）。應用端用明文 DEK 在本機加密資料後<strong>立刻抹除記憶體中的明文 DEK</strong>，只把「密文」和「被 KEK 加密後的 Encrypted DEK」打包存進儲存層。</li>
+    <li><strong>Encryption Context（AAD）</strong>：加密與解密時同時傳入一組非機密的鍵值對（例如 <code>env=prod, service=checkout</code>），透過 AEAD 演算法綁進認證標籤。就算攻擊者偷到整包密文與 Encrypted DEK，少了完全一致的 Context 也無法透過 KMS 還原明文 DEK，同時還會在 CloudTrail 審計日誌中留下上下文紀錄。</li>
+  </ul>
+
+  <div class="s2s-svg-frame">
+    <svg role="img" viewBox="0 0 720 248" style="width:100%;height:auto;font-family:var(--mono)" xmlns="http://www.w3.org/2000/svg">
+      <title>KMS 信封加密結構：KEK 駐留 HSM，僅加密 DEK；密文與加密後 DEK 及 Encryption Context 一起保存</title>
+      <defs>
+        <marker id="s2s-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,1 L9,5 L0,9 z" fill="#6b7078"/>
+        </marker>
+        <marker id="s2s-arr-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,1 L9,5 L0,9 z" fill="#3f6188"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="720" height="248" rx="8" fill="#ffffff"/>
+
+      <!-- Left box: KMS HSM -->
+      <rect x="18" y="22" width="190" height="204" rx="8" fill="#eef2f7" stroke="#3f6188" stroke-width="1.5"/>
+      <text x="113" y="45" text-anchor="middle" font-size="12" font-weight="700" fill="#262a2f">Cloud KMS / HSM</text>
+      <text x="113" y="62" text-anchor="middle" font-size="11" fill="#6b7078">信任邊界：明文永不出境</text>
+      <rect x="36" y="82" width="154" height="58" rx="6" fill="#ffffff" stroke="#3f6188" stroke-width="1.2"/>
+      <text x="113" y="106" text-anchor="middle" font-size="12" font-weight="700" fill="#3f6188">KEK (主金鑰)</text>
+      <text x="113" y="124" text-anchor="middle" font-size="11" fill="#6b7078">IAM + 審計 + 年度輪替</text>
+      <rect x="36" y="156" width="154" height="52" rx="6" fill="#f6f0e7" stroke="#a3743e" stroke-width="1"/>
+      <text x="113" y="177" text-anchor="middle" font-size="11" font-weight="700" fill="#a3743e">核對 AAD Context</text>
+      <text x="113" y="195" text-anchor="middle" font-size="11" fill="#6b7078">env=prod, svc=pay</text>
+
+      <!-- Middle box: App Memory -->
+      <rect x="256" y="22" width="204" height="204" rx="8" fill="#fafaf9" stroke="#dedcd8" stroke-width="1.5"/>
+      <text x="358" y="45" text-anchor="middle" font-size="12" font-weight="700" fill="#262a2f">工作負載記憶體</text>
+      <text x="358" y="62" text-anchor="middle" font-size="11" fill="#6b7078">短暫存在，用畢清除</text>
+      <rect x="274" y="82" width="168" height="48" rx="6" fill="#eef4f1" stroke="#4d7d68" stroke-width="1.2"/>
+      <text x="358" y="103" text-anchor="middle" font-size="12" font-weight="700" fill="#4d7d68">明文 DEK (AES-256)</text>
+      <text x="358" y="120" text-anchor="middle" font-size="11" fill="#6b7078">本機高速加解密</text>
+      <rect x="274" y="150" width="168" height="58" rx="6" fill="#ffffff" stroke="#dedcd8" stroke-width="1.2"/>
+      <text x="358" y="174" text-anchor="middle" font-size="12" font-weight="700" fill="#262a2f">Secret 明文</text>
+      <text x="358" y="193" text-anchor="middle" font-size="11" fill="#6b7078">只在連線建立時使用</text>
+
+      <!-- Right box: Secret Store Envelope -->
+      <rect x="508" y="22" width="194" height="204" rx="8" fill="#ffffff" stroke="#dedcd8" stroke-width="1.5"/>
+      <text x="605" y="45" text-anchor="middle" font-size="12" font-weight="700" fill="#262a2f">Secrets Store 信封</text>
+      <text x="605" y="62" text-anchor="middle" font-size="11" fill="#6b7078">落盤靜態儲存</text>
+      <rect x="524" y="82" width="162" height="42" rx="6" fill="#eef2f7" stroke="#cdd9e6" stroke-width="1.2"/>
+      <text x="605" y="107" text-anchor="middle" font-size="11.5" font-weight="700" fill="#3f6188">Encrypted DEK</text>
+      <rect x="524" y="132" width="162" height="42" rx="6" fill="#f6f5f3" stroke="#dedcd8" stroke-width="1.2"/>
+      <text x="605" y="157" text-anchor="middle" font-size="11.5" font-weight="700" fill="#262a2f">Ciphertext + GCM Tag</text>
+      <rect x="524" y="182" width="162" height="30" rx="6" fill="#f6f0e7" stroke="#a3743e" stroke-width="1"/>
+      <text x="605" y="201" text-anchor="middle" font-size="11" fill="#a3743e">Version: AWSCURRENT</text>
+
+      <!-- Arrows -->
+      <line x1="208" y1="106" x2="254" y2="106" stroke="#3f6188" stroke-width="1.5" marker-end="url(#s2s-arr-acc)"/>
+      <text x="231" y="98" text-anchor="middle" font-size="11" fill="#3f6188">Decrypt</text>
+      <line x1="460" y1="106" x2="506" y2="106" stroke="#6b7078" stroke-width="1.5" marker-start="url(#s2s-arr)"/>
+      <text x="483" y="98" text-anchor="middle" font-size="11" fill="#6b7078">讀信封</text>
+      <line x1="358" y1="130" x2="358" y2="148" stroke="#4d7d68" stroke-width="1.5" marker-end="url(#s2s-arr)"/>
+    </svg>
+  </div>
+  <p class="cap">信封加密讓 KMS 只處理極小的 DEK：即使儲存層外洩，缺少 KEK 的 IAM 權限與正確 EncryptionContext 也無法還原任何機密；同時工作負載可搭配有時間與次數上限的 Data Key Caching 降低 KMS 配額壓力。</p>
+
+  <h3>2. 主流 Secrets 管理服務與短效動態憑證</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>方案</th>
+          <th>核心強項</th>
+          <th>版本與輪替模型</th>
+          <th>典型適用場景</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>AWS Secrets Manager</strong></td>
+          <td>與 RDS / Redshift / KMS 深度整合</td>
+          <td class="hl">標籤指標（<code>AWSCURRENT</code> / <code>AWSPENDING</code> / <code>AWSPREVIOUS</code>）＋ Lambda 自動輪替</td>
+          <td>AWS 原生架構的 DB 密碼、第三方 API Key 定期輪替</td>
+        </tr>
+        <tr>
+          <td><strong>GCP Secret Manager</strong></td>
+          <td>不可變版本控管、全球多區複製</td>
+          <td class="hl">不可變版本號（<code>v1</code>, <code>v2</code>, <code>latest</code>）＋ Pub/Sub 輪替通知事件</td>
+          <td>需要嚴格 pin 版本號、確保部署可重現的 GCP 服務</td>
+        </tr>
+        <tr>
+          <td><strong>動態短效憑證</strong><br>（RDS IAM Auth / Vault Dynamic Secrets）</td>
+          <td class="hl">完全沒有長期靜態密碼可偷</td>
+          <td>每次連線現簽 15 分鐘 Token 或動態建立有時限的 DB 帳號，過期自動回收</td>
+          <td>高安全等級資料庫、多服務隔離存取與短期維運除錯</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">能用動態短效憑證（例如 RDS IAM Auth 或 Cloud SQL IAM Auth）就不要存靜態密碼；存下來的靜態機密則必須納入集中版本管理與自動輪替。</p>
+
+  <h3>3. 無停機輪替（Zero-Downtime Rotation）：為什麼單版本覆蓋必釀災</h3>
+  <p>許多團隊第一次做自動輪替，是直接把資料庫密碼改成新密碼、再覆寫 Secrets Manager。結果是<strong>線上正在跑的數百個容器還在用快取的舊密碼開新連線，瞬間全部報 <code>Access Denied</code></strong>。標準解是<strong>雙版本並存（Dual-Secret / Alternating Users）</strong>四階段輪替：</p>
+
+  <div class="s2s-rot-lane">
+    <div class="lh">階段</div><div class="lh">輪替器（Lambda / Job）</div><div class="lh">Secrets Manager</div><div class="lh">資料庫 / 下游</div><div class="lh">線上應用 Pod</div>
+    <div class="lt">t1</div>
+    <div class="lc act">產生新密碼（v2）</div>
+    <div class="lc">寫入 <code>AWSPENDING</code>（v2）</div>
+    <div class="lc">仍只認 v1（<code>AWSCURRENT</code>）</div>
+    <div class="lc">正常使用 v1</div>
+    <div class="lt">t2</div>
+    <div class="lc act">寫入下游並驗證連線</div>
+    <div class="lc">v1=CURRENT，v2=PENDING</div>
+    <div class="lc warn"><strong>同時接受 v1 與 v2</strong>（雙帳號／雙密鑰）</div>
+    <div class="lc">平滑無感，v1 持續有效</div>
+    <div class="lt">t3</div>
+    <div class="lc ok">檢核通過，切換標籤</div>
+    <div class="lc ok">v2→<code>CURRENT</code>，v1→<code>PREVIOUS</code></div>
+    <div class="lc warn">寬限窗內仍維持接受 v1</div>
+    <div class="lc act">快取過期或遇驗證錯誤，主動重拉 v2</div>
+    <div class="lt">t4</div>
+    <div class="lc">寬限期滿，停用舊憑證</div>
+    <div class="lc">保留稽核版本紀錄</div>
+    <div class="lc ok">撤銷 v1，只認 v2</div>
+    <div class="lc ok">全量切至 v2，零 500 切換完成</div>
+  </div>
+  <p class="cap">關鍵在 t2 到 t3 的「雙憑證重疊寬限窗」：下游在切換後一段時間內同時接受新舊兩把金鑰，並由應用端在快取 TTL 到期或收到認證失敗時自動重抓新版，才能真正零停機。</p>
+
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">陷阱</span>把 Secret 寫進靜態環境變數，或每次請求直打 Secrets Manager</div>
+    <p>兩個極端都會出事：若只在容器啟動時透過 K8s <code>envFrom</code> 把 Secret 注入環境變數，輪替發生時線上行程永遠讀不到新密碼，被迫重啟全體 Pod；反過來若完全不做快取、每個 HTTP 請求都呼叫 Secrets Manager，不僅增加數十毫秒延遲，更會在流量尖峰或全叢集擴容時打爆 API 配額造成級聯故障。正確模式是<strong>SDK 本機記憶體快取（搭配 TTL）＋ 遇到認證錯誤（401 / DB Auth Fail）立即強制刷新重試一次</strong>。</p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>無法消滅的靜態機密交給 Secrets Manager 搭配 KMS 信封加密（KEK 駐 HSM、DEK 加密資料、EncryptionContext 防置換），並靠雙版本重疊寬限窗＋應用端快取失效重拉達成零停機自動輪替。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s5">
+  <div class="sec-head">
+    <span class="sec-num">05</span>
+    <h2>服務間授權與爆炸半徑設計</h2>
+  </div>
+  <p class="sec-sub">身分認證只回答「你是誰」；用三層授權防線與爆炸半徑公式，決定單一服務淪陷時最多只能傷到哪裡。</p>
+    <p>拿到了短效的 Workload Identity 憑證，只代表系統確認了<strong>Authentication（你是 <code>checkout-service</code>）</strong>；但如果沒有嚴謹的<strong>Authorization（誰可以呼叫誰、能對哪些資料做什麼動作）</strong>，只要任何一個邊緣服務出現遠端程式碼執行漏洞，攻擊者依然能順著內網橫向移動，搬走整個資料庫。</p>
+
+  <h3>三層服務間授權防線（Defense in Depth）</h3>
+  <p>成熟的微服務架構不會把「誰可以呼叫誰」只押在單一層，而是拆成三道互相兜底的防線：</p>
+  <ol>
+    <li><strong>雲端資源與 IAM 策略層（Control-Plane AuthZ）</strong>：嚴格奉行<strong>一服務一身分</strong>（One Service, One Role / SA），並從三個維度收窄權限：精準的 <code>Action</code>（禁用 <code>s3:*</code>、<code>kms:*</code>）、限定前綴的 <code>Resource</code>（例如只給 <code>arn:aws:s3:::orders-prod/checkout/*</code>），以及 <code>Condition</code>（限定 <code>aws:SourceVpc</code>、<code>kms:EncryptionContext</code> 或 ABAC 的 <code>aws:PrincipalTag</code>）。跨帳號委派時必須檢查 <code>aws:SourceAccount</code> / <code>aws:SourceArn</code> 防止 Confused Deputy 攻擊。</li>
+    <li><strong>網路與 Service Mesh 層（L4 / L7 AuthZ）</strong>：在 Kubernetes 中先以 <code>NetworkPolicy</code> 鎖住 L3/L4 拓樸（<code>checkout</code> Pod 只能連 <code>payment</code> 的 8443 埠，不能直連 <code>ledger-db</code>），再於 L7 透過 Mesh 的 <code>AuthorizationPolicy</code> 驗證 mTLS 憑證中的 SPIFFE ID，精確放行 <code>POST /v1/charges</code> 而拒絕 <code>DELETE</code> 或管理端點。如「TLS 與 HTTPS 基礎篇」所述，mTLS 憑證只解決認證，L7 授權規則仍必須明確宣告為 deny-by-default 白名單。</li>
+    <li><strong>應用層上下文與委派授權（Application-Layer AuthZ）</strong>：服務間呼叫必須嚴格區分「系統背景批次（純服務身分，對應「OAuth 2.0 與 OIDC 篇」的 Client Credentials 場景）」與「代表某位終端使用者（Delegated User Context）」。當 <code>api-gateway</code> 幫使用者 A 呼叫 <code>order-service</code> 再轉呼 <code>billing-service</code> 時，必須沿路傳遞已簽章的使用者上下文或做 <strong>Scope Attenuation（權限遞減交換）</strong>，避免下游看到呼叫者是可信微服務就跳過資源擁有權檢查——這與「Agent Tool Gateway 安全篇」防範越權代理的原則完全一致。</li>
+  </ol>
+
+  <h3>爆炸半徑（Blast Radius）的量化拆解</h3>
+  <p>在系統設計評審與安全演練時，與其籠統地說「更安全」，不如把單次憑證外洩的最大預期傷害拆成三個可獨立壓縮的工程維度：</p>
+
+  <div class="formula">Blast Radius = Exposure Window &times; Reachable Scope &times; Action Privilege</div>
+
+  <p>公式中的三個因子各自對應一組具體設計手段：縮短 <var>Exposure Window</var> 靠分鐘級短效憑證、自動輪替與即時會話吊銷；縮小 <var>Reachable Scope</var> 靠一服務一身分、NetworkPolicy 隔離與 Resource 條件白名單；壓低 <var>Action Privilege</var> 則靠讀寫分離身分、高危操作拆分獨立 Role，以及禁止萬用字元權限。只要其中任一項未收緊（例如用了 15 分鐘短效 Token，卻綁在一張 <code>AdministratorAccess</code> Role 上），爆炸半徑依然不可控。</p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>真實外洩情境</th>
+          <th>靜態長期金鑰的後果</th>
+          <th>Workload Identity ＋ 授權防線如何壓縮爆炸半徑</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>誤把設定檔推進 Git 倉庫</strong></td>
+          <td>掃描器數分鐘內撿走金鑰，暴露至人工察覺並全線更換為止</td>
+          <td class="hl">倉庫裡根本不存在雲端金鑰，外洩面直接歸零</td>
+        </tr>
+        <tr>
+          <td><strong>應用存在 SSRF 漏洞</strong></td>
+          <td>若開 IMDSv1 或讀環境變數檔，整台主機權限被一次打包</td>
+          <td class="hl">IMDSv2 強制 <code>PUT</code> 標頭＋<code>HopLimit=1</code>，SSRF 無法換發憑證</td>
+        </tr>
+        <tr>
+          <td><strong>容器 RCE 讀走執行期憑證</strong></td>
+          <td>長期金鑰被帶出容器外，攻擊者可從任意公網持續提權與撈資料</td>
+          <td class="hl">Token 剩餘 TTL 僅數十分鐘，且 <code>aws:SourceVpc</code> 條件限制離網即失效</td>
+        </tr>
+        <tr>
+          <td><strong>單一微服務遭攻陷橫向移動</strong></td>
+          <td>共用高權限 DB 帳號與寬鬆內網，一次打穿全部下游資料表</td>
+          <td class="hl">NetworkPolicy ＋ L7 SPIFFE 白名單 ＋ 獨立最小權限 Role 關死在單一服務</td>
+        </tr>
+        <tr>
+          <td><strong>懷疑外洩需緊急吊銷憑證</strong></td>
+          <td>多服務共用同一把金鑰，立即吊銷等同親手打掛線上服務</td>
+          <td class="hl">對單一 Role 加 Deny 條件（按簽發時間 <code>aws:TokenIssueTime</code> 切斷舊會話）或走雙版本快速切換，不波及鄰居</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">止血速度與爆炸半徑一體兩面：獨立身分加上短效憑證，讓事故回應從「不敢撤銷共用金鑰」變成「精準切斷單一工作負載的舊會話」。</p>
+
+  <div class="oneliner">
+    <b>一句話答法</b>服務間安全靠「短效身分（壓縮時間窗）＋ 最小權限與三層授權（壓縮可觸及範圍與動作權限）」共同收窄爆炸半徑，並確保一服務一身分讓緊急止血不必波及無辜服務。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s6">
+  <div class="sec-head">
+    <span class="sec-num">06</span>
+    <h2>互動並排實驗室：靜態金鑰 vs 短效 Workload Identity</h2>
+  </div>
+  <p class="sec-sub">同一場外洩事故同時餵給兩種架構，即時比較暴露時間窗、可觸及下游範圍、緊急撤換代價與 STS 換發負擔。</p>
+    <p>把同一場憑證外洩事件，同時輸入「傳統靜態長期金鑰（共用高權限帳號）」與「短效 Workload Identity（最小權限＋IMDSv2／Pod Identity）」兩種架構。你可以調整外洩途徑、輪替週期、短效 TTL、監控偵測速度與下游敏感服務數，即時觀察<strong>暴露時間窗的落差</strong>，以及把 TTL 壓得過短時在 STS 控制面換發頻率上的真實工程折衷。</p>
+
+  <div class="demo" id="demo-blast-compare">
+    <div class="demo-bar">
+      <span class="label">互動 · 爆炸半徑並排實驗室</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;color:var(--text-2)">同一組事故參數，對照靜態長期金鑰與短效 Workload Identity</span>
+    </div>
+    <div class="demo-body">
+      <div class="s2s-ctl-head">
+        <div class="seg" id="cmp-vec-seg" role="group" aria-label="外洩途徑">
+          <button type="button" data-vec="runtime" aria-pressed="true">執行期外洩（RCE / 日誌）</button>
+          <button type="button" data-vec="ssrf" aria-pressed="false">SSRF 打 Metadata</button>
+          <button type="button" data-vec="repo" aria-pressed="false">誤推 Git 倉庫</button>
+        </div>
+        <button type="button" class="btn" id="cmp-reset">重置</button>
+      </div>
+
+      <div class="s2s-ctl-grid">
+        <div class="s2s-field">
+          <div class="s2s-field-top">
+            <label for="cmp-rot-days">左側：靜態金鑰人工輪替週期</label>
+            <span class="s2s-field-val" id="cmp-rot-days-val">90 天</span>
+          </div>
+          <input type="range" id="cmp-rot-days" class="s2s-range" min="7" max="365" step="1" value="90">
+        </div>
+
+        <div class="s2s-field">
+          <div class="s2s-field-top">
+            <label for="cmp-ttl-min">右側：Workload Identity 短效 TTL</label>
+            <span class="s2s-field-val" id="cmp-ttl-min-val">60 分鐘</span>
+          </div>
+          <input type="range" id="cmp-ttl-min" class="s2s-range" min="15" max="360" step="15" value="60">
+        </div>
+
+        <div class="s2s-field">
+          <div class="s2s-field-top">
+            <label for="cmp-detect-hr">監控發現異常並介入時間（MTTD）</label>
+            <span class="s2s-field-val" id="cmp-detect-hr-val">6 小時</span>
+          </div>
+          <input type="range" id="cmp-detect-hr" class="s2s-range" min="1" max="72" step="1" value="6">
+        </div>
+
+        <div class="s2s-field">
+          <div class="s2s-field-top">
+            <label for="cmp-svcs">系統內敏感下游服務／資料表數</label>
+            <span class="s2s-field-val" id="cmp-svcs-val">8 個</span>
+          </div>
+          <input type="range" id="cmp-svcs" class="s2s-range" min="2" max="12" step="1" value="8">
+        </div>
+      </div>
+
+      <div class="s2s-cmp-grid">
+        <div class="s2s-cmp-card naive">
+          <div class="s2s-cmp-title">
+            <span>靜態長期金鑰（共用帳號）</span>
+            <span class="s2s-pill ns-bad" id="cmp-l-badge">高暴露</span>
+          </div>
+          <div class="s2s-kpi-grid">
+            <div class="s2s-kpi-cell">
+              <div class="s2s-kpi-k">實際暴露時間窗</div>
+              <div class="s2s-kpi-v" id="cmp-l-win">—</div>
+              <div class="s2s-kpi-s" id="cmp-l-win-sub">—</div>
+            </div>
+            <div class="s2s-kpi-cell">
+              <div class="s2s-kpi-k">可觸及敏感下游</div>
+              <div class="s2s-kpi-v" id="cmp-l-svcs">—</div>
+              <div class="s2s-kpi-s" id="cmp-l-svcs-sub">—</div>
+            </div>
+            <div class="s2s-kpi-cell">
+              <div class="s2s-kpi-k">暴露窗內潛在惡意呼叫</div>
+              <div class="s2s-kpi-v" id="cmp-l-calls">—</div>
+              <div class="s2s-kpi-s" id="cmp-l-calls-sub">—</div>
+            </div>
+            <div class="s2s-kpi-cell">
+              <div class="s2s-kpi-k">直接吊銷之誤傷比例</div>
+              <div class="s2s-kpi-v" id="cmp-l-break">—</div>
+              <div class="s2s-kpi-s" id="cmp-l-break-sub">—</div>
+            </div>
+          </div>
+          <div class="s2s-cmp-note" id="cmp-l-note">—</div>
+        </div>
+
+        <div class="s2s-cmp-card modern">
+          <div class="s2s-cmp-title">
+            <span>短效 Workload Identity（最小權限）</span>
+            <span class="s2s-pill ns-ok" id="cmp-r-badge">受控</span>
+          </div>
+          <div class="s2s-kpi-grid">
+            <div class="s2s-kpi-cell">
+              <div class="s2s-kpi-k">實際暴露時間窗</div>
+              <div class="s2s-kpi-v" id="cmp-r-win">—</div>
+              <div class="s2s-kpi-s" id="cmp-r-win-sub">—</div>
+            </div>
+            <div class="s2s-kpi-cell">
+              <div class="s2s-kpi-k">可觸及敏感下游</div>
+              <div class="s2s-kpi-v" id="cmp-r-svcs">—</div>
+              <div class="s2s-kpi-s" id="cmp-r-svcs-sub">—</div>
+            </div>
+            <div class="s2s-kpi-cell">
+              <div class="s2s-kpi-k">暴露窗內潛在惡意呼叫</div>
+              <div class="s2s-kpi-v" id="cmp-r-calls">—</div>
+              <div class="s2s-kpi-s" id="cmp-r-calls-sub">—</div>
+            </div>
+            <div class="s2s-kpi-cell">
+              <div class="s2s-kpi-k">STS 換發負載（200 Pods）</div>
+              <div class="s2s-kpi-v" id="cmp-r-sts">—</div>
+              <div class="s2s-kpi-s" id="cmp-r-sts-sub">—</div>
+            </div>
+          </div>
+          <div class="s2s-cmp-note" id="cmp-r-note">—</div>
+        </div>
+      </div>
+
+      <div class="s2s-delta-panel">
+        <div class="s2s-delta-head">
+          <span>暴露時間軸並排視覺化（對數刻度，方便同框對照分鐘級與小時級差異）</span>
+          <span class="s2s-delta-stat"><span id="cmp-delta-win">—</span> ｜ <span id="cmp-delta-blast">—</span></span>
+        </div>
+        <svg id="cmp-svg" role="img" viewBox="0 0 680 112" style="width:100%;height:auto;font-family:var(--mono)" xmlns="http://www.w3.org/2000/svg">
+          <title>靜態長期金鑰與短效 Workload Identity 外洩暴露時間軸對照</title>
+          <rect x="0" y="0" width="680" height="112" rx="6" fill="#ffffff" stroke="#ecebe8" stroke-width="1"/>
+          <text x="14" y="34" font-size="11.5" fill="#6b7078">靜態金鑰</text>
+          <rect x="96" y="18" width="554" height="22" rx="4" fill="#fafaf9" stroke="#ecebe8" stroke-width="1"/>
+          <rect id="cmp-svg-l-rect" x="96" y="18" width="220" height="22" rx="4" fill="#f6ecea" stroke="#a8554f" stroke-width="1.2"/>
+          <text id="cmp-svg-l-txt" x="104" y="33" font-size="11" font-weight="700" fill="#a8554f">—</text>
+
+          <text x="14" y="72" font-size="11.5" fill="#6b7078">短效身分</text>
+          <rect x="96" y="56" width="554" height="22" rx="4" fill="#fafaf9" stroke="#ecebe8" stroke-width="1"/>
+          <rect id="cmp-svg-r-rect" x="96" y="56" width="60" height="22" rx="4" fill="#eef4f1" stroke="#4d7d68" stroke-width="1.2"/>
+          <text id="cmp-svg-r-txt" x="104" y="71" font-size="11" font-weight="700" fill="#4d7d68">—</text>
+
+          <line id="cmp-svg-det-line" x1="280" y1="10" x2="280" y2="88" stroke="#3f6188" stroke-width="1.5" stroke-dasharray="4 3"/>
+          <text id="cmp-svg-det-txt" x="284" y="103" font-size="11" fill="#3f6188">MTTD 介入線</text>
+        </svg>
+      </div>
+
+      <div class="status-line" id="cmp-status">載入中…</div>
+      <div class="legend">
+        <span><i class="dot ns-bad"></i>靜態長期金鑰暴露 / 橫向失控風險</span>
+        <span><i class="dot ns-ok"></i>短效身分自動過期或外洩途徑被阻斷</span>
+        <span><i class="dot ns-wait"></i>MTTD 人工監控介入時間點</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>把 TTL 縮到 15–60 分鐘能讓執行期外洩在監控發現前就自動失效，並消滅 Repo 與 SSRF 兩大靜態外洩面；代價是 STS 換發請求量隨 Pod 數與短 TTL 線性上升，必須搭配本機快取與預先續期（例如 80% TTL 提早刷新）避開控制面限流。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s7">
+  <div class="sec-head">
+    <span class="sec-num">07</span>
+    <h2>架構選型決策矩陣與落地陷阱</h2>
+  </div>
+  <p class="sec-sub">依部署平台、信任域與合規要求挑選身分與機密方案，避開線上最常釀成事故的四個反模式。</p>
+    <p>實務落地時沒有單一銀彈：部署平台、是否跨信任域、以及合規審計要求決定了你該選哪一套身分與機密組合。下表依場景整理出可直接照搬的架構決策矩陣。</p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>部署平台與信任域</th>
+          <th>建議 Workload Identity</th>
+          <th>Secrets / 憑證管理</th>
+          <th>授權與合規補強</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>單雲 AWS（ECS / EKS）</strong></td>
+          <td class="hl">ECS Task Role；EKS 優先用 Pod Identity（舊叢集用 IRSA）</td>
+          <td>RDS 優先 IAM Auth；外部 Key 放 AWS Secrets Manager ＋ KMS CMEK</td>
+          <td>鎖節點 IMDSv2 <code>HopLimit=1</code>；Session Tags 做 ABAC 隔離</td>
+        </tr>
+        <tr>
+          <td><strong>單雲 GCP（GKE / Cloud Run）</strong></td>
+          <td class="hl">Workload Identity Federation for GKE（直接授權 KSA）；Cloud Run 綁專屬 SA</td>
+          <td>GCP Secret Manager 鎖定版本號 ＋ Cloud KMS CMEK</td>
+          <td>搭配 Pub/Sub 輪替通知；VPC Service Controls 封鎖資料外帶</td>
+        </tr>
+        <tr>
+          <td><strong>跨雲 / 地端混合叢集</strong></td>
+          <td class="hl">SPIFFE / SPIRE 簽發 X.509 SVID ＋ OIDC Federation 換發雲端 STS</td>
+          <td>HashiCorp Vault（Dynamic Secrets）或跨雲 KMS 聯邦</td>
+          <td>以統一的 SPIFFE ID 作為 Mesh 與雲端邊界的共用主體</td>
+        </tr>
+        <tr>
+          <td><strong>外部 CI/CD（GitHub / GitLab）</strong></td>
+          <td class="hl">CI OIDC Provider ＋ IAM Trust Policy 鎖定 <code>repo</code> 與 <code>ref:main</code></td>
+          <td>零長期部署金鑰；僅於部署期換發 15 分鐘短效 Role</td>
+          <td>區分 PR 預覽 Role（唯讀）與正式發佈 Role（受分支保護條件限制）</td>
+        </tr>
+        <tr>
+          <td><strong>金融 / 高合規審計（PCI / SOC2）</strong></td>
+          <td class="hl">短效身分（TTL ≤ 60m）＋ mTLS 雙向連線綁定</td>
+          <td>客戶自管金鑰（CMEK / HSM）＋ 強制 EncryptionContext ＋ 雙版本自動輪替</td>
+          <td>強制 VPC Endpoint 存取 KMS/STS，所有解密事件進不可竄改審計日誌</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">決策口訣：先問「能不能徹底不要靜態金鑰（Workload Identity / Dynamic Secrets）」，做不到才放進 Secrets Manager 並強制信封加密與雙版本輪替。</p>
+
+  <h3>線上最常釀成事故的四個落地陷阱</h3>
+  <div class="trap">
+    <span class="tn">陷阱 01</span>
+    <div><strong>把 Secrets Manager 當成即時 KV 每次請求直查</strong>：沒做本機記憶體快取，遇到大促流量或全叢集重啟時瞬間撞上 API Rate Limit 或 KMS <code>Decrypt</code> 配額，引發級聯逾時。解法是在 SDK 層做 TTL 快取＋遇認證失敗才主動失效重拉。</div>
+  </div>
+  <div class="trap">
+    <span class="tn">陷阱 02</span>
+    <div><strong>開了 IRSA / Pod Identity 卻漏關節點 IMDSv1 或維持 <code>HopLimit=2</code></strong>：攻擊者只要透過 SSRF 或容器內執行指令打 <code>169.254.169.254</code>，立刻跳出 Pod 權限邊界接管整台 Worker Node Role。</div>
+  </div>
+  <div class="trap">
+    <span class="tn">陷阱 03</span>
+    <div><strong>自動輪替只改 Secrets Manager，應用端卻用靜態 Env Var 啟動注入</strong>：Pod 必須全體滾動重啟才吃得到新密碼，而且單版本直接覆蓋會讓還沒重啟的舊 Pod 瞬間爆出大面積 500 錯誤。</div>
+  </div>
+  <div class="trap">
+    <span class="tn">陷阱 04</span>
+    <div><strong>所有服務共用一把「萬能 Role」或共享資料庫帳號</strong>：就算導入了短效憑證，只要任一低敏感服務被攻陷，攻擊者仍能橫向存取核心帳務資料；事故後 CloudTrail 與 DB 稽核也無從區分肇事來源。</div>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>架構選型的優先序是「原生 Workload Identity → 動態短效憑證 → Secrets Manager＋雙版本輪替」，落地必查四件事：本機快取、IMDSv2 封鎖、熱重載雙版本、以及一服務一身分。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s8">
+  <div class="sec-head">
+    <span class="sec-num">08</span>
+    <h2>面試高頻考題與一句話總結</h2>
+  </div>
+  <p class="sec-sub">五道直擊系統設計深水區的追問，把無金鑰架構、信封加密與零停機輪替講到到位。</p>
+    <details class="faq" open>
+    <summary><span class="q">Q1</span><span>已經導入 Service Mesh 的 mTLS，為什麼還需要雲端 Workload Identity（如 IRSA / GKE WIF）？</span><span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>兩者解決的是不同信任域的問題。Service Mesh 的 mTLS（如「TLS 與 HTTPS 基礎篇」所述）靠私有 CA 與 SPIFFE ID 解決<strong>叢集內部服務對服務</strong>的傳輸加密與雙向認證；但當 Pod 需要存取<strong>雲端託管資源</strong>（S3、DynamoDB、KMS、Cloud SQL、Pub/Sub）時，雲端 API 看的是雲端 IAM 臨時憑證，而不是叢集私有 CA 的 mTLS 憑證。</p>
+      <p>因此實務上兩者是互補的：內部微服務互打靠 Mesh mTLS ＋ L7 <code>AuthorizationPolicy</code>，存取雲端資源與 Secrets Manager 則靠 EKS Pod Identity / IRSA / GKE WIF 換發短效 IAM 憑證。</p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary><span class="q">Q2</span><span>什麼是 Secret Zero 問題？為什麼把解密密鑰放在環境變數或 Kubernetes Secret 不算解決？</span><span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>Secret Zero 指的是「工作負載啟動時需要第一把憑證，才能去向保險庫（Secrets Manager / Vault）領取其他機密」的雞生蛋問題。如果你把那把用來登入保險庫的靜態金鑰放進環境變數或靜態設定檔，它本質上仍是長期金鑰，只是換了地方存放，一樣面臨外洩、難輪替與共用問題。</p>
+      <p>真正的解法是把第一道信任移交給<strong>底層運算平台</strong>（Hypervisor 的 IMDSv2、Kubernetes API Server 簽發的 Projected OIDC JWT、或 TPM / 平台證明機制），讓工作負載在啟動當下自動獲得一份短效、不可偽造的平台身分斷言，再拿去換取雲端臨時憑證。</p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary><span class="q">Q3</span><span>要設計一個「零停機」的資料庫密碼自動輪替流程，會遇到什麼競態問題？該怎麼解？</span><span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>最大的競態問題是「儲存層已經換新密碼、但數百個線上 Pod 的記憶體快取與連線池仍握著舊密碼」。如果在資料庫端直接覆寫原帳號密碼，所有正在擴容或新建連線的 Pod 會立刻大面積失敗。</p>
+      <p>標準解法是<strong>雙使用者／雙版本重疊輪替</strong>（如第 4 節的 Swimlane）：輪替器先建立或更新備用帳號密碼寫入 <code>AWSPENDING</code>，驗證可連上後才切換 <code>AWSCURRENT</code> 標籤，並在寬限期內讓資料庫同時接受新舊兩組憑證；應用端在快取 TTL 到期或收到認證失敗時自動重抓新版憑證重連，等所有舊連線自然排空後再停用舊版本。</p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary><span class="q">Q4</span><span>為什麼 KMS 要用 Envelope Encryption（信封加密）？Encryption Context 有什麼用？</span><span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>KMS 的 HSM API 有資料大小上限且具網路往返與配額限制，不適合直接加密大量或高頻讀取的資料。信封加密讓 KEK 永不離開 HSM，只負責加密／解密很小的對稱資料金鑰 DEK，真正的大宗加解密由應用端拿明文 DEK 在本機完成後立刻抹除。</p>
+      <p><code>EncryptionContext</code> 是寫入 AEAD 認證標籤的額外驗證資料（AAD），例如 <code>env=prod, service=checkout</code>。它有兩個關鍵作用：第一，就算攻擊者把生產環境密文搬到測試環境或另一個服務去呼叫解密，只要 Context 對不上就會失敗；第二，它會完整寫入審計日誌，讓安全團隊看得出每一次解密是哪個服務在什麼脈絡下發起的。</p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary><span class="q">Q5</span><span>假設某個擁有 EKS Pod Identity 的容器被攻陷（RCE），攻擊者偷走了短效 STS Token，系統該如何止血與壓低損失？</span><span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>第一時間要做的不是去重啟所有服務，而是<strong>精準切斷該 Role 的既有會話</strong>：在該服務專屬 IAM Role 掛上一條顯式 Deny 策略，條件設為 <code>aws:TokenIssueTime &lt; 當前時間</code>，所有早於此時間點簽發的短效 Token 立即失效（即使還沒到 TTL），同時只影響這個單一服務的 Role。</p>
+      <p>事前的架構防線則決定了止血前的最大損失：透過 <code>aws:SourceVpc</code> 條件讓被帶出 VPC 外的 Token 當場無效、透過最小權限把可觸及資源鎖死在該服務自己的 prefix 與資料庫帳號、並把 TTL 控制在 15–60 分鐘內讓未察覺的外洩也能快速自癒。</p>
+    </div>
+  </details>
+
+  <div class="oneliner">
+    <b>全篇總結</b>服務間安全的黃金準則是「零長期金鑰（平台背書換發短效身分）＋ 信封加密與雙版本輪替（管好剩餘機密）＋ 一服務一身分與三層授權（把爆炸半徑關進籠子）」。
+  </div>
+</section>
