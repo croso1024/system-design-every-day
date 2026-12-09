@@ -1,0 +1,1084 @@
+<script>
+(function () {
+  "use strict";
+
+  /* (1) 常數與參數表 */
+  var PIPE_DEFAULTS = {
+    preset: "valid",
+    payloadKb: 16,
+    upstreamMs: 45,
+    remoteMode: "local",
+    wafOn: true,
+    authOn: true,
+    quotaOn: true,
+    transformOn: true,
+    telemetryOn: true
+  };
+
+  var REQ_SAMPLES = {
+    valid: {
+      method: "GET",
+      path: "/v2/orders/9841",
+      upstreamPath: "/internal/orders/9841",
+      clientIp: "203.0.113.42",
+      authHeader: "Bearer eyJhbGciOiJSUzI1NiJ9.valid_sub_u882",
+      spoofHeader: "X-Internal-Role: admin",
+      threatType: "none",
+      tokenState: "valid",
+      quotaUsage: 42,
+      quotaLimit: 100
+    },
+    expired: {
+      method: "POST",
+      path: "/v2/orders/9841/cancel",
+      upstreamPath: "/internal/orders/9841/cancel",
+      clientIp: "198.51.100.19",
+      authHeader: "Bearer eyJhbGciOiJSUzI1NiJ9.expired_18m_ago",
+      spoofHeader: "X-Auth-Subject: root",
+      threatType: "none",
+      tokenState: "expired",
+      quotaUsage: 12,
+      quotaLimit: 100
+    },
+    sqli: {
+      method: "GET",
+      path: "/v2/orders?id=1%20OR%201=1--",
+      upstreamPath: "/internal/orders?id=1%20OR%201=1--",
+      clientIp: "192.0.2.77",
+      authHeader: "Bearer eyJhbGciOiJSUzI1NiJ9.valid_sub_u104",
+      spoofHeader: "User-Agent: sqlmap/1.8",
+      threatType: "sqli",
+      tokenState: "valid",
+      quotaUsage: 88,
+      quotaLimit: 100
+    },
+    quota: {
+      method: "POST",
+      path: "/v2/reports/export",
+      upstreamPath: "/internal/reports/export",
+      clientIp: "203.0.113.95",
+      authHeader: "Bearer eyJhbGciOiJSUzI1NiJ9.valid_tenant_t09",
+      spoofHeader: "X-Api-Key: t09-burst-client",
+      threatType: "none",
+      tokenState: "valid",
+      quotaUsage: 105,
+      quotaLimit: 100
+    }
+  };
+
+  var TOPO_DEFAULTS = {
+    clientTypes: 2,
+    serviceCount: 12,
+    teamIndependence: "mid",
+    eastWestMesh: false
+  };
+
+  var CLIENT_LABELS = ["Web App", "iOS / Android", "Partner API", "IoT / Edge"];
+  var BFF_LABELS = ["Web BFF", "Mobile BFF", "Partner BFF"];
+  var SVC_NAMES = ["Orders", "Users", "Billing", "Catalog", "Notify", "Search"];
+
+  /* (2) compute* 純函式 */
+  function clampNum(v, lo, hi, fallback) {
+    var n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    if (n < lo) return lo;
+    if (n > hi) return hi;
+    return n;
+  }
+
+  function round1(v) {
+    return Math.round(v * 10) / 10;
+  }
+
+  // @probe fn       computePipeline
+  // @probe baseline {"preset":"valid","payloadKb":16,"upstreamMs":45,"remoteMode":"local","wafOn":true,"authOn":true,"quotaOn":true,"transformOn":true,"telemetryOn":true}
+  // @probe sweep    {"preset":["valid","sqli"],"payloadKb":[1,512],"upstreamMs":[10,200],"remoteMode":["local","remote"],"wafOn":[false,true],"authOn":[false,true],"quotaOn":[false,true],"transformOn":[false,true],"telemetryOn":[false,true]}
+  function computePipeline(p) {
+    var reqKey = REQ_SAMPLES[p && p.preset] ? p.preset : "valid";
+    var req = REQ_SAMPLES[reqKey];
+    var payloadKb = clampNum(p && p.payloadKb, 1, 512, 16);
+    var upstreamP99Base = clampNum(p && p.upstreamMs, 10, 200, 45);
+    var isRemote = p && p.remoteMode === "remote";
+    var wafOn = Boolean(p && p.wafOn);
+    var authOn = Boolean(p && p.authOn);
+    var quotaOn = Boolean(p && p.quotaOn);
+    var transformOn = Boolean(p && p.transformOn);
+    var telemetryOn = Boolean(p && p.telemetryOn);
+
+    var stages = [];
+    var gwP50 = 0;
+    var gwP99 = 0;
+    var extRpcCount = 0;
+    var bufferKb = 4;
+    var stopped = false;
+    var stoppedAt = "Upstream 正常完成";
+    var finalStatus = 200;
+    var breached = false;
+    var breachReason = "";
+    var activePath = req.path;
+
+    /* Stage 1: Edge WAF */
+    if (wafOn) {
+      var wafP50 = round1(0.8 + payloadKb * 0.004);
+      var wafP99 = round1(1.9 + payloadKb * 0.011);
+      gwP50 += wafP50;
+      gwP99 += wafP99;
+      bufferKb += Math.min(payloadKb, 128);
+      if (req.threatType === "sqli") {
+        stopped = true;
+        stoppedAt = "Edge WAF";
+        finalStatus = 403;
+        stages.push({
+          key: "edge",
+          name: "01 · Edge WAF (OWASP 規則掃描)",
+          tone: "ok",
+          badge: "403 短路防護",
+          p50: wafP50,
+          p99: wafP99,
+          diffs: [
+            { kind: "del", text: "DROP 命中規則 CRS-942100 (SQLi)" },
+            { kind: "add", text: "+ X-WAF-Action: BLOCK" }
+          ],
+          note: "在邊緣即阻斷惡意探測，未消耗 Gateway Auth 與上游算力。"
+        });
+      } else {
+        stages.push({
+          key: "edge",
+          name: "01 · Edge WAF (OWASP 規則掃描)",
+          tone: "ok",
+          badge: "PASS",
+          p50: wafP50,
+          p99: wafP99,
+          diffs: [
+            { kind: "add", text: "+ X-Forwarded-For: " + req.clientIp },
+            { kind: "add", text: "+ X-WAF-Score: clean" }
+          ],
+          note: "無狀態特徵掃描通過，補上客戶端來源 IP 並轉交內層。"
+        });
+      }
+    } else {
+      stages.push({
+        key: "edge",
+        name: "01 · Edge WAF (OWASP 規則掃描)",
+        tone: "lock",
+        badge: "SKIPPED",
+        p50: 0,
+        p99: 0,
+        diffs: [],
+        note: "邊緣防護已關閉，封包直接進入反向代理與 Gateway。"
+      });
+    }
+
+    /* Stage 2: Reverse Proxy TLS & Connection Pool (always present on ingress) */
+    if (!stopped) {
+      var proxyP50 = round1(0.6 + payloadKb * 0.002);
+      var proxyP99 = round1(1.4 + payloadKb * 0.005);
+      gwP50 += proxyP50;
+      gwP99 += proxyP99;
+      var proxyDiffs = [
+        { kind: "add", text: "+ X-Forwarded-Proto: https" },
+        { kind: "del", text: "- 剝除外部偽造 " + req.spoofHeader.split(":")[0] }
+      ];
+      if (telemetryOn) {
+        proxyDiffs.push({ kind: "add", text: "+ X-Request-Id: req-9841-a7f2" });
+        proxyDiffs.push({ kind: "add", text: "+ traceparent: 00-4bf92f...b7ad-01" });
+      }
+      stages.push({
+        key: "proxy",
+        name: "02 · Reverse Proxy (TLS 終止與連線池)",
+        tone: "wait",
+        badge: "TERMINATED",
+        p50: proxyP50,
+        p99: proxyP99,
+        diffs: proxyDiffs,
+        note: "完成 TLS 解密、正規化標頭並移除不可信的外部內部標頭。"
+      });
+    } else {
+      stages.push({
+        key: "proxy",
+        name: "02 · Reverse Proxy (TLS 終止與連線池)",
+        tone: "idle",
+        badge: "未觸及",
+        p50: 0,
+        p99: 0,
+        diffs: [],
+        note: "已在邊緣短路，反向代理層零負載。"
+      });
+    }
+
+    /* Stage 3: AuthN / AuthZ Filter */
+    if (!stopped) {
+      if (authOn) {
+        var authP50 = isRemote ? 4.8 : 0.7;
+        var authP99 = isRemote ? 16.5 : 1.8;
+        gwP50 += authP50;
+        gwP99 += authP99;
+        if (isRemote) extRpcCount += 1;
+        if (req.tokenState === "expired") {
+          stopped = true;
+          stoppedAt = "AuthZ Filter";
+          finalStatus = 401;
+          stages.push({
+            key: "auth",
+            name: "03 · JWT / AuthZ 驗證",
+            tone: "ok",
+            badge: "401 短路防護",
+            p50: authP50,
+            p99: authP99,
+            diffs: [
+              { kind: "del", text: "REJECT exp 已過期 (18m ago)" },
+              { kind: "add", text: "+ WWW-Authenticate: Bearer error=invalid_token" }
+            ],
+            note: isRemote ? "透過同步遠端 Introspection 確認憑證過期並立即拒收。" : "以本地 JWKS 快取驗簽並拒絕過期 Token，省去外部 RPC。"
+          });
+        } else {
+          stages.push({
+            key: "auth",
+            name: "03 · JWT / AuthZ 驗證",
+            tone: isRemote ? "wait" : "ok",
+            badge: isRemote ? "PASS (RPC)" : "PASS (JWKS)",
+            p50: authP50,
+            p99: authP99,
+            diffs: [
+              { kind: "add", text: "+ X-Auth-Subject: u882" },
+              { kind: "add", text: "+ X-Tenant-Plan: pro" }
+            ],
+            note: isRemote ? "同步呼叫遠端 AuthZ 服務驗證，p99 延遲大幅放大。" : "本地 JWKS 公鑰快取驗簽，毫秒級完成身分標準化。"
+          });
+        }
+      } else {
+        stages.push({
+          key: "auth",
+          name: "03 · JWT / AuthZ 驗證",
+          tone: "lock",
+          badge: "SKIPPED",
+          p50: 0,
+          p99: 0,
+          diffs: [],
+          note: "驗證 Filter 已關閉，未確認 Token 有效性即往下傳遞。"
+        });
+      }
+    } else {
+      stages.push({
+        key: "auth",
+        name: "03 · JWT / AuthZ 驗證",
+        tone: "idle",
+        badge: "未觸及",
+        p50: 0,
+        p99: 0,
+        diffs: [],
+        note: "前置階段已短路，略過身分驗證。"
+      });
+    }
+
+    /* Stage 4: Quota / Rate Limit Filter */
+    if (!stopped) {
+      if (quotaOn) {
+        var qP50 = isRemote ? 3.2 : 0.3;
+        var qP99 = isRemote ? 11.4 : 0.9;
+        gwP50 += qP50;
+        gwP99 += qP99;
+        if (isRemote) extRpcCount += 1;
+        if (req.quotaUsage > req.quotaLimit) {
+          stopped = true;
+          stoppedAt = "Quota Filter";
+          finalStatus = 429;
+          stages.push({
+            key: "quota",
+            name: "04 · 租戶配額與限流",
+            tone: "ok",
+            badge: "429 短路防護",
+            p50: qP50,
+            p99: qP99,
+            diffs: [
+              { kind: "del", text: "THROTTLED 105 / 100 rpm" },
+              { kind: "add", text: "+ Retry-After: 12" }
+            ],
+            note: "租戶超過每分鐘配額上限，於入口攔截以保護上游池。"
+          });
+        } else {
+          var rem = req.quotaLimit - req.quotaUsage;
+          stages.push({
+            key: "quota",
+            name: "04 · 租戶配額與限流",
+            tone: isRemote ? "wait" : "ok",
+            badge: isRemote ? "PASS (Redis)" : "PASS (Local)",
+            p50: qP50,
+            p99: qP99,
+            diffs: [
+              { kind: "add", text: "+ X-RateLimit-Remaining: " + rem }
+            ],
+            note: isRemote ? "同步查詢遠端 Redis 配額，精確但增加一次網路往返。" : "本地節點滑動計數通過，延遲極低但跨節點略具誤差。"
+          });
+        }
+      } else {
+        stages.push({
+          key: "quota",
+          name: "04 · 租戶配額與限流",
+          tone: "lock",
+          badge: "SKIPPED",
+          p50: 0,
+          p99: 0,
+          diffs: [],
+          note: "配額限流已關閉，突發流量將直接衝擊後端服務。"
+        });
+      }
+    } else {
+      stages.push({
+        key: "quota",
+        name: "04 · 租戶配額與限流",
+        tone: "idle",
+        badge: "未觸及",
+        p50: 0,
+        p99: 0,
+        diffs: [],
+        note: "前置階段已短路，略過配額扣除。"
+      });
+    }
+
+    /* Stage 5: Schema Validation & Path Transform */
+    if (!stopped) {
+      if (transformOn) {
+        var xP50 = round1(0.5 + payloadKb * 0.009);
+        var xP99 = round1(1.3 + payloadKb * 0.022);
+        gwP50 += xP50;
+        gwP99 += xP99;
+        bufferKb += payloadKb;
+        if (payloadKb > 256) {
+          stopped = true;
+          stoppedAt = "Transform / Schema";
+          finalStatus = 413;
+          stages.push({
+            key: "xform",
+            name: "05 · Schema 校驗與路徑改寫",
+            tone: "ok",
+            badge: "413 短路防護",
+            p50: xP50,
+            p99: xP99,
+            diffs: [
+              { kind: "del", text: "REJECT Payload " + payloadKb + " KB 超過 256 KB 上限" }
+            ],
+            note: "請求 Body 超過閘道安全上限，拒絕緩衝並保護上游記憶體。"
+          });
+        } else {
+          activePath = req.upstreamPath;
+          stages.push({
+            key: "xform",
+            name: "05 · Schema 校驗與路徑改寫",
+            tone: "wait",
+            badge: "REWRITTEN",
+            p50: xP50,
+            p99: xP99,
+            diffs: [
+              { kind: "mod", text: "Path " + req.path + " -> " + activePath }
+            ],
+            note: "完成 JSON Schema 結構檢查並改寫為內部服務路由前綴。"
+          });
+        }
+      } else {
+        stages.push({
+          key: "xform",
+          name: "05 · Schema 校驗與路徑改寫",
+          tone: "lock",
+          badge: "SKIPPED",
+          p50: 0,
+          p99: 0,
+          diffs: [],
+          note: "直接透傳原始路徑與 Payload，節省緩衝記憶體。"
+        });
+      }
+    } else {
+      stages.push({
+        key: "xform",
+        name: "05 · Schema 校驗與路徑改寫",
+        tone: "idle",
+        badge: "未觸及",
+        p50: 0,
+        p99: 0,
+        diffs: [],
+        note: "前置階段已短路，無需讀取 Body 或改寫路徑。"
+      });
+    }
+
+    /* Stage 6: Upstream Execution + Response Compression/Telemetry */
+    var upstreamP50 = 0;
+    var upstreamP99 = 0;
+    var responseWireKb = round1(payloadKb);
+    if (!stopped) {
+      upstreamP50 = round1(upstreamP99Base * 0.45);
+      upstreamP99 = round1(upstreamP99Base);
+      var compP50 = telemetryOn ? round1(0.4 + payloadKb * 0.006) : 0;
+      var compP99 = telemetryOn ? round1(1.0 + payloadKb * 0.015) : 0;
+      gwP50 += compP50;
+      gwP99 += compP99;
+      responseWireKb = telemetryOn ? round1(Math.max(1, payloadKb * 0.38)) : round1(payloadKb);
+
+      if (req.threatType === "sqli" && !wafOn) {
+        breached = true;
+        breachReason = "Edge WAF 關閉，SQLi 惡意載荷已穿透至上游服務";
+      } else if (req.tokenState === "expired" && !authOn) {
+        breached = true;
+        breachReason = "AuthZ Filter 關閉，過期憑證請求已穿透至上游服務";
+      } else if (req.quotaUsage > req.quotaLimit && !quotaOn) {
+        breached = true;
+        breachReason = "配額限流關閉，超額突發請求正直接打擊上游連線池";
+      }
+
+      var upDiffs = [
+        { kind: "mod", text: "Upstream " + req.method + " " + activePath }
+      ];
+      if (telemetryOn) {
+        upDiffs.push({ kind: "add", text: "+ Content-Encoding: br (" + responseWireKb + " KB)" });
+      }
+      stages.push({
+        key: "up",
+        name: "06 · 上游微服務執行" + (telemetryOn ? " ＋ 壓縮回傳" : ""),
+        tone: breached ? "bad" : "ok",
+        badge: breached ? "異常穿透 200" : "200 OK",
+        p50: round1(upstreamP50 + compP50),
+        p99: round1(upstreamP99 + compP99),
+        diffs: upDiffs,
+        note: breached ? breachReason : "請求順利進入上游執行並經 Keep-Alive 連線回傳結果。"
+      });
+    } else {
+      stages.push({
+        key: "up",
+        name: "06 · 上游微服務執行",
+        tone: "idle",
+        badge: "已保護 (0 ms)",
+        p50: 0,
+        p99: 0,
+        diffs: [],
+        note: "請求已在入口層截斷，上游服務與資料庫完全零消耗。"
+      });
+    }
+
+    var totalP50Ms = round1(gwP50 + upstreamP50);
+    var totalP99Ms = round1(gwP99 + upstreamP99);
+    var gwP50Ms = round1(gwP50);
+    var gwP99Ms = round1(gwP99);
+    var gwOverheadPct = totalP99Ms > 0 ? Math.round((gwP99Ms / totalP99Ms) * 100) : 0;
+    var fullPotentialP99 = round1(gwP99Ms + upstreamP99Base);
+    var upstreamSavedPct = stopped && fullPotentialP99 > 0
+      ? Math.round((upstreamP99Base / fullPotentialP99) * 100)
+      : 0;
+
+    return {
+      rawRequestLine: req.method + " " + req.path + " HTTP/2\nHost: api.example.com | Client-IP: " + req.clientIp + " | Body: " + payloadKb + " KB\nAuthorization: " + req.authHeader + " | " + req.spoofHeader,
+      finalStatus: finalStatus,
+      stopped: stopped,
+      stoppedAt: stoppedAt,
+      breached: breached,
+      breachReason: breachReason,
+      gwP50Ms: gwP50Ms,
+      gwP99Ms: gwP99Ms,
+      totalP50Ms: totalP50Ms,
+      totalP99Ms: totalP99Ms,
+      gwOverheadPct: gwOverheadPct,
+      extRpcCount: extRpcCount,
+      bufferKb: Math.round(bufferKb),
+      responseWireKb: responseWireKb,
+      upstreamSavedPct: upstreamSavedPct,
+      stages: stages
+    };
+  }
+
+  // @probe fn       computeTopology
+  // @probe baseline {"clientTypes":2,"serviceCount":12,"teamIndependence":"mid","eastWestMesh":false}
+  // @probe sweep    {"clientTypes":[1,4],"serviceCount":[1,40],"teamIndependence":["low","high"],"eastWestMesh":[false,true]}
+  function computeTopology(p) {
+    var clients = Math.round(clampNum(p && p.clientTypes, 1, 4, 2));
+    var services = Math.round(clampNum(p && p.serviceCount, 1, 40, 12));
+    var team = (p && (p.teamIndependence === "low" || p.teamIndependence === "high")) ? p.teamIndependence : "mid";
+    var mesh = Boolean(p && p.eastWestMesh);
+
+    var useBff = (clients >= 2 && team === "high") || (clients >= 3 && team !== "low");
+    var useGateway = services >= 4 || clients >= 3 || useBff || mesh;
+
+    var archCode = "reverse-proxy";
+    var archLabel = "純 L7 Reverse Proxy";
+    if (useGateway && !useBff && !mesh) {
+      archCode = "single-gateway";
+      archLabel = "單一薄型 API Gateway";
+    } else if (useGateway && useBff && !mesh) {
+      archCode = "gw-plus-bff";
+      archLabel = "薄型 API Gateway ＋ 多端 BFF";
+    } else if (useGateway && !useBff && mesh) {
+      archCode = "gw-mesh";
+      archLabel = "API Gateway ＋ Service Mesh";
+    } else if (useGateway && useBff && mesh) {
+      archCode = "gw-bff-mesh";
+      archLabel = "API Gateway ＋ BFF ＋ Service Mesh";
+    }
+
+    var bffCount = useBff ? Math.min(clients, 3) : 0;
+    var nsHops = 1 + (useGateway ? 1 : 0) + (useBff ? 1 : 0);
+    var ewHops = mesh ? 2 : 0;
+    var totalHops = nsHops + ewHops;
+
+    var routeOverhead = Math.log(services + 1) * 0.55;
+    var proxyLatencyMs = round1(
+      1.6 +
+      (useGateway ? 2.8 + routeOverhead : routeOverhead * 0.5) +
+      (useBff ? 4.2 + clients * 0.35 : 0) +
+      (mesh ? 3.4 : 0)
+    );
+
+    var teamWeight = team === "high" ? 28 : (team === "mid" ? 14 : 4);
+    var rawCoupling = 12 + clients * 11 + services * 0.85 + teamWeight;
+    var bffRelief = useBff ? 26 : 0;
+    var meshRelief = mesh ? 6 : 0;
+    var couplingScore = Math.round(clampNum(rawCoupling - bffRelief - meshRelief, 8, 98, 40));
+
+    var blastRadiusPct = useBff
+      ? Math.round(100 / bffCount)
+      : (useGateway ? 100 : Math.min(100, Math.round(100 / Math.max(1, Math.min(services, 2)))));
+    if (mesh) {
+      blastRadiusPct = Math.max(15, blastRadiusPct - 15);
+    }
+
+    var opsComponents = 1 + (useGateway ? 1 : 0) + bffCount + (mesh ? 2 : 0) + Math.ceil(services / 12);
+    var displayedSvcs = Math.min(Math.max(services, 2), 6);
+
+    /* Compute spatial geometry for SVG (680 x 290) */
+    var nodes = [];
+    var links = [];
+
+    var xClient = 18;
+    var xIngress = useBff ? 156 : 196;
+    var xBff = 326;
+    var xSvc = mesh ? 498 : (useBff ? 508 : 464);
+
+    var clientIds = [];
+    for (var ci = 0; ci < clients; ci += 1) {
+      var cy = Math.round((290 / (clients + 1)) * (ci + 1) - 18);
+      var cid = "c-" + ci;
+      clientIds.push(cid);
+      nodes.push({
+        id: cid,
+        label: CLIENT_LABELS[ci],
+        sub: "Client",
+        x: xClient,
+        y: cy,
+        w: 102,
+        h: 36,
+        kind: "client"
+      });
+    }
+
+    nodes.push({
+      id: "ingress",
+      label: useGateway ? "API Gateway" : "Reverse Proxy",
+      sub: useGateway ? "Auth / Quota / Route" : "TLS / L7 Route",
+      x: xIngress,
+      y: 112,
+      w: 126,
+      h: 66,
+      kind: "ingress"
+    });
+
+    for (var cl = 0; cl < clientIds.length; cl += 1) {
+      links.push({ from: clientIds[cl], to: "ingress", dir: "ns" });
+    }
+
+    var bffIds = [];
+    if (useBff) {
+      for (var bi = 0; bi < bffCount; bi += 1) {
+        var by = Math.round((290 / (bffCount + 1)) * (bi + 1) - 21);
+        var bid = "bff-" + bi;
+        bffIds.push(bid);
+        nodes.push({
+          id: bid,
+          label: BFF_LABELS[bi],
+          sub: "前端聚合",
+          x: xBff,
+          y: by,
+          w: 112,
+          h: 42,
+          kind: "bff"
+        });
+        links.push({ from: "ingress", to: bid, dir: "ns" });
+      }
+    }
+
+    var svcIds = [];
+    for (var si = 0; si < displayedSvcs; si += 1) {
+      var sy = Math.round((270 / (displayedSvcs + 1)) * (si + 1) - 8);
+      var sid = "svc-" + si;
+      svcIds.push(sid);
+      var svcLabel = si === displayedSvcs - 1 && services > displayedSvcs
+        ? "+" + (services - displayedSvcs + 1) + " 服務"
+        : SVC_NAMES[si];
+      nodes.push({
+        id: sid,
+        label: svcLabel,
+        sub: mesh ? "Sidecar mTLS" : "Upstream",
+        x: xSvc,
+        y: sy,
+        w: 138,
+        h: 34,
+        kind: mesh ? "mesh-svc" : "svc"
+      });
+    }
+
+    if (useBff) {
+      for (var bl = 0; bl < bffIds.length; bl += 1) {
+        var targetA = svcIds[bl % svcIds.length];
+        var targetB = svcIds[(bl + 1) % svcIds.length];
+        links.push({ from: bffIds[bl], to: targetA, dir: "ns" });
+        if (targetB !== targetA) {
+          links.push({ from: bffIds[bl], to: targetB, dir: "ns" });
+        }
+      }
+    } else {
+      for (var sl = 0; sl < svcIds.length; sl += 1) {
+        links.push({ from: "ingress", to: svcIds[sl], dir: "ns" });
+      }
+    }
+
+    if (mesh && svcIds.length >= 2) {
+      links.push({ from: svcIds[0], to: svcIds[1], dir: "ew" });
+      if (svcIds.length >= 3) {
+        links.push({ from: svcIds[1], to: svcIds[2], dir: "ew" });
+      }
+    }
+
+    return {
+      archCode: archCode,
+      archLabel: archLabel,
+      useGateway: useGateway,
+      useBff: useBff,
+      useMesh: mesh,
+      bffCount: bffCount,
+      nsHops: nsHops,
+      ewHops: ewHops,
+      totalHops: totalHops,
+      proxyLatencyMs: proxyLatencyMs,
+      couplingScore: couplingScore,
+      blastRadiusPct: blastRadiusPct,
+      opsComponents: opsComponents,
+      meshBox: mesh ? { x: xSvc - 16, y: 14, w: 170, h: 262 } : null,
+      nodes: nodes,
+      links: links
+    };
+  }
+
+  /* (3) DOM 參照 */
+  var pipeDom = {
+    presetSeg: document.getElementById("pipe-preset-seg"),
+    resetBtn: document.getElementById("pipe-reset"),
+    payload: document.getElementById("pipe-payload"),
+    payloadVal: document.getElementById("pipe-payload-val"),
+    upstream: document.getElementById("pipe-upstream"),
+    upstreamVal: document.getElementById("pipe-upstream-val"),
+    mode: document.getElementById("pipe-mode"),
+    fWaf: document.getElementById("pipe-f-waf"),
+    fAuth: document.getElementById("pipe-f-auth"),
+    fQuota: document.getElementById("pipe-f-quota"),
+    fTransform: document.getElementById("pipe-f-transform"),
+    fTelemetry: document.getElementById("pipe-f-telemetry"),
+    rawReq: document.getElementById("pipe-raw-req"),
+    outStatus: document.getElementById("pipe-out-status"),
+    outGwLat: document.getElementById("pipe-out-gw-lat"),
+    outTotalLat: document.getElementById("pipe-out-total-lat"),
+    outRpc: document.getElementById("pipe-out-rpc"),
+    outBuf: document.getElementById("pipe-out-buf"),
+    outSaved: document.getElementById("pipe-out-saved"),
+    breakdown: document.getElementById("pipe-breakdown-visual"),
+    stageList: document.getElementById("pipe-stage-list"),
+    summary: document.getElementById("pipe-summary")
+  };
+
+  var topoDom = {
+    teamSeg: document.getElementById("topo-team-seg"),
+    resetBtn: document.getElementById("topo-reset"),
+    clients: document.getElementById("topo-clients"),
+    clientsVal: document.getElementById("topo-clients-val"),
+    services: document.getElementById("topo-services"),
+    servicesVal: document.getElementById("topo-services-val"),
+    mesh: document.getElementById("topo-mesh"),
+    svgScene: document.getElementById("topo-svg-scene"),
+    outArch: document.getElementById("topo-out-arch"),
+    outHops: document.getElementById("topo-out-hops"),
+    outLat: document.getElementById("topo-out-lat"),
+    outCoupling: document.getElementById("topo-out-coupling"),
+    outBlast: document.getElementById("topo-out-blast"),
+    outOps: document.getElementById("topo-out-ops"),
+    summary: document.getElementById("topo-summary")
+  };
+
+  var pipeState = {
+    preset: PIPE_DEFAULTS.preset,
+    payloadKb: PIPE_DEFAULTS.payloadKb,
+    upstreamMs: PIPE_DEFAULTS.upstreamMs,
+    remoteMode: PIPE_DEFAULTS.remoteMode,
+    wafOn: PIPE_DEFAULTS.wafOn,
+    authOn: PIPE_DEFAULTS.authOn,
+    quotaOn: PIPE_DEFAULTS.quotaOn,
+    transformOn: PIPE_DEFAULTS.transformOn,
+    telemetryOn: PIPE_DEFAULTS.telemetryOn
+  };
+
+  var topoState = {
+    clientTypes: TOPO_DEFAULTS.clientTypes,
+    serviceCount: TOPO_DEFAULTS.serviceCount,
+    teamIndependence: TOPO_DEFAULTS.teamIndependence,
+    eastWestMesh: TOPO_DEFAULTS.eastWestMesh
+  };
+
+  /* (4) render */
+  function escHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function syncPressedGroup(container, attrName, activeVal) {
+    if (!container) return;
+    var btns = container.querySelectorAll("button[" + attrName + "]");
+    for (var i = 0; i < btns.length; i += 1) {
+      var isMatch = btns[i].getAttribute(attrName) === activeVal;
+      btns[i].setAttribute("aria-pressed", isMatch ? "true" : "false");
+    }
+  }
+
+  function renderPipeline(res) {
+    if (!pipeDom.rawReq) return;
+    pipeDom.payloadVal.textContent = pipeState.payloadKb + " KB";
+    pipeDom.upstreamVal.textContent = pipeState.upstreamMs + " ms";
+    pipeDom.rawReq.textContent = res.rawRequestLine;
+
+    pipeDom.outStatus.textContent = res.finalStatus + " · " + res.stoppedAt;
+    pipeDom.outStatus.className = "gw-kpi-v " + (res.breached ? "is-bad" : (res.stopped ? "is-ok" : "is-ok"));
+
+    pipeDom.outGwLat.textContent = res.gwP50Ms.toFixed(1) + " / " + res.gwP99Ms.toFixed(1) + " ms";
+    pipeDom.outGwLat.className = "gw-kpi-v " + (res.gwP99Ms >= 20 ? "is-warn" : "");
+
+    pipeDom.outTotalLat.textContent = res.totalP99Ms.toFixed(1) + " ms (" + res.gwOverheadPct + "%)";
+    pipeDom.outRpc.textContent = res.extRpcCount + " 次";
+    pipeDom.outRpc.className = "gw-kpi-v " + (res.extRpcCount > 0 ? "is-warn" : "is-ok");
+
+    pipeDom.outBuf.textContent = res.bufferKb + " KB (回傳 " + res.responseWireKb + " KB)";
+    pipeDom.outSaved.textContent = res.stopped ? (res.upstreamSavedPct + "% 已省下") : "0% (已觸達上游)";
+    pipeDom.outSaved.className = "gw-kpi-v " + (res.breached ? "is-bad" : (res.stopped ? "is-ok" : ""));
+
+    var meterHtml = "";
+    var totalForBar = res.totalP99Ms > 0 ? res.totalP99Ms : 1;
+    for (var i = 0; i < res.stages.length; i += 1) {
+      var st = res.stages[i];
+      if (st.p99 <= 0) continue;
+      var pct = Math.max(4, Math.round((st.p99 / totalForBar) * 100));
+      var shortLabel = pct >= 14 ? (st.key.toUpperCase() + " " + st.p99.toFixed(1) + "ms") : "";
+      meterHtml += '<div class="gw-meter-seg m-' + st.key + '" style="flex:' + st.p99 + ' 1 0%" title="' + escHtml(st.name + ": " + st.p99 + " ms") + '">' + escHtml(shortLabel) + "</div>";
+    }
+    pipeDom.breakdown.innerHTML = meterHtml;
+
+    var listHtml = "";
+    for (var j = 0; j < res.stages.length; j += 1) {
+      var s = res.stages[j];
+      var diffHtml = "";
+      for (var d = 0; d < s.diffs.length; d += 1) {
+        diffHtml += '<span class="gw-diff-' + s.diffs[d].kind + '">' + escHtml(s.diffs[d].text) + "</span>";
+      }
+      listHtml += '<div class="gw-stage-card st-' + s.tone + '">' +
+        '<div class="gw-stage-head">' +
+          '<span class="gw-stage-name">' + escHtml(s.name) + "</span>" +
+          '<span class="gw-stage-meta">' +
+            '<span class="gw-stage-badge b-' + s.tone + '">' + escHtml(s.badge) + "</span>" +
+            '<span>p50 ' + s.p50.toFixed(1) + 'ms · p99 ' + s.p99.toFixed(1) + "ms</span>" +
+          "</span>" +
+        "</div>" +
+        '<div class="gw-stage-diff">' + diffHtml + '<span class="gw-diff-note">' + escHtml(s.note) + "</span></div>" +
+      "</div>";
+    }
+    pipeDom.stageList.innerHTML = listHtml;
+
+    if (res.breached) {
+      pipeDom.summary.innerHTML = "<b>安全穿透警告：</b>" + escHtml(res.breachReason) + "；端對端耗時 " + res.totalP99Ms.toFixed(1) + " ms，應重新啟用對應入口 Filter。";
+    } else if (res.stopped) {
+      pipeDom.summary.innerHTML = "<b>短路防護生效：</b>請求在 <b>" + escHtml(res.stoppedAt) + "</b> 被擋下（HTTP " + res.finalStatus + "），僅耗時 " + res.totalP99Ms.toFixed(1) + " ms，替上游省下約 " + res.upstreamSavedPct + "% 延遲與算力。";
+    } else {
+      pipeDom.summary.innerHTML = "<b>端對端放行：</b>入口層貢獻 " + res.gwP99Ms.toFixed(1) + " ms（佔總 p99 的 " + res.gwOverheadPct + "%），觸發 " + res.extRpcCount + " 次同步外部 RPC，單請求緩衝約 " + res.bufferKb + " KB。";
+    }
+  }
+
+  function svgEl(tag, attrs) {
+    var el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (var k in attrs) {
+      if (Object.prototype.hasOwnProperty.call(attrs, k)) {
+        el.setAttribute(k, String(attrs[k]));
+      }
+    }
+    return el;
+  }
+
+  function renderTopology(res) {
+    if (!topoDom.svgScene) return;
+    topoDom.clientsVal.textContent = topoState.clientTypes + " 類";
+    topoDom.servicesVal.textContent = topoState.serviceCount + " 個";
+
+    topoDom.outArch.textContent = res.archLabel;
+    topoDom.outHops.textContent = "南北 " + res.nsHops + " 跳" + (res.ewHops > 0 ? " ＋ 東西 " + res.ewHops + " 跳" : "");
+    topoDom.outLat.textContent = "+" + res.proxyLatencyMs.toFixed(1) + " ms";
+    topoDom.outCoupling.textContent = res.couplingScore + " / 100";
+    topoDom.outCoupling.className = "gw-kpi-v " + (res.couplingScore >= 65 ? "is-warn" : "is-ok");
+    topoDom.outBlast.textContent = res.blastRadiusPct + "% 流量域";
+    topoDom.outOps.textContent = res.opsComponents + " 個元件";
+
+    var scene = topoDom.svgScene;
+    while (scene.firstChild) scene.removeChild(scene.firstChild);
+
+    /* Zone labels */
+    scene.appendChild(svgEl("rect", { x: 0, y: 0, width: 680, height: 290, fill: "#fafaf9" }));
+
+    if (res.meshBox) {
+      scene.appendChild(svgEl("rect", {
+        x: res.meshBox.x,
+        y: res.meshBox.y,
+        width: res.meshBox.w,
+        height: res.meshBox.h,
+        rx: 8,
+        fill: "#eef4f1",
+        stroke: "#4d7d68",
+        "stroke-width": 1.4,
+        "stroke-dasharray": "5 4"
+      }));
+      var meshTxt = svgEl("text", {
+        x: res.meshBox.x + 8,
+        y: res.meshBox.y + 16,
+        fill: "#4d7d68",
+        "font-family": "JetBrains Mono, monospace",
+        "font-size": 11,
+        "font-weight": 700
+      });
+      meshTxt.textContent = "Service Mesh (mTLS)";
+      scene.appendChild(meshTxt);
+    }
+
+    var nodeMap = {};
+    for (var n = 0; n < res.nodes.length; n += 1) {
+      nodeMap[res.nodes[n].id] = res.nodes[n];
+    }
+
+    /* Draw links */
+    for (var l = 0; l < res.links.length; l += 1) {
+      var lk = res.links[l];
+      var a = nodeMap[lk.from];
+      var b = nodeMap[lk.to];
+      if (!a || !b) continue;
+      if (lk.dir === "ew") {
+        var cx = a.x + a.w + 10;
+        var y1 = a.y + a.h / 2;
+        var y2 = b.y + b.h / 2;
+        scene.appendChild(svgEl("path", {
+          d: "M " + (a.x + a.w) + " " + y1 + " C " + (cx + 14) + " " + y1 + ", " + (cx + 14) + " " + y2 + ", " + (b.x + b.w) + " " + y2,
+          fill: "none",
+          stroke: "#4d7d68",
+          "stroke-width": 1.5,
+          "marker-end": "url(#topo-arr-ew)"
+        }));
+      } else {
+        var x1 = a.x + a.w;
+        var ay = a.y + a.h / 2;
+        var x2 = b.x - 4;
+        var by = b.y + b.h / 2;
+        var mx = Math.round((x1 + x2) / 2);
+        scene.appendChild(svgEl("path", {
+          d: "M " + x1 + " " + ay + " C " + mx + " " + ay + ", " + mx + " " + by + ", " + x2 + " " + by,
+          fill: "none",
+          stroke: "#3f6188",
+          "stroke-width": 1.4,
+          "stroke-opacity": 0.72,
+          "marker-end": "url(#topo-arr-ns)"
+        }));
+      }
+    }
+
+    /* Draw nodes */
+    var styleByKind = {
+      client:   { fill: "#ffffff", stroke: "#dedcd8", title: "#262a2f", sub: "#6b7078" },
+      ingress:  { fill: "#eef2f7", stroke: "#3f6188", title: "#262a2f", sub: "#3f6188" },
+      bff:      { fill: "#f6f0e7", stroke: "#a3743e", title: "#262a2f", sub: "#a3743e" },
+      svc:      { fill: "#ffffff", stroke: "#dedcd8", title: "#262a2f", sub: "#6b7078" },
+      "mesh-svc": { fill: "#ffffff", stroke: "#4d7d68", title: "#262a2f", sub: "#4d7d68" }
+    };
+
+    for (var i = 0; i < res.nodes.length; i += 1) {
+      var nd = res.nodes[i];
+      var st = styleByKind[nd.kind] || styleByKind.svc;
+      scene.appendChild(svgEl("rect", {
+        x: nd.x,
+        y: nd.y,
+        width: nd.w,
+        height: nd.h,
+        rx: 7,
+        fill: st.fill,
+        stroke: st.stroke,
+        "stroke-width": nd.kind === "ingress" ? 2 : 1.3
+      }));
+      var tMain = svgEl("text", {
+        x: nd.x + nd.w / 2,
+        y: nd.y + (nd.h > 48 ? 28 : 16),
+        "text-anchor": "middle",
+        fill: st.title,
+        "font-family": "JetBrains Mono, monospace",
+        "font-size": 11.5,
+        "font-weight": 700
+      });
+      tMain.textContent = nd.label;
+      scene.appendChild(tMain);
+
+      var tSub = svgEl("text", {
+        x: nd.x + nd.w / 2,
+        y: nd.y + (nd.h > 48 ? 46 : 29),
+        "text-anchor": "middle",
+        fill: st.sub,
+        "font-family": "Noto Sans TC, sans-serif",
+        "font-size": 11
+      });
+      tSub.textContent = nd.sub;
+      scene.appendChild(tSub);
+    }
+
+    topoDom.summary.innerHTML = "<b>拓樸推導：</b>" + escHtml(res.archLabel) + "——單次請求經南北向 " + res.nsHops + " 跳" +
+      (res.ewHops > 0 ? "與東西向雙 Sidecar " + res.ewHops + " 跳" : "") +
+      "，額外代理延遲約 +" + res.proxyLatencyMs.toFixed(1) + " ms，路由耦合度 " + res.couplingScore + "/100" +
+      (res.useBff ? "（拆出 " + res.bffCount + " 個 BFF 隔離各端發佈節奏）。" : "（目前維持單層入口以節省跳數與維運面）。");
+  }
+
+  function updatePipeline() {
+    renderPipeline(computePipeline(pipeState));
+  }
+
+  function updateTopology() {
+    renderTopology(computeTopology(topoState));
+  }
+
+  /* (5) 事件綁定 */
+  function closestTarget(evt, selector) {
+    var raw = evt && evt.target ? evt.target : null;
+    if (!raw) return null;
+    var node = raw.nodeType === 1 ? raw : raw.parentElement;
+    return node && node.closest ? node.closest(selector) : null;
+  }
+
+  if (pipeDom.presetSeg) {
+    pipeDom.presetSeg.addEventListener("click", function (e) {
+      var btn = closestTarget(e, "button[data-req]");
+      if (!btn) return;
+      pipeState.preset = btn.getAttribute("data-req") || "valid";
+      syncPressedGroup(pipeDom.presetSeg, "data-req", pipeState.preset);
+      updatePipeline();
+    });
+  }
+
+  if (pipeDom.payload) {
+    pipeDom.payload.addEventListener("input", function () {
+      pipeState.payloadKb = Number(pipeDom.payload.value);
+      updatePipeline();
+    });
+  }
+
+  if (pipeDom.upstream) {
+    pipeDom.upstream.addEventListener("input", function () {
+      pipeState.upstreamMs = Number(pipeDom.upstream.value);
+      updatePipeline();
+    });
+  }
+
+  if (pipeDom.mode) {
+    pipeDom.mode.addEventListener("change", function () {
+      pipeState.remoteMode = pipeDom.mode.value;
+      updatePipeline();
+    });
+  }
+
+  function bindPipeToggle(el, key) {
+    if (!el) return;
+    el.addEventListener("change", function () {
+      pipeState[key] = Boolean(el.checked);
+      updatePipeline();
+    });
+  }
+
+  bindPipeToggle(pipeDom.fWaf, "wafOn");
+  bindPipeToggle(pipeDom.fAuth, "authOn");
+  bindPipeToggle(pipeDom.fQuota, "quotaOn");
+  bindPipeToggle(pipeDom.fTransform, "transformOn");
+  bindPipeToggle(pipeDom.fTelemetry, "telemetryOn");
+
+  if (pipeDom.resetBtn) {
+    pipeDom.resetBtn.addEventListener("click", function () {
+      pipeState.preset = PIPE_DEFAULTS.preset;
+      pipeState.payloadKb = PIPE_DEFAULTS.payloadKb;
+      pipeState.upstreamMs = PIPE_DEFAULTS.upstreamMs;
+      pipeState.remoteMode = PIPE_DEFAULTS.remoteMode;
+      pipeState.wafOn = PIPE_DEFAULTS.wafOn;
+      pipeState.authOn = PIPE_DEFAULTS.authOn;
+      pipeState.quotaOn = PIPE_DEFAULTS.quotaOn;
+      pipeState.transformOn = PIPE_DEFAULTS.transformOn;
+      pipeState.telemetryOn = PIPE_DEFAULTS.telemetryOn;
+      if (pipeDom.payload) pipeDom.payload.value = String(PIPE_DEFAULTS.payloadKb);
+      if (pipeDom.upstream) pipeDom.upstream.value = String(PIPE_DEFAULTS.upstreamMs);
+      if (pipeDom.mode) pipeDom.mode.value = PIPE_DEFAULTS.remoteMode;
+      if (pipeDom.fWaf) pipeDom.fWaf.checked = PIPE_DEFAULTS.wafOn;
+      if (pipeDom.fAuth) pipeDom.fAuth.checked = PIPE_DEFAULTS.authOn;
+      if (pipeDom.fQuota) pipeDom.fQuota.checked = PIPE_DEFAULTS.quotaOn;
+      if (pipeDom.fTransform) pipeDom.fTransform.checked = PIPE_DEFAULTS.transformOn;
+      if (pipeDom.fTelemetry) pipeDom.fTelemetry.checked = PIPE_DEFAULTS.telemetryOn;
+      syncPressedGroup(pipeDom.presetSeg, "data-req", pipeState.preset);
+      updatePipeline();
+    });
+  }
+
+  if (topoDom.teamSeg) {
+    topoDom.teamSeg.addEventListener("click", function (e) {
+      var btn = closestTarget(e, "button[data-team]");
+      if (!btn) return;
+      topoState.teamIndependence = btn.getAttribute("data-team") || "mid";
+      syncPressedGroup(topoDom.teamSeg, "data-team", topoState.teamIndependence);
+      updateTopology();
+    });
+  }
+
+  if (topoDom.clients) {
+    topoDom.clients.addEventListener("input", function () {
+      topoState.clientTypes = Number(topoDom.clients.value);
+      updateTopology();
+    });
+  }
+
+  if (topoDom.services) {
+    topoDom.services.addEventListener("input", function () {
+      topoState.serviceCount = Number(topoDom.services.value);
+      updateTopology();
+    });
+  }
+
+  if (topoDom.mesh) {
+    topoDom.mesh.addEventListener("change", function () {
+      topoState.eastWestMesh = Boolean(topoDom.mesh.checked);
+      updateTopology();
+    });
+  }
+
+  if (topoDom.resetBtn) {
+    topoDom.resetBtn.addEventListener("click", function () {
+      topoState.clientTypes = TOPO_DEFAULTS.clientTypes;
+      topoState.serviceCount = TOPO_DEFAULTS.serviceCount;
+      topoState.teamIndependence = TOPO_DEFAULTS.teamIndependence;
+      topoState.eastWestMesh = TOPO_DEFAULTS.eastWestMesh;
+      if (topoDom.clients) topoDom.clients.value = String(TOPO_DEFAULTS.clientTypes);
+      if (topoDom.services) topoDom.services.value = String(TOPO_DEFAULTS.serviceCount);
+      if (topoDom.mesh) topoDom.mesh.checked = TOPO_DEFAULTS.eastWestMesh;
+      syncPressedGroup(topoDom.teamSeg, "data-team", topoState.teamIndependence);
+      updateTopology();
+    });
+  }
+
+  updatePipeline();
+  updateTopology();
+})();
+</script>
