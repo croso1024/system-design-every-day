@@ -1,0 +1,1055 @@
+<!-- demo-archetype: B｜參數掃描（主，第 5 節）＋D｜空間視覺化（次，第 6 節） —
+     第 5 節可調 QPS、錯誤率、慢請求率、基礎採樣率與決策視窗，即時算出 Head 與 Tail Sampling 的錯誤留存、每日儲存量與 Collector 緩衝記憶體；
+     第 6 節在 SVG 瀑布圖上點選 Span 並調耗時與並行模式，由關鍵路徑演算法即時重算 E2E 延遲、Slack 與優化收益。
+     選 B 作為主型是因為採樣權衡是連續參數的成本函數，且最近 3 篇為 E、C、F，未撞形。 -->
+<style>
+/* ===== Static Diagrams (followed by .cap) ===== */
+.dt-row {
+  display: flex; flex-wrap: wrap; gap: 10px;
+  align-items: stretch; justify-content: center;
+  margin: 14px 0 0;
+}
+.dt-node {
+  border: 1px solid var(--border-strong); border-radius: 8px;
+  background: var(--bg); padding: 10px 12px;
+  min-width: 118px; max-width: 185px; text-align: center;
+}
+.dt-node .nn { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--text); }
+.dt-node .ns { font-size: 11px; color: var(--text-2); margin-top: 3px; line-height: 1.4; }
+.dt-node.accent { border-top: 3px solid var(--accent); }
+.dt-node.ok     { border-top: 3px solid var(--ok); }
+.dt-node.warn   { border-top: 3px solid var(--warn); }
+.dt-arrow {
+  display: flex; align-items: center;
+  font-family: var(--mono); font-size: 12px; color: var(--text-3);
+  white-space: nowrap;
+}
+
+.dt-lane {
+  display: grid; grid-template-columns: 52px repeat(3, 1fr); gap: 1px;
+  background: var(--border); border: 1px solid var(--border);
+  border-radius: 8px; overflow: hidden; margin: 14px 0 0;
+}
+.dt-lane > div { background: var(--bg); padding: 8px 10px; font-size: 12px; line-height: 1.5; }
+.dt-lane .lh { background: var(--bg-soft); font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--text-2); }
+.dt-lane .lt { background: var(--bg-soft); font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+.dt-lane .lc.act { background: var(--accent-soft); }
+.dt-lane .lc.ok  { background: var(--ok-soft); }
+.dt-lane .lc.warn { background: var(--warn-soft); }
+.dt-lane .lc.bad { background: var(--bad-soft); }
+
+.dt-svg-frame {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-soft);
+  padding: 12px;
+  margin: 14px 0 0;
+}
+
+/* ===== Demo 1: Head vs Tail Sampling Parameter Sweep ===== */
+.dt-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 10px; margin-bottom: 16px;
+}
+.dt-toolbar-grp {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+}
+.dt-toolbar-lbl {
+  font-family: var(--mono); font-size: 11.5px; color: var(--text-2);
+}
+.dt-ctrl-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 12px; margin-bottom: 18px;
+}
+.dt-field {
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-soft); padding: 10px 12px;
+}
+.dt-field-head {
+  display: flex; justify-content: space-between; align-items: baseline;
+  gap: 8px; margin-bottom: 6px;
+}
+.dt-field-name { font-size: 12.5px; font-weight: 500; color: var(--text); }
+.dt-field-val { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--accent); }
+.dt-range {
+  width: 100%; accent-color: var(--accent); cursor: pointer;
+}
+.dt-field-hint {
+  font-size: 11px; color: var(--text-3); margin-top: 3px; line-height: 1.35;
+}
+
+.dt-cmp-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px; margin-bottom: 14px;
+}
+.dt-card {
+  border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+  background: var(--bg); padding: 13px 14px;
+}
+.dt-card.head-card { border-top: 3px solid var(--warn); }
+.dt-card.tail-card { border-top: 3px solid var(--accent); }
+.dt-card-hd {
+  display: flex; justify-content: space-between; align-items: center;
+  gap: 8px; margin-bottom: 10px;
+}
+.dt-card-title { font-size: 14px; font-weight: 700; color: var(--text); }
+.dt-badge {
+  font-family: var(--mono); font-size: 11px; padding: 2px 8px;
+  border-radius: 999px; border: 1px solid var(--border-strong);
+  background: var(--bg-soft); color: var(--text-2);
+}
+.dt-badge.ok { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+.dt-badge.warn { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); }
+.dt-badge.bad { background: var(--bad-soft); border-color: var(--bad); color: var(--bad); }
+
+.dt-kv-list { display: grid; gap: 7px; }
+.dt-kv-item {
+  display: flex; justify-content: space-between; align-items: baseline;
+  gap: 8px; font-size: 13px; border-bottom: 1px dashed var(--border); padding-bottom: 5px;
+}
+.dt-kv-item:last-child { border-bottom: none; padding-bottom: 0; }
+.dt-kv-k { color: var(--text-2); }
+.dt-kv-v { font-family: var(--mono); font-weight: 700; color: var(--text); text-align: right; }
+.dt-kv-v.ok { color: var(--ok); }
+.dt-kv-v.warn { color: var(--warn); }
+.dt-kv-v.bad { color: var(--bad); }
+.dt-kv-v.accent { color: var(--accent); }
+
+.dt-meters {
+  display: grid; gap: 10px; padding: 12px 14px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-soft);
+}
+.dt-meter-box { display: grid; gap: 4px; }
+.dt-meter-hd {
+  display: flex; justify-content: space-between; gap: 8px;
+  font-size: 12px; color: var(--text-2);
+}
+.dt-meter-hd b { font-family: var(--mono); color: var(--text); font-weight: 600; }
+.dt-meter-track {
+  height: 9px; border-radius: 999px; background: var(--border); overflow: hidden;
+}
+.dt-meter-fill {
+  height: 100%; border-radius: 999px; transition: width .15s ease;
+}
+.dt-meter-fill.accent { background: var(--accent); }
+.dt-meter-fill.ok { background: var(--ok); }
+.dt-meter-fill.warn { background: var(--warn); }
+.dt-meter-fill.bad { background: var(--bad); }
+
+/* ===== Demo 2: Critical Path Waterfall Spatial Visualizer ===== */
+.dt-wf-wrap {
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-soft); padding: 10px; margin-bottom: 14px;
+}
+.dt-wf-svg { width: 100%; height: auto; display: block; }
+.dt-svg-span { cursor: pointer; }
+.dt-svg-span:hover .dt-span-rect { opacity: .88; }
+
+.dt-wf-sliders {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px; margin-bottom: 14px;
+}
+.dt-wf-stat-grid {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px; margin-bottom: 12px;
+}
+.dt-wf-stat {
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-soft); padding: 9px 11px;
+}
+.dt-wf-stat-k { font-size: 11.5px; color: var(--text-2); margin-bottom: 3px; }
+.dt-wf-stat-v { font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--text); }
+.dt-wf-stat-v.accent { color: var(--accent); }
+.dt-wf-stat-v.ok { color: var(--ok); }
+.dt-wf-stat-v.warn { color: var(--warn); }
+
+@media (max-width: 720px) {
+  .dt-lane { grid-template-columns: 44px repeat(3, minmax(0, 1fr)); font-size: 11px; }
+  .dt-cmp-grid { grid-template-columns: 1fr; }
+  .dt-wf-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+</style>
+
+<div class="hero">
+  <div class="eyebrow">Observability · Distributed Systems</div>
+  <h1>分散式追蹤 (Distributed Tracing / OpenTelemetry)</h1>
+  <p class="lede">
+    微服務把一次請求拆散在數十個進程、資料庫與訊息佇列裡。當 P99 突然飆升或千分之一請求報錯，單機日誌與聚合指標只能告訴你「哪裡壞了」，卻說不出「是哪一條呼叫鏈把它拖垮的」。本篇聚焦於一個請求跨服務的因果鏈如何被重建：從 Span 資料模型、W3C Trace Context 跨協定傳遞、Head 與 Tail 採樣的成本折衷，到從瀑布圖抓出真正的關鍵路徑。
+  </p>
+  <div class="meta">
+    <span class="tag">OpenTelemetry</span>
+    <span class="tag">W3C Trace Context</span>
+    <span class="tag">Span Link</span>
+    <span class="tag">Head vs Tail Sampling</span>
+    <span class="tag">Critical Path</span>
+    <span class="tag">AWS X-Ray / GCP Cloud Trace</span>
+  </div>
+</div>
+
+<section id="s1">
+  <div class="sec-head">
+    <span class="sec-num">01</span>
+    <h2>因果鏈為何在微服務裡斷裂</h2>
+  </div>
+  <p class="sec-sub">一個請求穿越十幾個網路邊界後，單靠本機日誌與指標為什麼拼不回真相。</p>
+  <p>
+    在單體架構裡，追蹤一個慢請求只需要打開呼叫堆疊（Call Stack）或剖析器（Profiler）：所有函式呼叫都在同一個執行緒裡同步推進，誰呼叫誰、誰花了幾毫秒一目了然。但一旦系統拆成微服務，一個 <code>POST /checkout</code> 請求可能依序穿越 API Gateway、認證服務、訂單服務、庫存服務、計價引擎與金流閘道，中途還可能寫入訊息佇列再由背景工作器非同步消化。
+  </p>
+  <p>
+    這時，光看聚合指標或單機日誌會碰到兩道硬牆（關於 Logs、Metrics 與 Traces 三大訊號的整體定位與高基數限制，可參考可觀測性基礎篇）：
+  </p>
+  <ul>
+    <li><strong>指標抹平了因果拓樸</strong>：你從監控儀表板看到 <code>Order</code> 的 P99 延遲從 80 ms 跳到 900 ms，但同時 <code>Inventory</code> 與 <code>Payment</code> 看起來都只有 2% 的慢請求——指標無法告訴你是哪一條呼叫路徑、哪一次重試或哪一組參數把這些慢請求串在一起。</li>
+    <li><strong>單機日誌失去跨進程順序</strong>：每個服務每秒同時處理數千個並發請求，單靠各台主機的本機時鐘（NTP 誤差動輒數毫秒到數十毫秒）無法可靠比對「是 A 的日誌觸發了 B，還是另一個並發請求觸發了 B」。</li>
+  </ul>
+
+  <pre class="mermaid">
+sequenceDiagram
+    participant C as Client
+    participant GW as API Gateway
+    participant ORD as Order
+    participant INV as Inventory
+    participant PAY as Payment
+    C->>GW: POST /checkout
+    Note over GW: 生成 trace_id=T1, span=S1
+    GW->>ORD: 帶入 traceparent (T1, S1)
+    Note over ORD: 建立 S2 (parent=S1)
+    par 並行子呼叫
+        ORD->>INV: 帶入 (T1, S2) → 建立 S3
+        ORD->>PAY: 帶入 (T1, S2) → 建立 S4
+    end
+    INV-->>ORD: 200 OK (45ms)
+    PAY-->>ORD: 200 OK (180ms)
+    ORD-->>GW: 201 Created
+    GW-->>C: 201 Created (260ms)
+  </pre>
+  <p class="cap">每個服務只需把收到的 (trace_id, parent_span_id) 往下傳並各自上報自己的 Span；收集端不需要任何中央鎖或同步時鐘，光靠父子指標就能把四台機器上的事件拼回同一棵因果樹。</p>
+
+  <div class="callout accent">
+    <div class="c-title"><span class="ic">核心思想</span>分散式追蹤本質上是「跨網路的 Call Stack」</div>
+    <p>
+      分散式追蹤不試圖把所有服務的執行緒綁在同一個全域時鐘上，而是借用 <strong>Lamport 因果序</strong>的直覺：只要每一次跨進程呼叫（HTTP 標頭、gRPC metadata、訊息標頭）都把當下的 <code>trace_id</code> 與 <code>span_id</code> 帶給下游，下游就能把這個值記成自己的 <code>parent_span_id</code>。事後無論各節點的 Span 以什麼順序抵達儲存層，都能透過這張有向無環圖（DAG）精確重建完整的因果鏈。
+    </p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>分散式追蹤把全域唯一 <code>trace_id</code> 與上一跳的 <code>span_id</code> 隨請求跨進程傳遞，讓各自非同步上報的 Span 能在收集端重建出跨服務的完整呼叫樹與延遲歸因。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s2">
+  <div class="sec-head">
+    <span class="sec-num">02</span>
+    <h2>資料模型：Trace、Span、Span Context 與 Baggage</h2>
+  </div>
+  <p class="sec-sub">不用中央協調器也能拼回整棵呼叫樹的極簡設計，以及不可跨界濫用的透傳載荷。</p>
+  <p>
+    分散式追蹤的資料模型之所以能在每秒數百萬請求的系統裡低成本運作，在於它把資料切得極細且完全去中心化：服務端只產生不可變的 <strong>Span</strong> 紀錄並批次非同步送出，整條 <strong>Trace</strong> 本身並不存在於任何一台應用程式的記憶體中，而是後端查詢時依 <code>trace_id</code> 聚合出來的邏輯視圖。
+  </p>
+
+  <h3>Trace 與 Span 的核心欄位</h3>
+  <ul>
+    <li><strong>Trace（追蹤）</strong>：代表一次端到端請求（或工作流程）的完整生命週期，由全域唯一的 <strong>128-bit <code>trace_id</code></strong> 識別。它是一張由多個 Span 透過 <code>parent_span_id</code> 構成的有向無環圖（DAG）。</li>
+    <li><strong>Span（跨度）</strong>：追蹤中最小的工作單元（例如一次 HTTP 處理、一次 SQL 查詢或一次 Redis 讀取），包含：
+      <ul>
+        <li>識別與拓樸：<code>trace_id</code>（128-bit）、<code>span_id</code>（64-bit）、<code>parent_span_id</code>（根 Span 為空）。</li>
+        <li>名稱與時間：低基數的操作名稱（如 <code>GET /orders/{id}</code>，絕不能把動態訂單號塞進名稱）、<code>start_time</code> 與 <code>end_time</code>（奈秒精度）。</li>
+        <li><strong>SpanKind</strong>：標明該 Span 在網路邊界的角色——<code>SERVER</code>、<code>CLIENT</code>、<code>PRODUCER</code>、<code>CONSUMER</code>、<code>INTERNAL</code>。一次 RPC 會在呼叫端產生 <code>CLIENT</code> Span、在接收端產生 <code>SERVER</code> Span；兩者開始時間之差，正是網路傳輸與排隊延遲的證據。</li>
+        <li><strong>Attributes（屬性）</strong>：結構化鍵值對（遵循 OpenTelemetry Semantic Conventions，例如 <code>http.response.status_code=503</code>、<code>db.system=postgresql</code>），用於過濾與分組。</li>
+        <li><strong>Events（事件）</strong>：附著在 Span 時間軸上的點狀紀錄（例如重試觸發點、例外堆疊 <code>exception.stacktrace</code>），可想成「自動關聯到這個 Span 的結構化日誌」。</li>
+        <li><strong>Links（連結）</strong>：指向<em>其他</em> Span Context 的因果參考，用於描述非同步批次消費、Fan-in 或重試跨 Trace 關聯（詳見第 3 節）。</li>
+        <li><strong>Status（狀態）</strong>：僅三個枚舉值——<code>UNSET</code>、<code>OK</code>、<code>ERROR</code>，避免每個團隊對失敗定義各說各話。</li>
+      </ul>
+    </li>
+  </ul>
+
+  <div class="dt-svg-frame">
+    <svg viewBox="0 0 700 245" style="width:100%;height:auto" role="img" aria-labelledby="dt-model-title">
+      <title id="dt-model-title">Trace、Span、Attributes、Events 與跨 Trace Span Link 的資料模型結構</title>
+      <defs>
+        <marker id="dt-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,1 L9,5 L0,9 z" fill="#6b7078"/>
+        </marker>
+        <marker id="dt-arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,1 L9,5 L0,9 z" fill="#4d7d68"/>
+        </marker>
+      </defs>
+      <!-- Trace A outer container -->
+      <rect x="12" y="12" width="445" height="220" rx="8" fill="#ffffff" stroke="#dedcd8" stroke-width="1.2" stroke-dasharray="5 3"/>
+      <text x="26" y="32" font-family="var(--mono)" font-size="11.5" font-weight="700" fill="#3f6188">Trace A (trace_id = 4bf9…4736)</text>
+
+      <!-- Root Span -->
+      <rect x="28" y="46" width="195" height="62" rx="6" fill="#eef2f7" stroke="#3f6188" stroke-width="1.4"/>
+      <text x="38" y="65" font-family="var(--mono)" font-size="11.5" font-weight="700" fill="#262a2f">Root Span [SERVER]</text>
+      <text x="38" y="82" font-family="var(--mono)" font-size="11" fill="#6b7078">span_id: 00f0…02b7</text>
+      <text x="38" y="98" font-family="var(--mono)" font-size="11" fill="#6b7078">parent: null · 0–260ms</text>
+
+      <!-- Child Span 1 -->
+      <rect x="250" y="46" width="192" height="68" rx="6" fill="#ffffff" stroke="#dedcd8" stroke-width="1.3"/>
+      <text x="260" y="65" font-family="var(--mono)" font-size="11.5" font-weight="700" fill="#262a2f">Child Span [CLIENT]</text>
+      <text x="260" y="81" font-family="var(--mono)" font-size="11" fill="#6b7078">parent: 00f0…02b7</text>
+      <text x="260" y="97" font-family="var(--mono)" font-size="11" fill="#a3743e">Attrs: db.system=pg</text>
+      <text x="260" y="109" font-family="var(--mono)" font-size="11" fill="#a8554f">Event: retry #1 @92ms</text>
+
+      <!-- Child Span 2 (Producer) -->
+      <rect x="250" y="142" width="192" height="72" rx="6" fill="#f6f0e7" stroke="#a3743e" stroke-width="1.3"/>
+      <text x="260" y="161" font-family="var(--mono)" font-size="11.5" font-weight="700" fill="#262a2f">Child Span [PRODUCER]</text>
+      <text x="260" y="177" font-family="var(--mono)" font-size="11" fill="#6b7078">span_id: 9a3c…8812</text>
+      <text x="260" y="193" font-family="var(--mono)" font-size="11" fill="#6b7078">parent: 00f0…02b7</text>
+      <text x="260" y="207" font-family="var(--mono)" font-size="11" fill="#a3743e">publish orders.created</text>
+
+      <!-- Parent-child edges -->
+      <line x1="223" y1="77" x2="246" y2="77" stroke="#6b7078" stroke-width="1.3" marker-end="url(#dt-arr)"/>
+      <path d="M 125 108 L 125 178 L 246 178" fill="none" stroke="#6b7078" stroke-width="1.3" marker-end="url(#dt-arr)"/>
+      <text x="132" y="170" font-family="var(--mono)" font-size="11" fill="#6b7078">parent_span_id</text>
+
+      <!-- Trace B container (async consumer) -->
+      <rect x="492" y="108" width="196" height="124" rx="8" fill="#ffffff" stroke="#4d7d68" stroke-width="1.3" stroke-dasharray="5 3"/>
+      <text x="504" y="128" font-family="var(--mono)" font-size="11.5" font-weight="700" fill="#4d7d68">Trace B (獨立非同步 Trace)</text>
+
+      <rect x="506" y="142" width="168" height="74" rx="6" fill="#eef4f1" stroke="#4d7d68" stroke-width="1.4"/>
+      <text x="516" y="161" font-family="var(--mono)" font-size="11.5" font-weight="700" fill="#262a2f">Batch [CONSUMER]</text>
+      <text x="516" y="178" font-family="var(--mono)" font-size="11" fill="#6b7078">parent: null</text>
+      <text x="516" y="195" font-family="var(--mono)" font-size="11" fill="#4d7d68">links: [A/9a3c, …]</text>
+      <text x="516" y="209" font-family="var(--mono)" font-size="11" fill="#6b7078">可掛接多筆 Producer</text>
+
+      <!-- Span Link edge -->
+      <line x1="442" y1="178" x2="502" y2="178" stroke="#4d7d68" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#dt-arr-ok)"/>
+      <text x="446" y="168" font-family="var(--mono)" font-size="11" font-weight="700" fill="#4d7d68">Link</text>
+    </svg>
+  </div>
+  <p class="cap">同步呼叫靠同一條 Trace 內的 parent_span_id 串成樹；跨佇列批次消費則另起獨立 Trace，透過 Span Link 指向多個 Producer Span Context，維持多對多因果關聯。</p>
+
+  <h3>Span Context 與 Baggage：能跨網路傳的兩樣東西</h3>
+  <p>
+    Span 的完整屬性與事件不會跟著 RPC 往下游傳——那會讓封包標頭膨脹到不可收拾。真正跨進程傳遞的上下文分成兩個獨立概念：<strong>Span Context</strong>（追蹤系統的路由識別）與 <strong>Baggage</strong>（業務層自訂鍵值對）。
+  </p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>維度</th>
+          <th>Span Context</th>
+          <th>Baggage（W3C Baggage）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>核心內容</strong></td>
+          <td class="hl"><code>trace_id</code>、<code>span_id</code>、<code>trace_flags</code>、<code>trace_state</code></td>
+          <td>任意業務鍵值對（如 <code>tenant.tier=enterprise</code>、<code>canary=v2</code>）</td>
+        </tr>
+        <tr>
+          <td><strong>主要用途</strong></td>
+          <td>建立父子 Span 連結與傳遞採樣決策</td>
+          <td>把上游才知道的業務脈絡帶到深層下游，供計費、路由或補記 Span Attribute</td>
+        </tr>
+        <tr>
+          <td><strong>是否自動寫入 Span</strong></td>
+          <td>是（每個 Span 結構的必填核心）</td>
+          <td><strong>否</strong>——預設只隨標頭傳遞，須由自訂 SpanProcessor 顯式抄進 Attribute</td>
+        </tr>
+        <tr>
+          <td><strong>典型風險</strong></td>
+          <td>外網偽造導致採樣配額被耗盡</td>
+          <td>標頭膨脹（W3C 建議上限 8 KB / 180 項）、意外把 PII 透傳給第三方外部 API</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">Span Context 體積固定且不帶業務語意；Baggage 雖然方便把上游 tenant 或實驗旗標帶到十層以後，但若不設出口白名單，很容易隨外部 HTTP 呼叫把內部機敏資訊洩漏出去。</p>
+
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">實務現象</span>Clock Skew（時鐘偏移）與 Orphan Span（孤兒 Span）</div>
+    <p>
+      因為每個 Span 都是用各台主機自己的牆上時鐘（wall clock）記下 <code>start_time</code>，在實務上常出現「子 Span 開始時間比父 Span 還早 8 ms」的倒掛現象。追蹤後端（如 Jaeger、Tempo）在畫甘特圖時必須對 <code>CLIENT</code>/<code>SERVER</code> 配對做 <strong>Clock Skew Adjustment</strong>（把子 Span 平移至父 Span 區間內）。此外，若中間某個服務沒埋點、崩潰前來不及 flush 緩衝區，或出口端丟包，下游 Span 的 <code>parent_span_id</code> 就會懸空成為 <strong>Orphan Span</strong>，查詢介面通常會把它直接掛到根節點並標示缺漏。
+    </p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>Trace 是由 128-bit <code>trace_id</code> 聚合出的 Span DAG，跨進程只傳精簡的 Span Context；Baggage 負責業務上下文透傳，但必須嚴格控制大小與出口邊界。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s3">
+  <div class="sec-head">
+    <span class="sec-num">03</span>
+    <h2>上下文傳遞：W3C Trace Context 跨 HTTP、gRPC 與訊息佇列</h2>
+  </div>
+  <p class="sec-sub">traceparent 的 55 字元協議、邊緣信任邊界，以及非同步消費為何必須用 Span Link。</p>
+  <p>
+    早期每家追蹤系統都發明自己的標頭（Zipkin 用 <code>X-B3-TraceId</code>、Jaeger 用 <code>uber-trace-id</code>、AWS X-Ray 用 <code>X-Amzn-Trace-Id</code>），跨團隊或跨雲呼叫時只要經過一個看不懂標頭的閘道，因果鏈就會當場斷裂。<strong>W3C Trace Context</strong> 終結了這場格式混戰，定義了兩個標準標頭：<code>traceparent</code>（必備識別）與 <code>tracestate</code>（多廠商私有擴充狀態）。
+  </p>
+
+  <h3>traceparent 的 55 字元協議</h3>
+  <p>
+    <code>traceparent</code> 由四個固定長度的十六進位欄位以連字號串接，全小寫、無空白，剛好 55 bytes，讓代理層與高吞吐網關能用極低成本做零配置解析：
+  </p>
+
+  <div class="dt-svg-frame">
+    <svg viewBox="0 0 700 138" style="width:100%;height:auto" role="img" aria-labelledby="dt-tp-title">
+      <title id="dt-tp-title">W3C traceparent 標頭四個欄位的位元長度與語意結構</title>
+      <!-- Segment 1: version -->
+      <rect x="14" y="18" width="54" height="36" rx="6" fill="#f6f5f3" stroke="#dedcd8" stroke-width="1.2"/>
+      <text x="41" y="41" text-anchor="middle" font-family="var(--mono)" font-size="13" font-weight="700" fill="#262a2f">00</text>
+      <text x="75" y="41" text-anchor="middle" font-family="var(--mono)" font-size="14" fill="#9aa0a8">-</text>
+
+      <!-- Segment 2: trace-id -->
+      <rect x="82" y="18" width="332" height="36" rx="6" fill="#eef2f7" stroke="#3f6188" stroke-width="1.4"/>
+      <text x="248" y="41" text-anchor="middle" font-family="var(--mono)" font-size="12.5" font-weight="700" fill="#3f6188">4bf92f3577b34da6a3ce929d0e0e4736</text>
+      <text x="421" y="41" text-anchor="middle" font-family="var(--mono)" font-size="14" fill="#9aa0a8">-</text>
+
+      <!-- Segment 3: parent-id -->
+      <rect x="428" y="18" width="186" height="36" rx="6" fill="#f6f0e7" stroke="#a3743e" stroke-width="1.4"/>
+      <text x="521" y="41" text-anchor="middle" font-family="var(--mono)" font-size="12.5" font-weight="700" fill="#a3743e">00f067aa0ba902b7</text>
+      <text x="621" y="41" text-anchor="middle" font-family="var(--mono)" font-size="14" fill="#9aa0a8">-</text>
+
+      <!-- Segment 4: trace-flags -->
+      <rect x="628" y="18" width="58" height="36" rx="6" fill="#eef4f1" stroke="#4d7d68" stroke-width="1.4"/>
+      <text x="657" y="41" text-anchor="middle" font-family="var(--mono)" font-size="13" font-weight="700" fill="#4d7d68">01</text>
+
+      <!-- Labels below -->
+      <line x1="41" y1="54" x2="41" y2="74" stroke="#9aa0a8" stroke-width="1"/>
+      <text x="41" y="90" text-anchor="middle" font-family="var(--mono)" font-size="11" font-weight="700" fill="#262a2f">version</text>
+      <text x="41" y="106" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="#6b7078">1 byte</text>
+      <text x="41" y="122" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="#6b7078">(00)</text>
+
+      <line x1="248" y1="54" x2="248" y2="74" stroke="#3f6188" stroke-width="1"/>
+      <text x="248" y="90" text-anchor="middle" font-family="var(--mono)" font-size="11" font-weight="700" fill="#3f6188">trace-id (16 bytes / 32 hex)</text>
+      <text x="248" y="106" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="#6b7078">整條 Trace 全域唯一識別，不可全為 0</text>
+      <text x="248" y="122" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="#6b7078">每一跳保持不變</text>
+
+      <line x1="521" y1="54" x2="521" y2="74" stroke="#a3743e" stroke-width="1"/>
+      <text x="521" y="90" text-anchor="middle" font-family="var(--mono)" font-size="11" font-weight="700" fill="#a3743e">parent-id (8 bytes)</text>
+      <text x="521" y="106" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="#6b7078">上游發起呼叫的 span_id</text>
+      <text x="521" y="122" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="#6b7078">每一跳都會換成新值</text>
+
+      <line x1="657" y1="54" x2="657" y2="74" stroke="#4d7d68" stroke-width="1"/>
+      <text x="657" y="90" text-anchor="middle" font-family="var(--mono)" font-size="11" font-weight="700" fill="#4d7d68">flags</text>
+      <text x="657" y="106" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="#6b7078">bit0 =</text>
+      <text x="657" y="122" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="#4d7d68">sampled</text>
+    </svg>
+  </div>
+  <p class="cap">關鍵差異在中間兩段：trace-id 貫穿整次請求不變，但 parent-id 在每一跳都會換成呼叫端當下的 CLIENT / PRODUCER span_id；最末位 flags 的最低位元（0x01）宣告上游是否已決定採樣，讓下游能用 ParentBased 規則一致跟隨。</p>
+
+  <p>
+    配套的 <code>tracestate</code> 則是一個有序鍵值清單（例如 <code>rojo=00f067aa0ba902b7,congo=t61rcWkgMzE</code>），允許不同廠商或子系統（如 CDN、雲端負載平衡器、自家 APM）在同一次請求裡各自寫入私有路由或採樣權重而不互相覆蓋；新規範還定義了 <code>th</code>（採樣閾值）擴充，支援跨服務一致的機率採樣校正。
+  </p>
+
+  <h3>跨三種傳輸邊界的注入與萃取（Inject / Extract）</h3>
+  <p>
+    OpenTelemetry 把上下文傳遞抽象為 <code>TextMapPropagator</code> 的兩個動作：呼叫端離開進程前執行 <strong>Inject</strong>（把記憶體裡的 Span Context 寫入載體），接收端進入進程時執行 <strong>Extract</strong>（把載體解析回 Span Context 並設為當前執行緒／Coroutine 的 Active Context）。不同協定只差在載體是什麼：
+  </p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>傳輸邊界</th>
+          <th>上下文載體</th>
+          <th>注入 / 萃取位置</th>
+          <th>實務重點與邊界陷阱</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>HTTP / REST</strong></td>
+          <td class="hl">HTTP Header：<code>traceparent</code>、<code>tracestate</code></td>
+          <td>API Gateway、HTTP Server Middleware、Outbound HTTP Client Wrapper</td>
+          <td>入口閘道必須劃清信任邊界（見下方警告框）；若用 ThreadPool 或 Go goroutine 轉交工作，須顯式傳遞 <code>context.Context</code>，否則子任務會斷鏈。</td>
+        </tr>
+        <tr>
+          <td><strong>gRPC</strong></td>
+          <td class="hl">HTTP/2 Metadata：ASCII <code>traceparent</code>（舊版相容 <code>grpc-trace-bin</code>）</td>
+          <td>Unary / Stream Client Interceptor 與 Server Interceptor</td>
+          <td>gRPC 的底層 HTTP/2 framing 與 Protobuf 細節見 gRPC 與 Protobuf 篇；追蹤層只需注意 Metadata key 一律小寫，且在雙向 Streaming RPC 中單一連線可能承載多筆獨立業務訊息，不能只用建連時的單一 Span 概括整條長連線。</td>
+        </tr>
+        <tr>
+          <td><strong>訊息佇列</strong><br>（Kafka / SQS / RabbitMQ）</td>
+          <td class="hl">Kafka Record Headers、SQS MessageAttributes、AMQP Application Properties</td>
+          <td>Producer Interceptor 與 Consumer Poll / Batch Handler</td>
+          <td>事件驅動設計本身見事件驅動架構篇；追蹤層的關鍵抉擇在於「消費者該建 Child Span 還是獨立 Trace + <strong>Span Link</strong>」。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">不論底層協定是 HTTP、gRPC 或 Kafka，追蹤上下文都透過「與 payload 解耦的標頭層」傳遞，確保不污染業務資料結構。</p>
+
+  <h3>非同步佇列與批次消費：為何必須用 Span Link</h3>
+  <p>
+    在同步 HTTP 或 gRPC 呼叫裡，呼叫端會阻塞等待回應，父 Span 的生命週期天然包住子 Span，用 <code>parent_span_id</code> 形成嚴格的樹狀結構天經地義。但進到非同步訊息佇列後，把 Consumer 直接設成 Producer 的 Child Span 會引發三個災難：
+  </p>
+  <ol>
+    <li><strong>批次消費（Fan-in）無法只有一個父節點</strong>：Kafka Consumer 一次 <code>poll()</code> 拉出 200 筆來自 200 個不同使用者請求的訊息，合併成單一批量寫入。樹狀結構只允許一個 <code>parent_span_id</code>，其餘 199 筆的因果關係被迫丟棄。</li>
+    <li><strong>時間軸嚴重失真</strong>：若訊息在佇列裡排隊 15 分鐘（或重試進入 Dead-Letter Queue 兩小時後才重放），強行掛在原本的 HTTP 請求 Trace 下，會讓一張原本 120 ms 的甘特圖被拉長成兩小時的一根細線，根本看不清同步階段的耗時細節。</li>
+    <li><strong>破壞 Tail-based Sampling 緩衝視窗</strong>：第 5 節會談到 Tail Sampler 只在記憶體保留數十秒的決策視窗；若非同步 Consumer 幾分鐘後才上報同一個 <code>trace_id</code>，它要嘛被丟棄，要嘛形成孤兒碎片。</li>
+  </ol>
+  <p>
+    OpenTelemetry 的正解是 <strong>Span Link</strong>：Consumer 開啟一條<strong>全新的獨立 Trace</strong>（<code>parent_span_id = null</code>），同時從這批訊息的 headers 裡逐一萃取出每一筆 Producer 的 Span Context，全部掛進該 Consumer Span 的 <code>links[]</code> 陣列中。
+  </p>
+
+  <div class="dt-lane">
+    <div class="lh">步驟</div><div class="lh">Order (Producer)</div><div class="lh">Kafka Topic</div><div class="lh">Billing (Consumer)</div>
+    <div class="lt">t1</div>
+    <div class="lc act">Trace A / Span P1：執行 Inject，把 <code>traceparent(A, P1)</code> 寫進 Message #1 header</div>
+    <div class="lc">寫入 partition 0，連同另 99 筆來自 Trace B…Z 的訊息暫存</div>
+    <div class="lc">—</div>
+    <div class="lt">t2</div>
+    <div class="lc ok">P1 立刻結束，Trace A 在 120 ms 內完整收斂並送出</div>
+    <div class="lc">訊息停留 4 秒（或高峰期排隊數分鐘）</div>
+    <div class="lc">呼叫 <code>poll(max=100)</code> 一次拉出 100 筆訊息</div>
+    <div class="lt">t3</div>
+    <div class="lc">—</div>
+    <div class="lc">—</div>
+    <div class="lc ok">開啟<strong>新 Trace M</strong>（Batch Span），把 100 個萃出的 Context 全部掛成 <code>links[]</code>，單次追蹤可雙向跳轉回任一上游請求</div>
+  </div>
+  <p class="cap">同步路徑與非同步批次消費各自維持乾淨、短命的 Trace，而 Span Link 在不拉長原 Trace 時間軸的前提下，完整保留了多對多的因果跳轉能力。</p>
+
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">安全邊界</span>入口閘道絕不能無條件信任外網傳來的 traceparent</div>
+    <p>
+      若對外公開的 API Gateway（相關入口職責見 API Gateway 與反向代理篇）直接沿用用戶端送來的 <code>traceparent</code>，攻擊者只要把每個請求的 <code>trace-flags</code> 都設成 <code>01</code>（已採樣）並帶入相同 <code>trace_id</code>，就能觸發 <strong>Sampling Bomb</strong>——讓後端 100% 強制採樣打爆 Collector 與帳單，甚至把千萬筆無關請求塞進同一條超巨大 Trace 拖垮查詢引擎。標準做法是在公共邊緣<strong>一律丟棄外部採樣旗標、強制重新產生內部 Root Trace</strong>；若確實需要與前端 RUM 或合作夥伴對帳，則把外部 <code>traceparent</code> 存成 Root Span 的 <strong>Span Link</strong>。
+    </p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>W3C <code>traceparent</code> 用 55 字元在 HTTP 標頭、gRPC metadata 與訊息標頭之間無縫傳遞因果識別；但遇到非同步批次消費或外部不可信邊界時，應切開 Trace 並改用 Span Link 維持因果連結。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s4">
+  <div class="sec-head">
+    <span class="sec-num">04</span>
+    <h2>OpenTelemetry 標準與雲端對照：AWS X-Ray、GCP Cloud Trace</h2>
+  </div>
+  <p class="sec-sub">從 SDK 到 Collector 的中立管線，以及 X-Amzn-Trace-Id 與 traceparent 的相容雷區。</p>
+  <p>
+    在雲原生生態中，<strong>OpenTelemetry（OTel）</strong>已經成為事實上的中立標準。它最重要的架構價值不在於提供某一套儲存或查詢介面，而是把<strong>「應用程式怎麼產生遙測資料」</strong>與<strong>「後端要用哪套系統存與看」</strong>徹底解耦：程式碼只依賴穩定的 OTel API，透過 <strong>OTLP（OpenTelemetry Protocol，走 gRPC 或 HTTP/Protobuf）</strong>送給 <strong>OTel Collector</strong>，再由 Collector 決定要轉換、過濾、採樣並匯出到 Jaeger、Grafana Tempo、AWS X-Ray 或 GCP Cloud Trace。
+  </p>
+
+  <div class="dt-row">
+    <div class="dt-node accent">
+      <div class="nn">App + OTel SDK</div>
+      <div class="ns">自動 / 手動埋點<br>BatchSpanProcessor</div>
+    </div>
+    <span class="dt-arrow">──OTLP──▸</span>
+    <div class="dt-node">
+      <div class="nn">Collector Receiver</div>
+      <div class="ns">接收 OTLP / Jaeger / X-Ray</div>
+    </div>
+    <span class="dt-arrow">▸</span>
+    <div class="dt-node warn">
+      <div class="nn">Collector Processor</div>
+      <div class="ns">脫敏、批次、Tail 採樣、SpanMetrics</div>
+    </div>
+    <span class="dt-arrow">▸</span>
+    <div class="dt-node ok">
+      <div class="nn">Tracing Backend</div>
+      <div class="ns">Tempo / X-Ray / Cloud Trace</div>
+    </div>
+  </div>
+  <p class="cap">OTel Collector 把繁重的批次壓縮、敏感欄位過濾、重試退避與後端切換都移出應用程式進程；日後從雲端原生服務遷移到自建 Tempo，只需改 Collector 設定檔，業務程式碼一行不動。</p>
+
+  <h3>三大實作對照：OpenTelemetry、AWS X-Ray 與 GCP Cloud Trace</h3>
+  <p>
+    兩大公有雲都已擁抱 OpenTelemetry，但各自的歷史資料模型、原生標頭與預設採樣機制仍有顯著差異。混合多雲或從託管服務遷移時，必須精準掌握這些分歧：
+  </p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>比較面向</th>
+          <th>OpenTelemetry（中立標準）</th>
+          <th>AWS X-Ray</th>
+          <th>GCP Cloud Trace</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>資料模型</strong></td>
+          <td class="hl">Trace → Span（階層樹）+ Span Link</td>
+          <td>Trace → <strong>Segment</strong>（服務層）→ <strong>Subsegment</strong>（下游 / 本地工作）</td>
+          <td>Trace → Span（直接對齊 OpenTelemetry 模型）</td>
+        </tr>
+        <tr>
+          <td><strong>原生傳遞標頭</strong></td>
+          <td class="hl">W3C <code>traceparent</code> + <code>tracestate</code></td>
+          <td><code>X-Amzn-Trace-Id</code>（ALB / API Gateway / Lambda 預設注入；新版亦支援轉譯 W3C）</td>
+          <td>優先 W3C <code>traceparent</code>；歷史相容 <code>X-Cloud-Trace-Context</code>（Span ID 為十進位）</td>
+        </tr>
+        <tr>
+          <td><strong>採樣機制</strong></td>
+          <td>SDK 端 Head-based（<code>ParentBased</code> + <code>TraceIdRatioBased</code>）+ Collector 端 Tail-based</td>
+          <td><strong>Centralized Sampling Rules</strong>：SDK 定期向 X-Ray 拉取全域規則（固定保底 Reservoir + 超出後按比例）</td>
+          <td>SDK 端 Head-based 機率或速率限制（無雲端內建 Tail Sampling，需自建 OTel Collector）</td>
+        </tr>
+        <tr>
+          <td><strong>收集與匯入</strong></td>
+          <td>OTel Collector（OTLP/gRPC 4317、OTLP/HTTP 4318）</td>
+          <td>ADOT（AWS Distro for OpenTelemetry）或 CloudWatch Agent，支援原生 OTLP endpoint</td>
+          <td>GCP Ops Agent / OTel Collector 透過 Google OTLP endpoint（<code>telemetry.googleapis.com</code>）寫入</td>
+        </tr>
+        <tr>
+          <td><strong>典型定位</strong></td>
+          <td>避免廠商鎖定、自訂 Tail Sampling 與 SpanMetrics 的統一控制面</td>
+          <td>深度整合 ALB、Lambda、SQS、DynamoDB 與 CloudWatch ServiceLens 服務地圖</td>
+          <td>零維運直連 Cloud Run、GKE、Cloud Load Balancing 與 Cloud Logging（自動用 <code>trace</code> 欄位關聯日誌）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">AWS X-Ray 的中央採樣規則能在不重啟服務的情況下動態調高特定 API 的採樣配額；GCP Cloud Trace 則把原生日誌關聯與 W3C 標準貼合度做得很直接，但若需要複雜 Tail Sampling，兩者最終都得在前面掛一層 OTel Collector。</p>
+
+  <h3>關鍵差異：X-Amzn-Trace-Id 與 W3C traceparent</h3>
+  <p>
+    在 AWS 環境導入 OpenTelemetry 時，最常踩到的第一顆雷就是 <code>X-Amzn-Trace-Id</code> 與 <code>traceparent</code> 看起來都是 128-bit Trace ID，底層編碼約束卻完全不同：
+  </p>
+  <pre><code># W3C traceparent（純隨機 128-bit，無內嵌時間戳）
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+
+# AWS X-Ray 原生標頭（前 32-bit 強制為 Unix 秒級時間戳）
+X-Amzn-Trace-Id: Root=1-6750298b-4a8e9c210b3f7d6e12345678;Parent=53995c3f42cd8ad8;Sampled=1
+                        │  └─ 8 hex = 32-bit epoch sec     └─ 24 hex = 96-bit random
+                        └─ 版本號固定為 1</code></pre>
+
+  <div class="callout accent">
+    <div class="c-title"><span class="ic">相容細節</span>為什麼純隨機的 W3C Trace ID 送進 X-Ray 會出問題？</div>
+    <p>
+      AWS X-Ray 後端利用 Trace ID 前 32-bit 內嵌的 Unix 時間戳來做儲存分區與快速時間範圍查詢，因此傳統 X-Ray API 會<strong>直接拒絕前 32-bit 不是近期有效時間戳的 Trace ID</strong>。如果你的入口是 AWS ALB（注入 <code>X-Amzn-Trace-Id</code>），但內部微服務只開了預設的 W3C Propagator 與隨機 ID 產生器，不只會斷鏈，還可能導致匯出到 X-Ray 的 Span 大量被拒。解法有兩步：在 OTel SDK 啟用 <strong>X-Ray ID Generator</strong>（讓產出的 128-bit ID 前 32-bit 永遠是當前 epoch 秒數——這同時也是 100% 合法的 W3C <code>traceparent</code>），並在 Propagator 鏈同時掛載 <code>W3CTraceContextPropagator</code> 與 <code>AWSXRayPropagator</code>（Composite Propagator），就能無痛橋接 ALB、Lambda 與內部 OTel 服務。
+    </p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>用 OpenTelemetry API/SDK + OTLP + Collector 把埋點與後端解耦；落地 AWS X-Ray 時記得處理 <code>X-Amzn-Trace-Id</code> 前 32-bit 時間戳與雙標頭傳遞，才不會在 ALB 或 Lambda 邊界斷鏈。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s5">
+  <div class="sec-head">
+    <span class="sec-num">05</span>
+    <h2>採樣策略：Head-based、Tail-based 與混合架構</h2>
+  </div>
+  <p class="sec-sub">在全量破產與漏掉關鍵錯誤之間取捨：在入口擲骰子，還是在尾部用記憶體換視野。</p>
+  <p>
+    追蹤資料量與系統規模呈乘法成長：一個每秒 5,000 請求、平均展開 25 個 Span 的微服務群集，每秒就會產出 <strong>125,000 個 Span</strong>，以每 Span 壓縮後 1.2 KB 估算，單日儲存量就逼近 <strong>13 TB</strong>。更糟的是，99% 的正常快請求對排障幾乎沒有價值——你真正在乎的是那 0.5% 的錯誤與 2% 的長尾慢請求。因此，<strong>採樣（Sampling）</strong>決定了追蹤系統是救命工具還是無底洞帳單。
+  </p>
+
+  <h3>Head-based Sampling（入口決策）</h3>
+  <p>
+    在請求抵達系統入口（如 API Gateway 或第一個服務）的那一刻就做決定：依 <code>trace_id</code> 雜湊或固定機率（例如 5%）擲骰子，把結果寫進 <code>traceparent</code> 的 <code>sampled</code> bit（<code>01</code> 或 <code>00</code>）。所有下游服務使用 <code>ParentBased</code> 採樣器直接跟隨上游決定——確保一條 Trace 要嘛完整保留、要嘛整條丟棄，不會產生半殘碎片。
+  </p>
+  <p>
+    Head-based 的優勢是<strong>零狀態、極低延遲、極省網路與 Collector 資源</strong>；但它的結構性死穴在於<strong>決策發生在結果揭曉之前</strong>。當入口擲骰子決定丟棄這條請求時，沒有人知道 180 ms 後資料庫會發生 Deadlock 或金流會回傳 502。當基礎採樣率是 <var>p</var> 時，任何罕見錯誤被留住的機率就只剩 <var>p</var>：若只採 1%，<strong>99% 的故障證據當場蒸發</strong>。
+  </p>
+
+  <h3>Tail-based Sampling（尾部決策）</h3>
+  <p>
+    Tail-based 把決策點往後移到<strong>整條 Trace 跑完之後</strong>：所有服務先將 100% 的 Span 送給 OTel Collector，由 Collector 在記憶體裡暫存一段決策視窗（<code>decision_wait</code>，典型值 10–30 秒），等屬於同一個 <code>trace_id</code> 的 Span 全數到齊後，再統一判定——<strong>100% 保留帶有 Error Status 的 Trace、100% 保留延遲超過門檻的慢 Trace</strong>，其餘正常請求才按低比例抽樣。
+  </p>
+  <p>
+    但 Tail-based 絕不只是開一個設定旗標，它會強制改變你的可觀測性基礎設施拓樸：如果一條 Trace 的 25 個 Span 被一般 L4 Load Balancer 隨機打散到 10 台 Collector 上，每台都只看到片段，根本無法判斷下游是否出錯。因此，生產環境的 Tail Sampling 必須部署<strong>兩層 Collector 架構</strong>，靠 <code>trace_id</code> 做一致性雜湊路由：
+  </p>
+
+  <pre class="mermaid">
+flowchart LR
+    APP[Microservices<br/>100% OTLP Spans] --> GW1[Collector Gateway<br/>Stateless Tier]
+    GW1 --> LB[LoadBalancing Exporter<br/>Hash by trace_id]
+    LB --> TS1[Tail Sampler #1<br/>RAM Buffer + Policy]
+    LB --> TS2[Tail Sampler #2<br/>RAM Buffer + Policy]
+    TS1 --> BE[(Tracing Backend<br/>Errors + Slow + %OK)]
+    TS2 --> BE
+  </pre>
+  <p class="cap">Tail Sampling 的關鍵在中間那道 LoadBalancing Exporter：它用 trace_id 雜湊把同一條請求的所有 Span 匯聚到同一台 Tail Sampler，這層因而變成有狀態（Stateful）元件，且須承受極高的記憶體緩衝壓力。</p>
+
+  <div class="formula">Buffer RAM ≈ RPS × decision_wait (s) × Spans / Trace × 記憶體中單 Span 開銷</div>
+  <p>
+    這條公式揭示了 Tail Sampling 的雙面折衷：<code>decision_wait</code> 設太短（例如 5 秒），還在跑的長尾慢請求會提前被驅逐而變成斷裂 Trace；設太長（例如 60 秒），Collector 記憶體緩衝會線性暴漲，一旦遭遇流量尖峰就會觸發 OOM 或被迫丟棄新進 Span。
+  </p>
+
+  <h3>實務折衷：混合採樣 + SpanMetrics Connector</h3>
+  <p>
+    在極高 QPS 系統裡，常見的落地架構是<strong>分層混合（Hybrid）</strong>：先在入口用 Head-based 過濾零價值雜訊（例如 <code>/healthz</code> 設 0%、核心金流設 100%、一般查詢先過濾或限流），再把需要深度觀測的流量送進 Tail Sampler；同時在 Collector 丟棄未採樣 Span <strong>之前</strong>，掛上 <strong>SpanMetrics Connector</strong> 從 100% 原始 Span 抽出每個服務的 RED Metrics（Rate、Errors、Duration Histogram）寫進時序指標庫——如此一來，就算 Trace 最後只保留 2%，你的 P99 延遲與錯誤率儀表板依然是 100% 精準的全量統計，不會因採樣而失真。
+  </p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>策略</th>
+          <th>決策時機</th>
+          <th>錯誤 / 慢請求留存</th>
+          <th>架構與資源代價</th>
+          <th>適用場景</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Head-based</strong></td>
+          <td>請求入口（完成前）</td>
+          <td>等同基礎採樣率（易漏罕見故障）</td>
+          <td class="hl">極低（無狀態、省頻寬、無須緩衝）</td>
+          <td>超大規模入口、成本敏感、搭配高覆蓋率日誌與指標</td>
+        </tr>
+        <tr>
+          <td><strong>Tail-based</strong></td>
+          <td>Collector 緩衝視窗結束後</td>
+          <td class="hl">接近 100%（視窗內皆可捕獲）</td>
+          <td>高（100% 上傳頻寬 + 兩層 Collector + 大量 RAM 緩衝）</td>
+          <td>核心交易鏈、SLO 嚴格、需要保證每次 5xx 都有完整 Trace</td>
+        </tr>
+        <tr>
+          <td><strong>Hybrid + SpanMetrics</strong></td>
+          <td>入口粗篩 + 尾部精選 + 捨棄前轉 Metrics</td>
+          <td class="hl">核心路徑接近 100%，且 RED 指標無失真</td>
+          <td>中高（需維護規則與 Collector 管線）</td>
+          <td>中大型微服務生產環境的主流實務方案</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">Head 與 Tail 不是非黑即白的二選一；把 SpanMetrics 放在採樣之前，就能同時享受低儲存成本與不失真的全量延遲分佈。</p>
+  <div class="demo" id="demo-sampling">
+    <div class="demo-bar">
+      <span class="label">互動 · Head vs Tail Sampling 權衡模擬器</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;color:var(--text-2)">拖動參數滑桿，即時比較錯誤留存、每日儲存量與 Collector 記憶體壓力</span>
+    </div>
+    <div class="demo-body">
+      <div class="dt-toolbar">
+        <div class="dt-toolbar-grp">
+          <span class="dt-toolbar-lbl">單次請求平均 Span 數：</span>
+          <div class="seg" id="dt-spans-seg" role="group" aria-label="單次 Trace 的平均 Span 數">
+            <button type="button" data-spans="8" aria-pressed="false">精簡 (8)</button>
+            <button type="button" data-spans="24" aria-pressed="true">標準微服務 (24)</button>
+            <button type="button" data-spans="60" aria-pressed="false">深層扇出 (60)</button>
+          </div>
+        </div>
+        <button type="button" class="btn" id="dt-samp-reset">重置預設值</button>
+      </div>
+
+      <div class="dt-ctrl-grid">
+        <div class="dt-field">
+          <div class="dt-field-head">
+            <label class="dt-field-name" for="dt-in-rps">入口流量 (RPS)</label>
+            <span class="dt-field-val" id="dt-val-rps">2,000 req/s</span>
+          </div>
+          <input class="dt-range" id="dt-in-rps" type="range" min="100" max="20000" step="100" value="2000">
+          <div class="dt-field-hint">每秒進入系統的根請求數</div>
+        </div>
+
+        <div class="dt-field">
+          <div class="dt-field-head">
+            <label class="dt-field-name" for="dt-in-err">錯誤率 (5xx / Exception)</label>
+            <span class="dt-field-val" id="dt-val-err">0.5%</span>
+          </div>
+          <input class="dt-range" id="dt-in-err" type="range" min="0.1" max="10" step="0.1" value="0.5">
+          <div class="dt-field-hint">Tail 策略嘗試 100% 保留此類 Trace</div>
+        </div>
+
+        <div class="dt-field">
+          <div class="dt-field-head">
+            <label class="dt-field-name" for="dt-in-slow">慢請求比例 (&gt; SLO)</label>
+            <span class="dt-field-val" id="dt-val-slow">2.0%</span>
+          </div>
+          <input class="dt-range" id="dt-in-slow" type="range" min="0.5" max="15" step="0.5" value="2">
+          <div class="dt-field-hint">Tail 策略同步全量保留高延遲 Trace</div>
+        </div>
+
+        <div class="dt-field">
+          <div class="dt-field-head">
+            <label class="dt-field-name" for="dt-in-rate">基礎機率採樣率</label>
+            <span class="dt-field-val" id="dt-val-rate">5.0%</span>
+          </div>
+          <input class="dt-range" id="dt-in-rate" type="range" min="0.5" max="50" step="0.5" value="5">
+          <div class="dt-field-hint">Head 套用於全部流量；Tail 僅套用於正常快請求</div>
+        </div>
+
+        <div class="dt-field">
+          <div class="dt-field-head">
+            <label class="dt-field-name" for="dt-in-wait">Tail 決策視窗 (decision_wait)</label>
+            <span class="dt-field-val" id="dt-val-wait">15 s</span>
+          </div>
+          <input class="dt-range" id="dt-in-wait" type="range" min="5" max="60" step="1" value="15">
+          <div class="dt-field-hint">越短越省 RAM，但易截斷長尾慢請求</div>
+        </div>
+      </div>
+
+      <div class="dt-cmp-grid">
+        <div class="dt-card head-card">
+          <div class="dt-card-hd">
+            <span class="dt-card-title">Head-based Sampling</span>
+            <span class="dt-badge warn" id="dt-head-badge">漏掉 95% 錯誤</span>
+          </div>
+          <div class="dt-kv-list">
+            <div class="dt-kv-item"><span class="dt-kv-k">每分鐘保留錯誤 Trace</span><span class="dt-kv-v warn" id="dt-head-err-kept">—</span></div>
+            <div class="dt-kv-item"><span class="dt-kv-k">每分鐘漏掉錯誤 Trace</span><span class="dt-kv-v bad" id="dt-head-err-miss">—</span></div>
+            <div class="dt-kv-item"><span class="dt-kv-k">每日壓縮後儲存量</span><span class="dt-kv-v" id="dt-head-storage">—</span></div>
+            <div class="dt-kv-item"><span class="dt-kv-k">上傳至 Collector 頻寬</span><span class="dt-kv-v ok" id="dt-head-net">—</span></div>
+          </div>
+        </div>
+
+        <div class="dt-card tail-card">
+          <div class="dt-card-hd">
+            <span class="dt-card-title">Tail-based Sampling</span>
+            <span class="dt-badge ok" id="dt-tail-badge">高錯誤捕獲</span>
+          </div>
+          <div class="dt-kv-list">
+            <div class="dt-kv-item"><span class="dt-kv-k">每分鐘保留錯誤 Trace</span><span class="dt-kv-v ok" id="dt-tail-err-kept">—</span></div>
+            <div class="dt-kv-item"><span class="dt-kv-k">逾時視窗截斷風險</span><span class="dt-kv-v" id="dt-tail-trunc">—</span></div>
+            <div class="dt-kv-item"><span class="dt-kv-k">每日壓縮後儲存量</span><span class="dt-kv-v accent" id="dt-tail-storage">—</span></div>
+            <div class="dt-kv-item"><span class="dt-kv-k">Collector 緩衝記憶體 / 實例數</span><span class="dt-kv-v" id="dt-tail-ram">—</span></div>
+            <div class="dt-kv-item"><span class="dt-kv-k">全量上傳 Collector 頻寬</span><span class="dt-kv-v warn" id="dt-tail-net">—</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="dt-meters">
+        <div class="dt-meter-box">
+          <div class="dt-meter-hd"><span>Head 錯誤留存覆蓋率</span><b id="dt-m-head-err-txt">—</b></div>
+          <div class="dt-meter-track"><div class="dt-meter-fill warn" id="dt-m-head-err-fill" style="width:5%"></div></div>
+        </div>
+        <div class="dt-meter-box">
+          <div class="dt-meter-hd"><span>Tail 完整錯誤留存率（扣除決策視窗過早驅逐）</span><b id="dt-m-tail-err-txt">—</b></div>
+          <div class="dt-meter-track"><div class="dt-meter-fill ok" id="dt-m-tail-err-fill" style="width:95%"></div></div>
+        </div>
+        <div class="dt-meter-box">
+          <div class="dt-meter-hd"><span>Tail Collector 記憶體緩衝負荷（相對於 32 GB 群集基準）</span><b id="dt-m-ram-txt">—</b></div>
+          <div class="dt-meter-track"><div class="dt-meter-fill accent" id="dt-m-ram-fill" style="width:20%"></div></div>
+        </div>
+      </div>
+
+      <div class="status-line" id="dt-samp-status">拖動任一參數，觀察錯誤捕獲倍率、儲存膨脹倍數與 Collector 緩衝記憶體如何連動。</div>
+    </div>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>Head-based 省頻寬但會按採樣率等比丟掉罕見錯誤；Tail-based 能把錯誤與慢請求近乎 100% 留住，代價是 100% 上傳、<code>trace_id</code> 狀態化路由與隨 <code>RPS × decision_wait</code> 膨脹的 Collector 記憶體。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s6">
+  <div class="sec-head">
+    <span class="sec-num">06</span>
+    <h2>從 Trace 找關鍵路徑與實務病徵診斷</h2>
+  </div>
+  <p class="sec-sub">為什麼優化最慢的服務常常對端到端延遲毫無幫助：Self Time、Slack 與四大瀑布圖病徵。</p>
+  <p>
+    拿到一條耗時 320 ms 的慢 Trace 之後，新手最容易犯的錯就是「按 Duration 排序，然後衝去優化排在最上面的那個 Span」。這麼做十次有八次會做白工，原因有二：第一，父 Span 的 <strong>Total Time</strong> 把所有子 Span 的時間都算進去了，排第一的永遠是 API Gateway；第二，當父節點並行發出多個子呼叫時，只有<strong>最後結束的那一條分支</strong>決定了匯合點，優化其他較早完成的分支，對端到端延遲的改善是精確的 <strong>0 ms</strong>。
+  </p>
+
+  <h3>關鍵路徑（Critical Path）的計算直覺</h3>
+  <p>
+    一條 Trace 的<strong>關鍵路徑</strong>，是指「只要其中任一段變慢 <var>Δt</var>，整次請求的端到端延遲就會同步增加 <var>Δt</var>」的連續工作鏈。實作上常從根 Span 的結束時間<strong>由後往前推（Backward Walk）</strong>：
+  </p>
+  <ol>
+    <li><strong>區分 Total Time 與 Self Time（Exclusive Time）</strong>：對任一 Span 而言，扣掉它等待所有子 Span 執行的聯集時間後，剩下的才是它自己真正消耗的 CPU、鎖等待或未埋點時間。</li>
+    <li><strong>同步等待把接力棒交給最晚完成的子 Span</strong>：當父 Span 並行呼叫 <code>Inventory (65 ms)</code> 與 <code>Pricing (120 ms)</code>，父節點必須等兩者都回來才能進入 <code>DB Write</code>。因此 <code>Pricing</code> 落在關鍵路徑上（<strong>Slack = 0 ms</strong>），而 <code>Inventory</code> 有 <strong>55 ms 的寬裕度（Slack）</strong>——即使你花兩週把 <code>Inventory</code> 加速 50%，整個結帳請求仍是一毫秒都不會變快。</li>
+    <li><strong>非同步 Span Link 不佔同步關鍵路徑</strong>：若發送 Email／推播通知改走訊息佇列並以 Span Link 脫鉤，Producer 寫入 Broker 只需 8 ms 就結束，下游 Consumer 就算花 180 ms 也不會加進前端等待時間。</li>
+  </ol>
+
+  <h3>瀑布圖上的四大經典病徵</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>病徵名稱</th>
+          <th>瀑布圖視覺特徵</th>
+          <th>底層根因</th>
+          <th>對應工程解法</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Staircase（樓梯狀序列）</strong></td>
+          <td>大量短 Span 首尾相接一路往右下方階梯展開</td>
+          <td>迴圈內逐筆發 RPC 或 ORM <strong>N+1 查詢</strong></td>
+          <td>改為批次查詢（<code>IN (...)</code> / Batch RPC）或有限度並行 Fan-out</td>
+        </tr>
+        <tr>
+          <td><strong>Uninstrumented Gap（空檔斷層）</strong></td>
+          <td>父 Span 持續開著，但中間出現數百毫秒完全沒有子 Span 的空白</td>
+          <td>執行緒池／連線池排隊、GC STW pause、DNS 解析或忘記埋點的內部鎖競爭</td>
+          <td>對連線池取連線、序列化與鎖等待補內部 Span 或 Events</td>
+        </tr>
+        <tr>
+          <td><strong>Fan-out Tail Amplification</strong></td>
+          <td>同一層並行發出 20 個子呼叫，19 個 20 ms 結束，唯獨 1 個拖到 400 ms</td>
+          <td>單一熱點分片、慢節點或重試退避拉高整個匯合點的 P99</td>
+          <td>Hedged Requests、設定合理子呼叫逾時預算（Deadline Propagation）</td>
+        </tr>
+        <tr>
+          <td><strong>Orphan / Clock Skew</strong></td>
+          <td>子 Span 突出在父 Span 左側，或整塊子樹懸空掛在根節點下</td>
+          <td>跨主機 NTP 時鐘飄移、中間服務未傳遞 <code>traceparent</code> 或被採樣器截斷</td>
+          <td>啟用後端 Clock Skew 校正、檢查 Propagator 與 <code>decision_wait</code></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">看懂瀑布圖不是在找「哪一條最長」，而是在找「哪一段空白沒解釋、哪一組呼叫不該串行、哪一條分支卡住了整個匯合點」。</p>
+  <div class="demo" id="demo-critpath">
+    <div class="demo-bar">
+      <span class="label">互動 · Trace Waterfall 與關鍵路徑分析器</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;color:var(--text-2)">點選瀑布圖上任一 Span 並調整耗時與呼叫模式，觀察關鍵路徑與優化收益變化</span>
+    </div>
+    <div class="demo-body">
+      <div class="dt-toolbar">
+        <div class="dt-toolbar-grp">
+          <span class="dt-toolbar-lbl">呼叫拓樸模式：</span>
+          <div class="seg" id="dt-wf-mode-seg" role="group" aria-label="Trace 呼叫拓樸模式">
+            <button type="button" data-mode="parallel-async" aria-pressed="true">並行 Fan-out ＋ 非同步 Link</button>
+            <button type="button" data-mode="parallel-sync" aria-pressed="false">並行 Fan-out ＋ 同步通知</button>
+            <button type="button" data-mode="sequential" aria-pressed="false">序列呼叫（樓梯狀）</button>
+          </div>
+        </div>
+        <button type="button" class="btn" id="dt-wf-reset">重置瀑布圖</button>
+      </div>
+
+      <div class="dt-wf-sliders">
+        <div class="dt-field">
+          <div class="dt-field-head">
+            <label class="dt-field-name" for="dt-wf-auth">Auth 驗證耗時</label>
+            <span class="dt-field-val" id="dt-wf-val-auth">35 ms</span>
+          </div>
+          <input class="dt-range" id="dt-wf-auth" type="range" min="10" max="140" step="5" value="35">
+        </div>
+
+        <div class="dt-field">
+          <div class="dt-field-head">
+            <label class="dt-field-name" for="dt-wf-inv">Inventory 庫存查詢</label>
+            <span class="dt-field-val" id="dt-wf-val-inv">65 ms</span>
+          </div>
+          <input class="dt-range" id="dt-wf-inv" type="range" min="20" max="220" step="5" value="65">
+        </div>
+
+        <div class="dt-field">
+          <div class="dt-field-head">
+            <label class="dt-field-name" for="dt-wf-price">Pricing 計價引擎</label>
+            <span class="dt-field-val" id="dt-wf-val-price">120 ms</span>
+          </div>
+          <input class="dt-range" id="dt-wf-price" type="range" min="20" max="220" step="5" value="120">
+        </div>
+      </div>
+
+      <div class="dt-wf-wrap">
+        <svg id="dt-wf-svg" class="dt-wf-svg" viewBox="0 0 720 282" role="img" aria-labelledby="dt-wf-svg-title">
+          <title id="dt-wf-svg-title">互動式分散式追蹤瀑布圖與關鍵路徑視覺化</title>
+        </svg>
+      </div>
+
+      <div class="dt-wf-stat-grid">
+        <div class="dt-wf-stat">
+          <div class="dt-wf-stat-k">端到端延遲 (E2E)</div>
+          <div class="dt-wf-stat-v accent" id="dt-wf-e2e">—</div>
+        </div>
+        <div class="dt-wf-stat">
+          <div class="dt-wf-stat-k">關鍵路徑 Span 數</div>
+          <div class="dt-wf-stat-v" id="dt-wf-crit-count">—</div>
+        </div>
+        <div class="dt-wf-stat">
+          <div class="dt-wf-stat-k">選中 Span 寬裕度 (Slack)</div>
+          <div class="dt-wf-stat-v" id="dt-wf-sel-slack">—</div>
+        </div>
+        <div class="dt-wf-stat">
+          <div class="dt-wf-stat-k">選中 Span 加速 50% 省下 E2E</div>
+          <div class="dt-wf-stat-v ok" id="dt-wf-sel-save">—</div>
+        </div>
+      </div>
+
+      <div class="status-line" id="dt-wf-status">點選上方任一條 Span，查看它的 Self Time、是否落在關鍵路徑，以及優化它能不能真正縮短回應時間。</div>
+
+      <div class="legend">
+        <span><i class="dot ns-wait"></i>關鍵路徑 Span（Slack = 0）</span>
+        <span><i class="dot ns-idle"></i>非關鍵路徑（具寬裕度）</span>
+        <span><i class="dot ns-lock"></i>寬裕度緩衝區間 (Slack)</span>
+        <span><i class="dot ns-ok"></i>非同步 Span Link（獨立 Trace）</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>從 Trace 找效能瓶頸必須做關鍵路徑分析（扣掉非同步與被並行遮蔽的分支），優化有正向 Slack 的 Span 不會減少任何一毫秒的端到端延遲。
+  </div>
+</section>
+
+<hr class="div">
+
+<section id="s7">
+  <div class="sec-head">
+    <span class="sec-num">07</span>
+    <h2>高頻架構陷阱與面試快答</h2>
+  </div>
+  <p class="sec-sub">生產環境最常讓追蹤系統失真、爆成本或洩密的反模式，以及面試核心追問。</p>
+  <h3>生產環境五大反模式</h3>
+
+  <div class="trap">
+    <span class="tn">陷阱 01</span>
+    <div><strong>把動態 ID 塞進 Span Name（如 <code>GET /orders/9841273</code>）</strong>：雖然 Trace 本身能容忍高基數 Attribute（例如 <code>order.id</code>），但 <strong>Span Name</strong> 會直接被 SpanMetrics 與後端服務地圖當成聚合維度。應一律以路由範本 <code>GET /orders/{id}</code> 命名，把具體 ID 放進 Attribute。</div>
+  </div>
+
+  <div class="trap">
+    <span class="tn">陷阱 02</span>
+    <div><strong>在 Tail Sampler 前端用一般 Round-Robin Load Balancer</strong>：沒有按 <code>trace_id</code> 做一致性雜湊路由時，同一條請求的 20 個 Span 會被拆散到不同 Collector 實例，導致「帶著 Error 的子 Span」與「正常的父 Span」被分開判斷，最終儲存一堆斷頭斷尾的殘缺 Trace。</div>
+  </div>
+
+  <div class="trap">
+    <span class="tn">陷阱 03</span>
+    <div><strong>忽略執行緒切換與 Coroutine 的 Context 傳遞</strong>：Java 提交工作給 <code>ExecutorService</code>、Go 開新 <code>goroutine</code> 卻傳 <code>context.Background()</code>、或 Node.js 混用舊式 callback，都會讓記憶體裡的 Active Span Context 消失，下游瞬間裂成多條彼此無關的孤立 Trace。</div>
+  </div>
+
+  <div class="trap">
+    <span class="tn">陷阱 04</span>
+    <div><strong>把 Baggage 當成萬用全域狀態袋</strong>：Baggage 會在每一次出站 HTTP / gRPC 呼叫裡重複序列化進標頭。把整個使用者 Profile 或 JWT 塞進 Baggage，不只拖慢內網延遲，還會把機敏資料一路透傳到呼叫第三方外部 API 的請求標頭中。</div>
+  </div>
+
+  <div class="trap">
+    <span class="tn">陷阱 05</span>
+    <div><strong>在 AWS 混合環境忘記對齊 <code>X-Amzn-Trace-Id</code> 與 <code>traceparent</code></strong>：入口 ALB 注入 X-Ray 標頭而內部服務只啟用 W3C Propagator 與純隨機 ID，不只導致進出口斷鏈，送往 X-Ray 的隨機 128-bit Trace ID 還會因缺少前 32-bit 時間戳前綴而被拒收。</div>
+  </div>
+
+  <h3>面試高頻追問快答</h3>
+
+  <details class="faq">
+    <summary><span class="q">Q1</span><span>有了結構化日誌加 Request ID，為什麼還需要分散式追蹤？</span><span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>Request ID 只能把屬於同一次請求的所有日誌「平鋪」撈出來，卻沒有記錄誰呼叫誰（缺少 <code>parent_span_id</code>）、也沒有統一的開始／結束時間區間與 <code>CLIENT</code>/<code>SERVER</code> 邊界語意。當單一請求觸發 30 個服務並行扇出時，平鋪日誌看不出關鍵路徑、分不出網路排隊與服務內處理耗時，更沒辦法自動聚合出服務相依拓樸圖。</p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary><span class="q">Q2</span><span>既然 Tail-based Sampling 可以保留 100% 錯誤，為什麼不所有系統都直接開 Tail Sampling？</span><span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>因為 Tail Sampling 要求服務先將 <strong>100% 原始 Span 送過網路</strong>，再由有狀態的 Collector 層在記憶體裡整批緩存整個 <code>decision_wait</code> 視窗（10–30 秒）。在數萬 RPS 規模下，光是跨 AZ 上傳頻寬、一致性雜湊轉發層與數十到數百 GB 的 Collector 記憶體緩衝成本就非常可觀；而且流量暴增時容易 OOM 丟資料。因此超大規模系統常採「入口按端點／租戶分層 Head Sampling + 核心鏈路 Tail Sampling + 捨棄前先算 SpanMetrics」的混合架構。</p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary><span class="q">Q3</span><span>非同步佇列（例如 Kafka 批次消費）該用 Child Span 還是 Span Link？</span><span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>若是一對一、延遲極低且語意上視為同一次流程的點對點非同步工作，勉強可用 Child Span；但只要涉及<strong>批次消費（Fan-in）</strong>、延遲數分鐘以上的佇列排隊或 DLQ 重放，就必須讓 Consumer 開啟獨立 Trace，並用 <strong>Span Link</strong> 指向這批所有 Producer 的 Span Context。這既保留了多對多因果追溯，也不會把原本 100 ms 的同步請求甘特圖撐爆或擊穿 Tail Sampler 的決策視窗。</p>
+    </div>
+  </details>
+
+  <details class="faq">
+    <summary><span class="q">Q4</span><span>在一次高延遲事故中，拿到慢 Trace 後第一步該看什麼？</span><span class="chev">▸</span></summary>
+    <div class="ans">
+      <p>先對照最長路徑找<strong>關鍵路徑（Slack = 0 的 Span 鏈）</strong>，而非直接看 Total Duration 排序第一的父節點；接著檢查關鍵路徑上是否有「父 Span 與子 Span 之間的無埋點空白（Uninstrumented Gap）」、「樓梯狀 N+1 序列呼叫」或「<code>CLIENT</code> 與 <code>SERVER</code> 之間的大額時間差（網路或佇列排隊）」，並優先優化落在關鍵路徑且 Self Time 最高的節點。</p>
+    </div>
+  </details>
+
+  <div class="oneliner">
+    <b>一句話答法</b>做好分散式追蹤的三個設計守則：用低基數命名與 W3C 標準貫穿同步邊界、用 Span Link 切開非同步批次、用 Hybrid 採樣搭配關鍵路徑分析把每一分成本花在真正影響 P99 與故障的鏈路上。
+  </div>
+</section>

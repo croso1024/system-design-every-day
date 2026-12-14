@@ -1,0 +1,710 @@
+<script>
+(function () {
+  "use strict";
+
+  /* (1) 常數與參數表 */
+  var COMPRESSED_SPAN_KB = 1.2;
+  var WIRE_SPAN_KB = 2.1;
+  var RAM_SPAN_KB = 3.2;
+  var POD_RAM_LIMIT_GB = 4;
+  var POD_MAX_SPANS_PER_SEC = 50000;
+  var TAIL_TRUNC_SCALE_SEC = 6.5;
+
+  var SAMP_DEFAULTS = {
+    rps: 2000,
+    errorRatePct: 0.5,
+    slowRatePct: 2,
+    sampleRatePct: 5,
+    decisionWaitSec: 15,
+    spansPerTrace: 24
+  };
+
+  var WF_DEFAULTS = {
+    mode: "parallel-async",
+    authMs: 35,
+    invMs: 65,
+    priceMs: 120,
+    selectedId: "inventory"
+  };
+
+  var GW_PRE = 6;
+  var GW_POST = 5;
+  var AUTH_GAP = 4;
+  var ORD_PRE = 8;
+  var ORD_GAP = 10;
+  var ORD_POST = 6;
+  var DB_MS = 38;
+  var NOTIFY_PRODUCER_MS = 8;
+  var NOTIFY_SYNC_MS = 95;
+  var NOTIFY_ASYNC_DELAY = 14;
+  var NOTIFY_ASYNC_DUR = 135;
+
+  function clampNum(v, lo, hi) {
+    var n = Number(v);
+    if (!Number.isFinite(n)) return lo;
+    return n < lo ? lo : (n > hi ? hi : n);
+  }
+
+  function round1(v) {
+    return Math.round(v * 10) / 10;
+  }
+
+  function round2(v) {
+    return Math.round(v * 100) / 100;
+  }
+
+  function buildTraceSchedule(mode, authMs, invMs, priceMs, dbMs, notifySyncMs, gwSelfScale, ordSelfScale) {
+    var isSeq = mode === "sequential";
+    var isAsync = mode === "parallel-async";
+    var gwPre = Math.round(GW_PRE * gwSelfScale);
+    var gwPost = Math.round(GW_POST * gwSelfScale);
+    var authGap = Math.round(AUTH_GAP * gwSelfScale);
+    var ordPre = Math.round(ORD_PRE * ordSelfScale);
+    var ordGap = Math.round(ORD_GAP * ordSelfScale);
+    var ordPost = Math.round(ORD_POST * ordSelfScale);
+
+    var authStart = gwPre;
+    var authEnd = authStart + authMs;
+
+    var ordStart = authEnd + authGap;
+    var invStart = ordStart + ordPre;
+    var invEnd = invStart + invMs;
+
+    var priceStart = isSeq ? (invEnd + 4) : (ordStart + ordPre);
+    var priceEnd = priceStart + priceMs;
+
+    var fanoutJoin = invEnd > priceEnd ? invEnd : priceEnd;
+    var dbStart = fanoutJoin + ordGap;
+    var dbEnd = dbStart + dbMs;
+
+    var notifyStart = 0;
+    var notifyEnd = 0;
+    var ordEnd = 0;
+
+    if (isAsync) {
+      ordEnd = dbEnd + NOTIFY_PRODUCER_MS + ordPost;
+      notifyStart = ordEnd + NOTIFY_ASYNC_DELAY;
+      notifyEnd = notifyStart + NOTIFY_ASYNC_DUR;
+    } else {
+      notifyStart = dbEnd + 4;
+      notifyEnd = notifyStart + notifySyncMs;
+      ordEnd = notifyEnd + ordPost;
+    }
+
+    var gwEnd = ordEnd + gwPost;
+    var invSlack = isSeq ? 0 : (fanoutJoin - invEnd);
+    var priceSlack = isSeq ? 0 : (fanoutJoin - priceEnd);
+
+    var invPriceUnion = isSeq
+      ? (invMs + priceMs)
+      : (fanoutJoin - invStart);
+    var ordChildUnion = invPriceUnion + dbMs + (isAsync ? 0 : notifySyncMs);
+    var ordDur = ordEnd - ordStart;
+    var ordSelf = Math.max(1, ordDur - ordChildUnion);
+    var gwSelf = Math.max(1, gwEnd - authMs - ordDur);
+
+    var spans = [
+      {
+        id: "gateway",
+        label: "API Gateway",
+        kind: "SERVER",
+        depth: 0,
+        start: 0,
+        end: gwEnd,
+        dur: gwEnd,
+        selfMs: gwSelf,
+        onCritical: true,
+        slackMs: 0,
+        isAsyncLink: false
+      },
+      {
+        id: "auth",
+        label: "Auth Service",
+        kind: "CLIENT",
+        depth: 1,
+        start: authStart,
+        end: authEnd,
+        dur: authMs,
+        selfMs: authMs,
+        onCritical: true,
+        slackMs: 0,
+        isAsyncLink: false
+      },
+      {
+        id: "order",
+        label: "Order Service",
+        kind: "SERVER",
+        depth: 1,
+        start: ordStart,
+        end: ordEnd,
+        dur: ordDur,
+        selfMs: ordSelf,
+        onCritical: true,
+        slackMs: 0,
+        isAsyncLink: false
+      },
+      {
+        id: "inventory",
+        label: "Inventory RPC",
+        kind: "CLIENT",
+        depth: 2,
+        start: invStart,
+        end: invEnd,
+        dur: invMs,
+        selfMs: invMs,
+        onCritical: invSlack === 0,
+        slackMs: invSlack,
+        isAsyncLink: false
+      },
+      {
+        id: "pricing",
+        label: "Pricing Engine",
+        kind: "CLIENT",
+        depth: 2,
+        start: priceStart,
+        end: priceEnd,
+        dur: priceMs,
+        selfMs: priceMs,
+        onCritical: priceSlack === 0,
+        slackMs: priceSlack,
+        isAsyncLink: false
+      },
+      {
+        id: "db_write",
+        label: "PostgreSQL INSERT",
+        kind: "CLIENT",
+        depth: 2,
+        start: dbStart,
+        end: dbEnd,
+        dur: dbMs,
+        selfMs: dbMs,
+        onCritical: true,
+        slackMs: 0,
+        isAsyncLink: false
+      },
+      {
+        id: "notify",
+        label: isAsync ? "Notify Consumer (Link)" : "Notify Service (Sync)",
+        kind: isAsync ? "CONSUMER" : "CLIENT",
+        depth: isAsync ? 0 : 2,
+        start: notifyStart,
+        end: notifyEnd,
+        dur: notifyEnd - notifyStart,
+        selfMs: notifyEnd - notifyStart,
+        onCritical: !isAsync,
+        slackMs: isAsync ? -1 : 0,
+        isAsyncLink: isAsync
+      }
+    ];
+
+    return {
+      e2eMs: gwEnd,
+      timelineMaxMs: isAsync ? notifyEnd : gwEnd,
+      spans: spans
+    };
+  }
+
+  /* (2) compute* 純函式 */
+  // @probe fn       computeSampling
+  // @probe baseline {"rps":2000,"errorRatePct":0.5,"slowRatePct":2,"sampleRatePct":5,"decisionWaitSec":15,"spansPerTrace":24}
+  // @probe sweep    {"rps":[200,15000],"errorRatePct":[0.1,8],"slowRatePct":[0.5,12],"sampleRatePct":[1,40],"decisionWaitSec":[5,60],"spansPerTrace":[8,60]}
+  function computeSampling(p) {
+    var rps = clampNum(p && p.rps, 100, 50000);
+    var errFrac = clampNum(p && p.errorRatePct, 0.05, 50) / 100;
+    var slowFrac = clampNum(p && p.slowRatePct, 0.1, 50) / 100;
+    var sampleFrac = clampNum(p && p.sampleRatePct, 0.1, 100) / 100;
+    var waitSec = clampNum(p && p.decisionWaitSec, 5, 120);
+    var spans = clampNum(p && p.spansPerTrace, 4, 200);
+
+    var totalErrorsPerMin = round1(rps * 60 * errFrac);
+    var headErrorsKeptPerMin = round1(totalErrorsPerMin * sampleFrac);
+    var headErrorsMissedPerMin = round1(Math.max(0, totalErrorsPerMin - headErrorsKeptPerMin));
+    var headErrorCapturePct = round1(sampleFrac * 100);
+
+    var truncPct = clampNum(100 * Math.exp(-waitSec / TAIL_TRUNC_SCALE_SEC), 0.1, 45);
+    var tailTruncatedPct = round1(truncPct);
+    var tailErrorCapturePct = round1(100 - tailTruncatedPct);
+    var tailErrorsKeptPerMin = round1(totalErrorsPerMin * (tailErrorCapturePct / 100));
+    var errorCaptureGainX = round1((tailErrorCapturePct / 100) / Math.max(0.001, sampleFrac));
+
+    var interestingFrac = errFrac + slowFrac - (errFrac * slowFrac);
+    var tailKeepFrac = interestingFrac + (1 - interestingFrac) * sampleFrac;
+    var tailEffectiveKeepPct = round2(tailKeepFrac * 100);
+
+    var secPerDay = 86400;
+    var headStorageGbDay = round1((rps * secPerDay * sampleFrac * spans * COMPRESSED_SPAN_KB) / 1048576);
+    var tailStorageGbDay = round1((rps * secPerDay * tailKeepFrac * spans * COMPRESSED_SPAN_KB) / 1048576);
+    var storageMultiplierX = round2(tailKeepFrac / Math.max(0.001, sampleFrac));
+
+    var headIngressMbps = round2((rps * sampleFrac * spans * WIRE_SPAN_KB * 8) / 1000);
+    var tailIngressMbps = round2((rps * spans * WIRE_SPAN_KB * 8) / 1000);
+
+    var tailBufferRamGb = round2((rps * waitSec * spans * RAM_SPAN_KB) / 1048576);
+    var podsByRam = Math.ceil(tailBufferRamGb / POD_RAM_LIMIT_GB);
+    var podsByCpu = Math.ceil((rps * spans) / POD_MAX_SPANS_PER_SEC);
+    var tailCollectorPods = Math.max(2, podsByRam > podsByCpu ? podsByRam : podsByCpu);
+    var ramPressurePct = Math.min(100, round1((tailBufferRamGb / 32) * 100));
+
+    var headRiskLevel = headErrorCapturePct < 10 ? "bad" : (headErrorCapturePct < 30 ? "warn" : "ok");
+    var tailHealthLevel = tailBufferRamGb > 32 ? "bad" : ((tailTruncatedPct > 15 || tailBufferRamGb > 16) ? "warn" : "ok");
+
+    return {
+      totalErrorsPerMin: totalErrorsPerMin,
+      headErrorsKeptPerMin: headErrorsKeptPerMin,
+      headErrorsMissedPerMin: headErrorsMissedPerMin,
+      headErrorCapturePct: headErrorCapturePct,
+      tailTruncatedPct: tailTruncatedPct,
+      tailErrorCapturePct: tailErrorCapturePct,
+      tailErrorsKeptPerMin: tailErrorsKeptPerMin,
+      errorCaptureGainX: errorCaptureGainX,
+      tailEffectiveKeepPct: tailEffectiveKeepPct,
+      headStorageGbDay: headStorageGbDay,
+      tailStorageGbDay: tailStorageGbDay,
+      storageMultiplierX: storageMultiplierX,
+      headIngressMbps: headIngressMbps,
+      tailIngressMbps: tailIngressMbps,
+      tailBufferRamGb: tailBufferRamGb,
+      tailCollectorPods: tailCollectorPods,
+      ramPressurePct: ramPressurePct,
+      headRiskLevel: headRiskLevel,
+      tailHealthLevel: tailHealthLevel
+    };
+  }
+
+  // @probe fn       computeCriticalPath
+  // @probe baseline {"mode":"parallel-async","authMs":35,"invMs":65,"priceMs":120,"selectedId":"inventory"}
+  // @probe sweep    {"mode":["parallel-async","sequential"],"authMs":[10,140],"invMs":[20,220],"priceMs":[20,220],"selectedId":["inventory","pricing"]}
+  function computeCriticalPath(p) {
+    var rawMode = p && p.mode ? String(p.mode) : "parallel-async";
+    var mode = (rawMode === "parallel-sync" || rawMode === "sequential") ? rawMode : "parallel-async";
+    var authMs = Math.round(clampNum(p && p.authMs, 10, 140));
+    var invMs = Math.round(clampNum(p && p.invMs, 20, 220));
+    var priceMs = Math.round(clampNum(p && p.priceMs, 20, 220));
+    var selId = p && p.selectedId ? String(p.selectedId) : "inventory";
+
+    var base = buildTraceSchedule(mode, authMs, invMs, priceMs, DB_MS, NOTIFY_SYNC_MS, 1, 1);
+    var selSpan = base.spans[0];
+    var criticalIds = [];
+    var i;
+    for (i = 0; i < base.spans.length; i++) {
+      if (base.spans[i].onCritical) criticalIds.push(base.spans[i].id);
+      if (base.spans[i].id === selId) selSpan = base.spans[i];
+    }
+
+    var optAuth = selSpan.id === "auth" ? Math.round(authMs * 0.5) : authMs;
+    var optInv = selSpan.id === "inventory" ? Math.round(invMs * 0.5) : invMs;
+    var optPrice = selSpan.id === "pricing" ? Math.round(priceMs * 0.5) : priceMs;
+    var optDb = selSpan.id === "db_write" ? Math.round(DB_MS * 0.5) : DB_MS;
+    var optNotify = selSpan.id === "notify" ? Math.round(NOTIFY_SYNC_MS * 0.5) : NOTIFY_SYNC_MS;
+    var optGwScale = selSpan.id === "gateway" ? 0.5 : 1;
+    var optOrdScale = selSpan.id === "order" ? 0.5 : 1;
+
+    var hypo = buildTraceSchedule(mode, optAuth, optInv, optPrice, optDb, optNotify, optGwScale, optOrdScale);
+    var selectedOptSavingMs = Math.max(0, base.e2eMs - hypo.e2eMs);
+
+    return {
+      e2eMs: base.e2eMs,
+      timelineMaxMs: base.timelineMaxMs,
+      spans: base.spans,
+      criticalIds: criticalIds,
+      criticalCount: criticalIds.length,
+      syncSpanCount: mode === "parallel-async" ? (base.spans.length - 1) : base.spans.length,
+      selectedLabel: selSpan.label,
+      selectedStartMs: selSpan.start,
+      selectedEndMs: selSpan.end,
+      selectedDurationMs: selSpan.dur,
+      selectedSelfMs: selSpan.selfMs,
+      selectedSlackMs: selSpan.slackMs,
+      selectedOnCritical: selSpan.onCritical,
+      selectedIsAsyncLink: selSpan.isAsyncLink,
+      selectedOptSavingMs: selectedOptSavingMs,
+      asyncDecoupled: mode === "parallel-async"
+    };
+  }
+
+  /* (3) DOM 參照 */
+  var sampRoot = document.getElementById("demo-sampling");
+  var wfRoot = document.getElementById("demo-critpath");
+  if (!sampRoot || !wfRoot) return;
+
+  var dom = {
+    spansSeg: document.getElementById("dt-spans-seg"),
+    sampReset: document.getElementById("dt-samp-reset"),
+    inRps: document.getElementById("dt-in-rps"),
+    inErr: document.getElementById("dt-in-err"),
+    inSlow: document.getElementById("dt-in-slow"),
+    inRate: document.getElementById("dt-in-rate"),
+    inWait: document.getElementById("dt-in-wait"),
+    valRps: document.getElementById("dt-val-rps"),
+    valErr: document.getElementById("dt-val-err"),
+    valSlow: document.getElementById("dt-val-slow"),
+    valRate: document.getElementById("dt-val-rate"),
+    valWait: document.getElementById("dt-val-wait"),
+    headBadge: document.getElementById("dt-head-badge"),
+    headErrKept: document.getElementById("dt-head-err-kept"),
+    headErrMiss: document.getElementById("dt-head-err-miss"),
+    headStorage: document.getElementById("dt-head-storage"),
+    headNet: document.getElementById("dt-head-net"),
+    tailBadge: document.getElementById("dt-tail-badge"),
+    tailErrKept: document.getElementById("dt-tail-err-kept"),
+    tailTrunc: document.getElementById("dt-tail-trunc"),
+    tailStorage: document.getElementById("dt-tail-storage"),
+    tailRam: document.getElementById("dt-tail-ram"),
+    tailNet: document.getElementById("dt-tail-net"),
+    mHeadErrTxt: document.getElementById("dt-m-head-err-txt"),
+    mHeadErrFill: document.getElementById("dt-m-head-err-fill"),
+    mTailErrTxt: document.getElementById("dt-m-tail-err-txt"),
+    mTailErrFill: document.getElementById("dt-m-tail-err-fill"),
+    mRamTxt: document.getElementById("dt-m-ram-txt"),
+    mRamFill: document.getElementById("dt-m-ram-fill"),
+    sampStatus: document.getElementById("dt-samp-status"),
+
+    wfModeSeg: document.getElementById("dt-wf-mode-seg"),
+    wfReset: document.getElementById("dt-wf-reset"),
+    wfAuth: document.getElementById("dt-wf-auth"),
+    wfInv: document.getElementById("dt-wf-inv"),
+    wfPrice: document.getElementById("dt-wf-price"),
+    wfValAuth: document.getElementById("dt-wf-val-auth"),
+    wfValInv: document.getElementById("dt-wf-val-inv"),
+    wfValPrice: document.getElementById("dt-wf-val-price"),
+    wfSvg: document.getElementById("dt-wf-svg"),
+    wfE2e: document.getElementById("dt-wf-e2e"),
+    wfCritCount: document.getElementById("dt-wf-crit-count"),
+    wfSelSlack: document.getElementById("dt-wf-sel-slack"),
+    wfSelSave: document.getElementById("dt-wf-sel-save"),
+    wfStatus: document.getElementById("dt-wf-status")
+  };
+
+  var sampState = {
+    rps: SAMP_DEFAULTS.rps,
+    errorRatePct: SAMP_DEFAULTS.errorRatePct,
+    slowRatePct: SAMP_DEFAULTS.slowRatePct,
+    sampleRatePct: SAMP_DEFAULTS.sampleRatePct,
+    decisionWaitSec: SAMP_DEFAULTS.decisionWaitSec,
+    spansPerTrace: SAMP_DEFAULTS.spansPerTrace
+  };
+
+  var wfState = {
+    mode: WF_DEFAULTS.mode,
+    authMs: WF_DEFAULTS.authMs,
+    invMs: WF_DEFAULTS.invMs,
+    priceMs: WF_DEFAULTS.priceMs,
+    selectedId: WF_DEFAULTS.selectedId
+  };
+
+  /* (4) render */
+  function fmtNum(n) {
+    return Number(n).toLocaleString("en-US");
+  }
+
+  function fmtStorage(gb) {
+    if (gb >= 1024) return round2(gb / 1024) + " TB / day";
+    return gb + " GB / day";
+  }
+
+  function renderSampling(res) {
+    dom.valRps.textContent = fmtNum(sampState.rps) + " req/s";
+    dom.valErr.textContent = sampState.errorRatePct.toFixed(1) + "%";
+    dom.valSlow.textContent = sampState.slowRatePct.toFixed(1) + "%";
+    dom.valRate.textContent = sampState.sampleRatePct.toFixed(1) + "%";
+    dom.valWait.textContent = sampState.decisionWaitSec + " s";
+
+    var missedPct = round1(100 - res.headErrorCapturePct);
+    dom.headBadge.textContent = "漏掉 " + missedPct + "% 錯誤";
+    dom.headBadge.className = "dt-badge " + res.headRiskLevel;
+    dom.headErrKept.textContent = fmtNum(res.headErrorsKeptPerMin) + " / " + fmtNum(res.totalErrorsPerMin);
+    dom.headErrMiss.textContent = fmtNum(res.headErrorsMissedPerMin) + " 筆";
+    dom.headStorage.textContent = fmtStorage(res.headStorageGbDay);
+    dom.headNet.textContent = res.headIngressMbps + " Mbps";
+
+    dom.tailBadge.textContent = res.tailHealthLevel === "bad"
+      ? "RAM 超載風險"
+      : (res.tailHealthLevel === "warn" ? "留意視窗或緩衝" : "平衡可控");
+    dom.tailBadge.className = "dt-badge " + res.tailHealthLevel;
+    dom.tailErrKept.textContent = fmtNum(res.tailErrorsKeptPerMin) + " / " + fmtNum(res.totalErrorsPerMin);
+    dom.tailTrunc.textContent = res.tailTruncatedPct + "% 逾時截斷";
+    dom.tailTrunc.className = "dt-kv-v " + (res.tailTruncatedPct > 15 ? "bad" : (res.tailTruncatedPct > 5 ? "warn" : "ok"));
+    dom.tailStorage.textContent = fmtStorage(res.tailStorageGbDay) + " (" + res.storageMultiplierX + "x)";
+    dom.tailRam.textContent = res.tailBufferRamGb + " GB · " + res.tailCollectorPods + " Pods";
+    dom.tailRam.className = "dt-kv-v " + (res.tailBufferRamGb > 32 ? "bad" : (res.tailBufferRamGb > 16 ? "warn" : "accent"));
+    dom.tailNet.textContent = res.tailIngressMbps + " Mbps";
+
+    dom.mHeadErrTxt.textContent = res.headErrorCapturePct + "%";
+    dom.mHeadErrFill.style.width = Math.max(2, res.headErrorCapturePct) + "%";
+    dom.mHeadErrFill.className = "dt-meter-fill " + res.headRiskLevel;
+
+    dom.mTailErrTxt.textContent = res.tailErrorCapturePct + "%";
+    dom.mTailErrFill.style.width = Math.max(2, res.tailErrorCapturePct) + "%";
+    dom.mTailErrFill.className = "dt-meter-fill " + (res.tailTruncatedPct > 15 ? "warn" : "ok");
+
+    dom.mRamTxt.textContent = res.tailBufferRamGb + " GB（負荷 " + res.ramPressurePct + "%）";
+    dom.mRamFill.style.width = Math.max(2, res.ramPressurePct) + "%";
+    dom.mRamFill.className = "dt-meter-fill " + (res.tailBufferRamGb > 32 ? "bad" : (res.tailBufferRamGb > 16 ? "warn" : "accent"));
+
+    var summary = "<b>推導結論：</b>在目前參數下，Tail-based 每分鐘可比 Head-based 多捕獲 <b>" + res.errorCaptureGainX + "x</b> 的錯誤 Trace，" +
+      "實際保留率為 <b>" + res.tailEffectiveKeepPct + "%</b>（儲存量為 Head 的 <b>" + res.storageMultiplierX + "x</b>），" +
+      "但需承擔全量 <b>" + res.tailIngressMbps + " Mbps</b> 上傳與 <b>" + res.tailBufferRamGb + " GB</b> 記憶體緩衝（建議至少 <b>" + res.tailCollectorPods + "</b> 台 Tail Sampler）。";
+    if (res.tailTruncatedPct > 15) {
+      summary += " 目前決策視窗偏短，約 <b>" + res.tailTruncatedPct + "%</b> 長尾請求恐被過早驅逐而斷鏈。";
+    } else if (res.tailBufferRamGb > 32) {
+      summary += " 緩衝記憶體已破 32 GB，實務應在入口改採分層 Hybrid 過濾低價值端點。";
+    }
+    dom.sampStatus.innerHTML = summary;
+  }
+
+  function buildSvgEl(tag, attrs, text) {
+    var node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    var k;
+    for (k in attrs) {
+      if (Object.prototype.hasOwnProperty.call(attrs, k)) {
+        node.setAttribute(k, String(attrs[k]));
+      }
+    }
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function renderCritPath(res) {
+    dom.wfValAuth.textContent = wfState.authMs + " ms";
+    dom.wfValInv.textContent = wfState.invMs + " ms";
+    dom.wfValPrice.textContent = wfState.priceMs + " ms";
+
+    var svg = dom.wfSvg;
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    svg.appendChild(buildSvgEl("title", { id: "dt-wf-svg-title" }, "互動式分散式追蹤瀑布圖與關鍵路徑視覺化"));
+
+    var leftX = 178;
+    var rightX = 696;
+    var plotW = rightX - leftX;
+    var topY = 28;
+    var lineH = 34;
+    var maxMs = Math.max(100, res.timelineMaxMs);
+
+    var tickCount = 5;
+    var t;
+    for (t = 0; t <= tickCount; t++) {
+      var frac = t / tickCount;
+      var tx = leftX + frac * plotW;
+      var msVal = Math.round(maxMs * frac);
+      svg.appendChild(buildSvgEl("line", {
+        x1: tx.toFixed(1), y1: topY - 6, x2: tx.toFixed(1), y2: topY + res.spans.length * lineH + 2,
+        stroke: "#ecebe8", "stroke-width": "1"
+      }));
+      svg.appendChild(buildSvgEl("text", {
+        x: tx.toFixed(1), y: 16, "text-anchor": t === tickCount ? "end" : "middle",
+        "font-family": "var(--mono)", "font-size": "11", fill: "#9aa0a8"
+      }, msVal + "ms"));
+    }
+
+    var e2eX = leftX + (res.e2eMs / maxMs) * plotW;
+    svg.appendChild(buildSvgEl("line", {
+      x1: e2eX.toFixed(1), y1: topY - 6, x2: e2eX.toFixed(1), y2: topY + res.spans.length * lineH + 2,
+      stroke: "#3f6188", "stroke-width": "1.2", "stroke-dasharray": "4 3"
+    }));
+
+    var i;
+    for (i = 0; i < res.spans.length; i++) {
+      var sp = res.spans[i];
+      var y = topY + i * lineH;
+      var isSel = sp.id === wfState.selectedId;
+      var g = buildSvgEl("g", { "class": "dt-svg-span", "data-span-id": sp.id });
+
+      if (isSel) {
+        g.appendChild(buildSvgEl("rect", {
+          x: 4, y: y, width: 712, height: lineH - 4, rx: 5,
+          fill: "#eef2f7", stroke: "#cdd9e6", "stroke-width": "1"
+        }));
+      }
+
+      var indent = sp.depth * 10;
+      g.appendChild(buildSvgEl("text", {
+        x: 12 + indent, y: y + 19,
+        "font-family": "var(--mono)", "font-size": "11.5",
+        "font-weight": isSel || sp.onCritical ? "700" : "500",
+        fill: sp.isAsyncLink ? "#4d7d68" : (sp.onCritical ? "#262a2f" : "#6b7078")
+      }, (sp.depth > 0 ? "└ " : "") + sp.label));
+
+      var bx = leftX + (sp.start / maxMs) * plotW;
+      var bw = Math.max(6, (sp.dur / maxMs) * plotW);
+
+      if (sp.slackMs > 0) {
+        var sw = (sp.slackMs / maxMs) * plotW;
+        g.appendChild(buildSvgEl("rect", {
+          x: (bx + bw).toFixed(1), y: y + 7, width: sw.toFixed(1), height: 16, rx: 3,
+          fill: "#f6f0e7", stroke: "#a3743e", "stroke-width": "1", "stroke-dasharray": "3 2"
+        }));
+      }
+
+      var fillCol = sp.isAsyncLink ? "#eef4f1" : (sp.onCritical ? "#3f6188" : "#ffffff");
+      var strokeCol = sp.isAsyncLink ? "#4d7d68" : (sp.onCritical ? "#3f6188" : "#9aa0a8");
+      g.appendChild(buildSvgEl("rect", {
+        "class": "dt-span-rect",
+        x: bx.toFixed(1), y: y + 6, width: bw.toFixed(1), height: 18, rx: 4,
+        fill: fillCol, stroke: strokeCol, "stroke-width": isSel ? "2" : "1.2",
+        "stroke-dasharray": sp.isAsyncLink ? "4 2" : "none"
+      }));
+
+      var durTxt = sp.dur + "ms" + (sp.slackMs > 0 ? " (slack " + sp.slackMs + "ms)" : "");
+      var labelInside = bw > 54 && sp.onCritical && !sp.isAsyncLink;
+      g.appendChild(buildSvgEl("text", {
+        x: labelInside ? (bx + 6).toFixed(1) : Math.min(rightX - 4, bx + bw + (sp.slackMs > 0 ? (sp.slackMs / maxMs) * plotW : 0) + 6).toFixed(1),
+        y: y + 19,
+        "text-anchor": (!labelInside && bx + bw > rightX - 75) ? "end" : "start",
+        "font-family": "var(--mono)", "font-size": "11",
+        fill: labelInside ? "#ffffff" : (sp.isAsyncLink ? "#4d7d68" : "#6b7078")
+      }, durTxt));
+
+      svg.appendChild(g);
+    }
+
+    dom.wfE2e.textContent = res.e2eMs + " ms";
+    dom.wfCritCount.textContent = res.criticalCount + " / " + res.syncSpanCount + " 同步 Span";
+
+    if (res.selectedIsAsyncLink) {
+      dom.wfSelSlack.textContent = "已脫鉤 (Link)";
+      dom.wfSelSlack.className = "dt-wf-stat-v ok";
+    } else {
+      dom.wfSelSlack.textContent = res.selectedSlackMs + " ms";
+      dom.wfSelSlack.className = "dt-wf-stat-v " + (res.selectedSlackMs === 0 ? "accent" : "warn");
+    }
+
+    dom.wfSelSave.textContent = res.selectedOptSavingMs > 0 ? ("-" + res.selectedOptSavingMs + " ms") : "0 ms（無感）";
+    dom.wfSelSave.className = "dt-wf-stat-v " + (res.selectedOptSavingMs > 0 ? "ok" : "warn");
+
+    var note = "<b>選中 Span：</b><code>" + res.selectedLabel + "</code>（區間 " + res.selectedStartMs + "–" + res.selectedEndMs + " ms，" +
+      "Total " + res.selectedDurationMs + " ms / Self " + res.selectedSelfMs + " ms）。";
+    if (res.selectedIsAsyncLink) {
+      note += " 此 Span 透過 <b>Span Link</b> 在獨立非同步 Trace 執行，不阻塞前端回應，縮短它對使用者 E2E 延遲影響為 <b>0 ms</b>。";
+    } else if (!res.selectedOnCritical) {
+      note += " 它<b>不在關鍵路徑上</b>（有 <b>" + res.selectedSlackMs + " ms</b> 寬裕度被並行兄弟分支遮蔽）；就算把這個服務加速 50%，端到端延遲仍減少 <b>0 ms</b>！";
+    } else {
+      note += " 它<b>位於關鍵路徑上</b>（Slack = 0 ms）；將它加速 50% 可讓整體 E2E 延遲真實下降 <b>" + res.selectedOptSavingMs + " ms</b>。";
+      if (wfState.selectedId === "pricing" && wfState.mode !== "sequential" && res.selectedOptSavingMs < Math.round(res.selectedDurationMs * 0.5)) {
+        note += "（注意：降速後 Inventory 接手成為新的並行瓶頸，因此實省小於原本耗時的一半。）";
+      }
+      if (wfState.selectedId === "inventory" && wfState.mode !== "sequential" && res.selectedOptSavingMs < Math.round(res.selectedDurationMs * 0.5)) {
+        note += "（注意：降速後 Pricing 接手成為新的並行瓶頸，因此實省小於原本耗時的一半。）";
+      }
+    }
+    dom.wfStatus.innerHTML = note;
+  }
+
+  /* (5) 事件綁定與初始渲染 */
+  function updateSampling() {
+    renderSampling(computeSampling(sampState));
+  }
+
+  function updateCritPath() {
+    renderCritPath(computeCriticalPath(wfState));
+  }
+
+  function syncPressedButtons(container, attrName, activeVal) {
+    var btns = container.querySelectorAll("button");
+    var i;
+    for (i = 0; i < btns.length; i++) {
+      var match = btns[i].getAttribute(attrName) === String(activeVal);
+      btns[i].setAttribute("aria-pressed", match ? "true" : "false");
+    }
+  }
+
+  function targetElement(e) {
+    var t = e.target;
+    if (!t) return null;
+    return t.nodeType === 1 ? t : t.parentElement;
+  }
+
+  dom.spansSeg.addEventListener("click", function (e) {
+    var el = targetElement(e);
+    var btn = el ? el.closest("button[data-spans]") : null;
+    if (!btn) return;
+    sampState.spansPerTrace = Number(btn.getAttribute("data-spans")) || SAMP_DEFAULTS.spansPerTrace;
+    syncPressedButtons(dom.spansSeg, "data-spans", sampState.spansPerTrace);
+    updateSampling();
+  });
+
+  dom.inRps.addEventListener("input", function () {
+    sampState.rps = Number(dom.inRps.value);
+    updateSampling();
+  });
+  dom.inErr.addEventListener("input", function () {
+    sampState.errorRatePct = Number(dom.inErr.value);
+    updateSampling();
+  });
+  dom.inSlow.addEventListener("input", function () {
+    sampState.slowRatePct = Number(dom.inSlow.value);
+    updateSampling();
+  });
+  dom.inRate.addEventListener("input", function () {
+    sampState.sampleRatePct = Number(dom.inRate.value);
+    updateSampling();
+  });
+  dom.inWait.addEventListener("input", function () {
+    sampState.decisionWaitSec = Number(dom.inWait.value);
+    updateSampling();
+  });
+
+  dom.sampReset.addEventListener("click", function () {
+    sampState.rps = SAMP_DEFAULTS.rps;
+    sampState.errorRatePct = SAMP_DEFAULTS.errorRatePct;
+    sampState.slowRatePct = SAMP_DEFAULTS.slowRatePct;
+    sampState.sampleRatePct = SAMP_DEFAULTS.sampleRatePct;
+    sampState.decisionWaitSec = SAMP_DEFAULTS.decisionWaitSec;
+    sampState.spansPerTrace = SAMP_DEFAULTS.spansPerTrace;
+    dom.inRps.value = String(sampState.rps);
+    dom.inErr.value = String(sampState.errorRatePct);
+    dom.inSlow.value = String(sampState.slowRatePct);
+    dom.inRate.value = String(sampState.sampleRatePct);
+    dom.inWait.value = String(sampState.decisionWaitSec);
+    syncPressedButtons(dom.spansSeg, "data-spans", sampState.spansPerTrace);
+    updateSampling();
+  });
+
+  dom.wfModeSeg.addEventListener("click", function (e) {
+    var el = targetElement(e);
+    var btn = el ? el.closest("button[data-mode]") : null;
+    if (!btn) return;
+    wfState.mode = btn.getAttribute("data-mode") || WF_DEFAULTS.mode;
+    syncPressedButtons(dom.wfModeSeg, "data-mode", wfState.mode);
+    updateCritPath();
+  });
+
+  dom.wfAuth.addEventListener("input", function () {
+    wfState.authMs = Number(dom.wfAuth.value);
+    updateCritPath();
+  });
+  dom.wfInv.addEventListener("input", function () {
+    wfState.invMs = Number(dom.wfInv.value);
+    updateCritPath();
+  });
+  dom.wfPrice.addEventListener("input", function () {
+    wfState.priceMs = Number(dom.wfPrice.value);
+    updateCritPath();
+  });
+
+  dom.wfSvg.addEventListener("click", function (e) {
+    var el = targetElement(e);
+    var grp = el ? el.closest("[data-span-id]") : null;
+    if (!grp) return;
+    var spanId = grp.getAttribute("data-span-id");
+    if (!spanId) return;
+    wfState.selectedId = spanId;
+    updateCritPath();
+  });
+
+  dom.wfReset.addEventListener("click", function () {
+    wfState.mode = WF_DEFAULTS.mode;
+    wfState.authMs = WF_DEFAULTS.authMs;
+    wfState.invMs = WF_DEFAULTS.invMs;
+    wfState.priceMs = WF_DEFAULTS.priceMs;
+    wfState.selectedId = WF_DEFAULTS.selectedId;
+    dom.wfAuth.value = String(wfState.authMs);
+    dom.wfInv.value = String(wfState.invMs);
+    dom.wfPrice.value = String(wfState.priceMs);
+    syncPressedButtons(dom.wfModeSeg, "data-mode", wfState.mode);
+    updateCritPath();
+  });
+
+  updateSampling();
+  updateCritPath();
+})();
+</script>
