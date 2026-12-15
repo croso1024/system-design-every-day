@@ -1,0 +1,1134 @@
+<script>
+(function () {
+  "use strict";
+
+  /* (1) 常數與參數表 */
+    var GH_BASE32 = "0123456789bcdefghjkmnpqrstuvwxyz";
+  var GH_LON_MIN = 121.486;
+  var GH_LON_MAX = 121.532;
+  var GH_LAT_MIN = 24.988;
+  var GH_LAT_MAX = 25.022;
+  var GH_SEAM_LON = 121.5087890625;
+  var GH_SEAM_LAT = 25.0048828125;
+
+  var GH_DEFAULT_POIS = [
+    /* 交界熱區周圍（緊貼 precision-5 切線四象限） */
+    { lon: 121.5062, lat: 25.0036 }, { lon: 121.5074, lat: 25.0044 },
+    { lon: 121.5081, lat: 25.0029 }, { lon: 121.5055, lat: 25.0021 },
+    { lon: 121.5094, lat: 25.0039 }, { lon: 121.5103, lat: 25.0045 },
+    { lon: 121.5112, lat: 25.0025 }, { lon: 121.5098, lat: 25.0018 },
+    { lon: 121.5078, lat: 25.0056 }, { lon: 121.5065, lat: 25.0068 },
+    { lon: 121.5095, lat: 25.0058 }, { lon: 121.5108, lat: 25.0069 },
+    { lon: 121.5042, lat: 25.0054 }, { lon: 121.5124, lat: 25.0052 },
+    /* 西側商圈 */
+    { lon: 121.4915, lat: 25.0135 }, { lon: 121.4948, lat: 25.0112 },
+    { lon: 121.4972, lat: 25.0096 }, { lon: 121.4932, lat: 25.0068 },
+    { lon: 121.4986, lat: 25.0042 }, { lon: 121.4951, lat: 25.0014 },
+    { lon: 121.4918, lat: 24.9965 }, { lon: 121.4992, lat: 24.9952 },
+    { lon: 121.5026, lat: 24.9988 }, { lon: 121.5015, lat: 25.0148 },
+    /* 東側商圈 */
+    { lon: 121.5162, lat: 25.0142 }, { lon: 121.5195, lat: 25.0116 },
+    { lon: 121.5234, lat: 25.0158 }, { lon: 121.5268, lat: 25.0104 },
+    { lon: 121.5218, lat: 25.0064 }, { lon: 121.5174, lat: 25.0031 },
+    { lon: 121.5256, lat: 25.0022 }, { lon: 121.5284, lat: 24.9978 },
+    { lon: 121.5212, lat: 24.9946 }, { lon: 121.5148, lat: 24.9935 },
+    { lon: 121.5068, lat: 24.9924 }, { lon: 121.5125, lat: 25.0176 }
+  ];
+
+  function createRng(seed) {
+    var state = (seed >>> 0) || 1;
+    return function () {
+      state = ((state * 1664525) + 1013904223) >>> 0;
+      return state / 4294967296;
+    };
+  }
+
+  function clampNum(v, lo, hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+  }
+
+  function buildQuadPreset(dist) {
+    var rng = createRng(dist === "urban" ? 104729 : (dist === "corridor" ? 224737 : 350377));
+    var pts = [];
+    var i, x, y, a, r, t;
+    if (dist === "urban") {
+      for (i = 0; i < 30; i++) {
+        a = rng() * Math.PI * 2;
+        r = Math.pow(rng(), 0.72) * 16;
+        pts.push({ x: clampNum(34 + Math.cos(a) * r, 3, 97), y: clampNum(38 + Math.sin(a) * r, 3, 97) });
+      }
+      for (i = 0; i < 12; i++) {
+        a = rng() * Math.PI * 2;
+        r = Math.pow(rng(), 0.8) * 13;
+        pts.push({ x: clampNum(73 + Math.cos(a) * r, 3, 97), y: clampNum(69 + Math.sin(a) * r, 3, 97) });
+      }
+      for (i = 0; i < 6; i++) {
+        pts.push({ x: 8 + rng() * 84, y: 8 + rng() * 84 });
+      }
+    } else if (dist === "corridor") {
+      for (i = 0; i < 38; i++) {
+        t = rng();
+        x = 14 + t * 72 + (rng() - 0.5) * 14;
+        y = 82 - t * 64 + (rng() - 0.5) * 14;
+        pts.push({ x: clampNum(x, 3, 97), y: clampNum(y, 3, 97) });
+      }
+      for (i = 0; i < 10; i++) {
+        pts.push({ x: 6 + rng() * 88, y: 6 + rng() * 88 });
+      }
+    } else {
+      for (i = 0; i < 48; i++) {
+        pts.push({ x: 5 + rng() * 90, y: 5 + rng() * 90 });
+      }
+    }
+    return pts;
+  }
+
+  function haversineKm(lat1, lon1, lat2, lon2) {
+    var rad = Math.PI / 180;
+    var dLat = (lat2 - lat1) * rad;
+    var dLon = (lon2 - lon1) * rad;
+    var sinLat = Math.sin(dLat / 2);
+    var sinLon = Math.sin(dLon / 2);
+    var a = sinLat * sinLat + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * sinLon * sinLon;
+    return 2 * 6371.0088 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+  }
+
+  function ghBitConfig(prec) {
+    var total = prec * 5;
+    var lonBits = Math.ceil(total / 2);
+    var latBits = Math.floor(total / 2);
+    return {
+      total: total,
+      lonBits: lonBits,
+      latBits: latBits,
+      lonCount: Math.pow(2, lonBits),
+      latCount: Math.pow(2, latBits)
+    };
+  }
+
+  function ghGridIndex(lon, lat, cfg) {
+    var ix = Math.floor(((lon + 180) / 360) * cfg.lonCount);
+    var iy = Math.floor(((lat + 90) / 180) * cfg.latCount);
+    return {
+      ix: clampNum(ix, 0, cfg.lonCount - 1),
+      iy: clampNum(iy, 0, cfg.latCount - 1)
+    };
+  }
+
+  function ghEncodeGrid(ix, iy, cfg) {
+    var hash = "";
+    var val = 0;
+    var b, bit, shift;
+    for (b = 0; b < cfg.total; b++) {
+      if (b % 2 === 0) {
+        shift = cfg.lonBits - 1 - Math.floor(b / 2);
+        bit = Math.floor(ix / Math.pow(2, shift)) % 2;
+      } else {
+        shift = cfg.latBits - 1 - Math.floor(b / 2);
+        bit = Math.floor(iy / Math.pow(2, shift)) % 2;
+      }
+      val = val * 2 + bit;
+      if ((b + 1) % 5 === 0) {
+        hash += GH_BASE32.charAt(val);
+        val = 0;
+      }
+    }
+    return hash;
+  }
+
+  function ghCellBounds(ix, iy, cfg) {
+    return {
+      lonMin: -180 + (ix / cfg.lonCount) * 360,
+      lonMax: -180 + ((ix + 1) / cfg.lonCount) * 360,
+      latMin: -90 + (iy / cfg.latCount) * 180,
+      latMax: -90 + ((iy + 1) / cfg.latCount) * 180
+    };
+  }
+
+  /* (2) compute* 純函式 */
+    function buildQtRecursive(x0, y0, x1, y1, pts, depth, cap, maxD, leaves, stats) {
+    if (pts.length <= cap || depth >= maxD) {
+      leaves.push({
+        x0: x0,
+        y0: y0,
+        x1: x1,
+        y1: y1,
+        depth: depth,
+        points: pts
+      });
+      if (depth > stats.actualDepth) stats.actualDepth = depth;
+      if (pts.length === 0) stats.emptyLeafCount += 1;
+      if (pts.length > stats.maxLeafOccupancy) stats.maxLeafOccupancy = pts.length;
+      stats.depthHistogram[depth] = (stats.depthHistogram[depth] || 0) + 1;
+      return;
+    }
+    stats.internalCount += 1;
+    var mx = (x0 + x1) / 2;
+    var my = (y0 + y1) / 2;
+    var nw = [], ne = [], sw = [], se = [];
+    var i, pt;
+    for (i = 0; i < pts.length; i++) {
+      pt = pts[i];
+      if (pt.y < my) {
+        if (pt.x < mx) nw.push(pt); else ne.push(pt);
+      } else {
+        if (pt.x < mx) sw.push(pt); else se.push(pt);
+      }
+    }
+    buildQtRecursive(x0, y0, mx, my, nw, depth + 1, cap, maxD, leaves, stats);
+    buildQtRecursive(mx, y0, x1, my, ne, depth + 1, cap, maxD, leaves, stats);
+    buildQtRecursive(x0, my, mx, y1, sw, depth + 1, cap, maxD, leaves, stats);
+    buildQtRecursive(mx, my, x1, y1, se, depth + 1, cap, maxD, leaves, stats);
+  }
+
+  // @probe fn       computeGeohashQuery
+  // @probe baseline {"precision":6,"radiusKm":0.45,"scanMode":"neighbors9","qLon":121.5078,"qLat":25.0041}
+  // @probe sweep    {"precision":[5,7],"radiusKm":[0.2,1.05],"scanMode":["center","neighbors9"],"qLon":[121.495,121.522],"qLat":[24.994,25.015]}
+  function computeGeohashQuery(p) {
+    var prec = clampNum(Math.round(Number(p.precision) || 6), 5, 7);
+    var radiusKm = clampNum(Number(p.radiusKm) || 0.45, 0.1, 1.5);
+    var includeNeighbors = p.scanMode !== "center";
+    var qLon = clampNum(Number.isFinite(Number(p.qLon)) ? Number(p.qLon) : 121.5078, GH_LON_MIN, GH_LON_MAX);
+    var qLat = clampNum(Number.isFinite(Number(p.qLat)) ? Number(p.qLat) : 25.0041, GH_LAT_MIN, GH_LAT_MAX);
+    var pois = Array.isArray(p.pois) ? p.pois : GH_DEFAULT_POIS;
+
+    var cfg = ghBitConfig(prec);
+    var cIdx = ghGridIndex(qLon, qLat, cfg);
+    var centerHash = ghEncodeGrid(cIdx.ix, cIdx.iy, cfg);
+    var centerPrefix5 = centerHash.slice(0, Math.min(5, prec));
+
+    var scannedCells = [];
+    var scannedMap = {};
+    var dx, dy, nx, ny, h, b;
+    var offsets = includeNeighbors ? [-1, 0, 1] : [0];
+    for (dy = offsets.length - 1; dy >= 0; dy--) {
+      for (dx = 0; dx < offsets.length; dx++) {
+        nx = (cIdx.ix + offsets[dx] + cfg.lonCount) % cfg.lonCount;
+        ny = cIdx.iy + offsets[dy];
+        if (ny < 0 || ny >= cfg.latCount) continue;
+        h = ghEncodeGrid(nx, ny, cfg);
+        b = ghCellBounds(nx, ny, cfg);
+        scannedMap[h] = true;
+        scannedCells.push({
+          hash: h,
+          lonMin: b.lonMin,
+          lonMax: b.lonMax,
+          latMin: b.latMin,
+          latMax: b.latMax,
+          isCenter: offsets[dx] === 0 && offsets[dy] === 0,
+          diffPrefix: h.slice(0, Math.min(5, prec)) !== centerPrefix5
+        });
+      }
+    }
+
+    var cb = ghCellBounds(cIdx.ix, cIdx.iy, cfg);
+    var midLat = (cb.latMin + cb.latMax) / 2;
+    var cellWidthKm = Math.round(haversineKm(midLat, cb.lonMin, midLat, cb.lonMax) * 100) / 100;
+    var cellHeightKm = Math.round(haversineKm(cb.latMin, qLon, cb.latMax, qLon) * 100) / 100;
+    var minCellEdgeKm = Math.min(cellWidthKm, cellHeightKm);
+
+    var classified = [];
+    var trueHitCount = 0;
+    var candidateCount = 0;
+    var foundHitCount = 0;
+    var missedCount = 0;
+    var falsePositiveCount = 0;
+    var i, pt, pIdx, pHash, distKm, inCircle, inScan, status;
+
+    for (i = 0; i < pois.length; i++) {
+      pt = pois[i];
+      pIdx = ghGridIndex(pt.lon, pt.lat, cfg);
+      pHash = ghEncodeGrid(pIdx.ix, pIdx.iy, cfg);
+      distKm = haversineKm(qLat, qLon, pt.lat, pt.lon);
+      inCircle = distKm <= radiusKm;
+      inScan = Boolean(scannedMap[pHash]);
+      if (inCircle) trueHitCount += 1;
+      if (inScan) candidateCount += 1;
+      if (inCircle && inScan) {
+        foundHitCount += 1;
+        status = "hit";
+      } else if (inCircle && !inScan) {
+        missedCount += 1;
+        status = "miss";
+      } else if (!inCircle && inScan) {
+        falsePositiveCount += 1;
+        status = "fp";
+      } else {
+        status = "skip";
+      }
+      classified.push({
+        lon: pt.lon,
+        lat: pt.lat,
+        hash: pHash,
+        distKm: Math.round(distKm * 1000) / 1000,
+        status: status
+      });
+    }
+
+    var recallPct = trueHitCount > 0 ? Math.round((foundHitCount / trueHitCount) * 100) : 100;
+    var scanEfficiencyPct = candidateCount > 0 ? Math.round((foundHitCount / candidateCount) * 100) : 0;
+    var diffPrefixCount = 0;
+    for (i = 0; i < scannedCells.length; i++) {
+      if (scannedCells[i].diffPrefix) diffPrefixCount += 1;
+    }
+
+    var diagnosis = "optimal";
+    if (missedCount > 0 && !includeNeighbors) {
+      diagnosis = "boundary-miss";
+    } else if (missedCount > 0 || (includeNeighbors && radiusKm > minCellEdgeKm * 1.05)) {
+      diagnosis = "cell-too-small";
+    } else if (minCellEdgeKm > radiusKm * 3.2 && falsePositiveCount > foundHitCount * 2) {
+      diagnosis = "cell-too-coarse";
+    }
+
+    return {
+      centerHash: centerHash,
+      scannedCount: scannedCells.length,
+      diffPrefixCount: diffPrefixCount,
+      cellWidthKm: cellWidthKm,
+      cellHeightKm: cellHeightKm,
+      trueHitCount: trueHitCount,
+      candidateCount: candidateCount,
+      foundHitCount: foundHitCount,
+      missedCount: missedCount,
+      falsePositiveCount: falsePositiveCount,
+      recallPct: recallPct,
+      scanEfficiencyPct: scanEfficiencyPct,
+      diagnosis: diagnosis,
+      scannedCells: scannedCells,
+      points: classified
+    };
+  }
+
+  // @probe fn       computeQuadtree
+  // @probe baseline {"dist":"urban","bucketCap":3,"maxDepth":5,"queryHalf":14,"qx":36,"qy":40}
+  // @probe sweep    {"dist":["urban","corridor","uniform"],"bucketCap":[1,8],"maxDepth":[2,6],"queryHalf":[6,26],"qx":[20,74],"qy":[22,72]}
+  function computeQuadtree(p) {
+    var dist = p.dist === "corridor" ? "corridor" : (p.dist === "uniform" ? "uniform" : "urban");
+    var cap = clampNum(Math.round(Number(p.bucketCap) || 3), 1, 8);
+    var maxD = clampNum(Math.round(Number(p.maxDepth) || 5), 2, 6);
+    var qHalf = clampNum(Number(p.queryHalf) || 14, 4, 36);
+    var qx = clampNum(Number.isFinite(Number(p.qx)) ? Number(p.qx) : 36, 0, 100);
+    var qy = clampNum(Number.isFinite(Number(p.qy)) ? Number(p.qy) : 40, 0, 100);
+    var pts = Array.isArray(p.points) ? p.points : buildQuadPreset(dist);
+
+    var leaves = [];
+    var stats = {
+      internalCount: 0,
+      actualDepth: 0,
+      emptyLeafCount: 0,
+      maxLeafOccupancy: 0,
+      depthHistogram: []
+    };
+    var d;
+    for (d = 0; d <= maxD; d++) stats.depthHistogram[d] = 0;
+
+    buildQtRecursive(0, 0, 100, 100, pts, 0, cap, maxD, leaves, stats);
+
+    var qx0 = clampNum(qx - qHalf, 0, 100);
+    var qy0 = clampNum(qy - qHalf, 0, 100);
+    var qx1 = clampNum(qx + qHalf, 0, 100);
+    var qy1 = clampNum(qy + qHalf, 0, 100);
+
+    var visitedLeaves = 0;
+    var candidatePoints = 0;
+    var hitPoints = 0;
+    var leafOut = [];
+    var ptOut = [];
+    var i, j, lf, inter, pt, inBox;
+
+    for (i = 0; i < leaves.length; i++) {
+      lf = leaves[i];
+      inter = !(lf.x1 < qx0 || lf.x0 > qx1 || lf.y1 < qy0 || lf.y0 > qy1);
+      if (inter) {
+        visitedLeaves += 1;
+        candidatePoints += lf.points.length;
+      }
+      leafOut.push({
+        x0: lf.x0,
+        y0: lf.y0,
+        x1: lf.x1,
+        y1: lf.y1,
+        depth: lf.depth,
+        count: lf.points.length,
+        visited: inter
+      });
+      for (j = 0; j < lf.points.length; j++) {
+        pt = lf.points[j];
+        inBox = pt.x >= qx0 && pt.x <= qx1 && pt.y >= qy0 && pt.y <= qy1;
+        if (inBox) hitPoints += 1;
+        ptOut.push({
+          x: pt.x,
+          y: pt.y,
+          status: inBox ? "hit" : (inter ? "cand" : "skip")
+        });
+      }
+    }
+
+    var gridDiv = Math.pow(2, stats.actualDepth);
+    var uniformGridCells = gridDiv * gridDiv;
+    var ixMin = clampNum(Math.floor((qx0 / 100) * gridDiv), 0, gridDiv - 1);
+    var ixMax = clampNum(Math.floor((Math.min(99.999, qx1) / 100) * gridDiv), 0, gridDiv - 1);
+    var iyMin = clampNum(Math.floor((qy0 / 100) * gridDiv), 0, gridDiv - 1);
+    var iyMax = clampNum(Math.floor((Math.min(99.999, qy1) / 100) * gridDiv), 0, gridDiv - 1);
+    var uniformVisitedCells = (ixMax - ixMin + 1) * (iyMax - iyMin + 1);
+    var memorySavingPct = uniformGridCells > 0 ? Math.round((1 - leaves.length / uniformGridCells) * 100) : 0;
+
+    return {
+      totalPoints: pts.length,
+      leafCount: leaves.length,
+      internalCount: stats.internalCount,
+      actualDepth: stats.actualDepth,
+      emptyLeafCount: stats.emptyLeafCount,
+      maxLeafOccupancy: stats.maxLeafOccupancy,
+      visitedLeaves: visitedLeaves,
+      candidatePoints: candidatePoints,
+      hitPoints: hitPoints,
+      uniformGridCells: uniformGridCells,
+      uniformVisitedCells: uniformVisitedCells,
+      memorySavingPct: memorySavingPct,
+      queryBox: { x0: qx0, y0: qy0, x1: qx1, y1: qy1 },
+      depthHistogram: stats.depthHistogram,
+      leaves: leafOut,
+      points: ptOut
+    };
+  }
+
+  /* (3) DOM 參照 */
+    function el(id) {
+    return document.getElementById(id);
+  }
+
+  var SVG_NS = "http://www.w3.org/2000/svg";
+  var GH_W = 640;
+  var GH_H = 400;
+  var QT_MAP_X0 = 12;
+  var QT_MAP_Y0 = 10;
+  var QT_MAP_SIZE = 340;
+
+  var dom = {
+    ghModeSeg: el("gh-mode-seg"),
+    ghScanSeg: el("gh-scan-seg"),
+    ghBtnEdge: el("gh-btn-edge"),
+    ghBtnReset: el("gh-btn-reset"),
+    ghPrec: el("gh-prec"),
+    ghPrecVal: el("gh-prec-val"),
+    ghRadius: el("gh-radius"),
+    ghRadiusVal: el("gh-radius-val"),
+    ghMapFrame: el("gh-map-frame"),
+    ghSvg: el("gh-svg"),
+    ghLayerGrid: el("gh-layer-grid"),
+    ghLayerCells: el("gh-layer-cells"),
+    ghLayerCircle: el("gh-layer-circle"),
+    ghLayerPois: el("gh-layer-pois"),
+    ghKpiHitsCard: el("gh-kpi-hits-card"),
+    ghKpiHits: el("gh-kpi-hits"),
+    ghKpiRecall: el("gh-kpi-recall"),
+    ghKpiMissCard: el("gh-kpi-miss-card"),
+    ghKpiMiss: el("gh-kpi-miss"),
+    ghKpiMissSub: el("gh-kpi-miss-sub"),
+    ghKpiCandCard: el("gh-kpi-cand-card"),
+    ghKpiCand: el("gh-kpi-cand"),
+    ghKpiEff: el("gh-kpi-eff"),
+    ghKpiCellCard: el("gh-kpi-cell-card"),
+    ghKpiCell: el("gh-kpi-cell"),
+    ghKpiCenter: el("gh-kpi-center"),
+    ghHashList: el("gh-hash-list"),
+    ghStatus: el("gh-status"),
+
+    qtDistSeg: el("qt-dist-seg"),
+    qtModeSeg: el("qt-mode-seg"),
+    qtBtnAdd10: el("qt-btn-add10"),
+    qtBtnReset: el("qt-btn-reset"),
+    qtCap: el("qt-cap"),
+    qtCapVal: el("qt-cap-val"),
+    qtDepth: el("qt-depth"),
+    qtDepthVal: el("qt-depth-val"),
+    qtQhalf: el("qt-qhalf"),
+    qtQhalfVal: el("qt-qhalf-val"),
+    qtMapFrame: el("qt-map-frame"),
+    qtSvg: el("qt-svg"),
+    qtLayerCells: el("qt-layer-cells"),
+    qtLayerQuery: el("qt-layer-query"),
+    qtLayerPoints: el("qt-layer-points"),
+    qtLayerStats: el("qt-layer-stats"),
+    qtKpiLeaves: el("qt-kpi-leaves"),
+    qtKpiDepth: el("qt-kpi-depth"),
+    qtKpiSaveCard: el("qt-kpi-save-card"),
+    qtKpiSave: el("qt-kpi-save"),
+    qtKpiUniform: el("qt-kpi-uniform"),
+    qtKpiVisit: el("qt-kpi-visit"),
+    qtKpiUvisit: el("qt-kpi-uvisit"),
+    qtKpiHits: el("qt-kpi-hits"),
+    qtKpiCand: el("qt-kpi-cand"),
+    qtStatus: el("qt-status")
+  };
+
+  function clonePois(list) {
+    return list.map(function (pt) {
+      return { lon: pt.lon, lat: pt.lat };
+    });
+  }
+
+  var ghState = {
+    mode: "drag",
+    scanMode: "neighbors9",
+    precision: 6,
+    radiusKm: 0.45,
+    qLon: 121.5078,
+    qLat: 25.0041,
+    pois: clonePois(GH_DEFAULT_POIS)
+  };
+
+  var qtState = {
+    dist: "urban",
+    mode: "edit",
+    bucketCap: 3,
+    maxDepth: 5,
+    queryHalf: 14,
+    qx: 36,
+    qy: 40,
+    batchCounter: 1,
+    points: buildQuadPreset("urban")
+  };
+
+  /* (4) render(state) */
+    function svgEl(tag, attrs, text) {
+    var node = document.createElementNS(SVG_NS, tag);
+    var k;
+    if (attrs) {
+      for (k in attrs) {
+        if (Object.prototype.hasOwnProperty.call(attrs, k)) {
+          node.setAttribute(k, String(attrs[k]));
+        }
+      }
+    }
+    if (text !== undefined && text !== null) {
+      node.textContent = String(text);
+    }
+    return node;
+  }
+
+  function clearNode(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function syncSegGroup(container, attrName, activeVal) {
+    var btns = container.querySelectorAll("button[" + attrName + "]");
+    var i;
+    for (i = 0; i < btns.length; i++) {
+      btns[i].setAttribute("aria-pressed", btns[i].getAttribute(attrName) === activeVal ? "true" : "false");
+    }
+  }
+
+  function ghLonToX(lon) {
+    return ((lon - GH_LON_MIN) / (GH_LON_MAX - GH_LON_MIN)) * GH_W;
+  }
+
+  function ghLatToY(lat) {
+    return (1 - (lat - GH_LAT_MIN) / (GH_LAT_MAX - GH_LAT_MIN)) * GH_H;
+  }
+
+  function renderGeohash() {
+    var res = computeGeohashQuery(ghState);
+    var cfg = ghBitConfig(ghState.precision);
+
+    dom.ghPrec.value = String(ghState.precision);
+    dom.ghPrecVal.textContent = ghState.precision + " 字元";
+    dom.ghRadius.value = ghState.radiusKm.toFixed(2);
+    dom.ghRadiusVal.textContent = ghState.radiusKm.toFixed(2) + " km";
+
+    syncSegGroup(dom.ghModeSeg, "data-gh-mode", ghState.mode);
+    syncSegGroup(dom.ghScanSeg, "data-gh-scan", ghState.scanMode);
+    dom.ghMapFrame.className = "geo-map-frame " + (ghState.mode === "drag" ? "mode-drag" : "mode-edit");
+
+    /* 1. 畫背景格網與 precision-5 主邊界線 */
+    clearNode(dom.ghLayerGrid);
+    var minIdx = ghGridIndex(GH_LON_MIN, GH_LAT_MIN, cfg);
+    var maxIdx = ghGridIndex(GH_LON_MAX, GH_LAT_MAX, cfg);
+    var stride = ghState.precision === 7 ? 2 : 1;
+    var ix, iy, lonVal, latVal, px, py;
+
+    for (ix = minIdx.ix; ix <= maxIdx.ix + 1; ix += stride) {
+      lonVal = -180 + (ix / cfg.lonCount) * 360;
+      px = ghLonToX(lonVal);
+      if (px >= -2 && px <= GH_W + 2) {
+        dom.ghLayerGrid.appendChild(svgEl("line", {
+          x1: px.toFixed(1), y1: 0, x2: px.toFixed(1), y2: GH_H,
+          stroke: "#ecebe8", "stroke-width": 1
+        }));
+      }
+    }
+    for (iy = minIdx.iy; iy <= maxIdx.iy + 1; iy += stride) {
+      latVal = -90 + (iy / cfg.latCount) * 180;
+      py = ghLatToY(latVal);
+      if (py >= -2 && py <= GH_H + 2) {
+        dom.ghLayerGrid.appendChild(svgEl("line", {
+          x1: 0, y1: py.toFixed(1), x2: GH_W, y2: py.toFixed(1),
+          stroke: "#ecebe8", "stroke-width": 1
+        }));
+      }
+    }
+
+    /* precision-5 切線提示（第 5 碼翻轉處） */
+    var seamX = ghLonToX(GH_SEAM_LON);
+    var seamY = ghLatToY(GH_SEAM_LAT);
+    dom.ghLayerGrid.appendChild(svgEl("line", {
+      x1: seamX.toFixed(1), y1: 0, x2: seamX.toFixed(1), y2: GH_H,
+      stroke: "#a3743e", "stroke-width": 1.2, "stroke-dasharray": "5 4", "stroke-opacity": 0.65
+    }));
+    dom.ghLayerGrid.appendChild(svgEl("line", {
+      x1: 0, y1: seamY.toFixed(1), x2: GH_W, y2: seamY.toFixed(1),
+      stroke: "#a3743e", "stroke-width": 1.2, "stroke-dasharray": "5 4", "stroke-opacity": 0.65
+    }));
+    dom.ghLayerGrid.appendChild(svgEl("text", {
+      x: (seamX + 6).toFixed(1), y: 15,
+      "font-family": "var(--mono)", "font-size": 11, fill: "#a3743e"
+    }, "5 碼前綴切線"));
+
+    /* 2. 畫被掃描的 Geohash 格子 */
+    clearNode(dom.ghLayerCells);
+    var i, c, rx0, ry0, rw, rh;
+    for (i = 0; i < res.scannedCells.length; i++) {
+      c = res.scannedCells[i];
+      rx0 = ghLonToX(c.lonMin);
+      ry0 = ghLatToY(c.latMax);
+      rw = ghLonToX(c.lonMax) - rx0;
+      rh = ghLatToY(c.latMin) - ry0;
+      dom.ghLayerCells.appendChild(svgEl("rect", {
+        x: rx0.toFixed(1),
+        y: ry0.toFixed(1),
+        width: Math.max(1, rw).toFixed(1),
+        height: Math.max(1, rh).toFixed(1),
+        fill: c.isCenter ? "#eef2f7" : (c.diffPrefix ? "#f6f0e7" : "#eef2f7"),
+        "fill-opacity": c.isCenter ? 0.85 : 0.5,
+        stroke: c.isCenter ? "#3f6188" : (c.diffPrefix ? "#a3743e" : "#cdd9e6"),
+        "stroke-width": c.isCenter ? 2 : 1.2
+      }));
+      if (rw >= 62 && rh >= 22) {
+        dom.ghLayerCells.appendChild(svgEl("text", {
+          x: (rx0 + rw / 2).toFixed(1),
+          y: (ry0 + 15).toFixed(1),
+          "text-anchor": "middle",
+          "font-family": "var(--mono)",
+          "font-size": 11,
+          "font-weight": c.isCenter ? 700 : 500,
+          fill: c.isCenter ? "#3f6188" : (c.diffPrefix ? "#a3743e" : "#6b7078")
+        }, c.hash));
+      }
+    }
+
+    /* 3. 畫查詢圓與可拖曳中心點 */
+    clearNode(dom.ghLayerCircle);
+    var cx = ghLonToX(ghState.qLon);
+    var cy = ghLatToY(ghState.qLat);
+    var kmPerDegLat = 111.32;
+    var kmPerDegLon = 111.32 * Math.cos(ghState.qLat * Math.PI / 180);
+    var radX = (ghState.radiusKm / kmPerDegLon) / (GH_LON_MAX - GH_LON_MIN) * GH_W;
+    var radY = (ghState.radiusKm / kmPerDegLat) / (GH_LAT_MAX - GH_LAT_MIN) * GH_H;
+
+    dom.ghLayerCircle.appendChild(svgEl("ellipse", {
+      cx: cx.toFixed(1), cy: cy.toFixed(1),
+      rx: radX.toFixed(1), ry: radY.toFixed(1),
+      fill: "#3f6188", "fill-opacity": 0.08,
+      stroke: "#3f6188", "stroke-width": 2, "stroke-dasharray": "6 3"
+    }));
+    dom.ghLayerCircle.appendChild(svgEl("circle", {
+      cx: cx.toFixed(1), cy: cy.toFixed(1), r: 6,
+      fill: "#3f6188", stroke: "#ffffff", "stroke-width": 2
+    }));
+
+    /* 4. 畫所有 POI 及其分類狀態 */
+    clearNode(dom.ghLayerPois);
+    var pt, fillCol, strokeCol, rad;
+    for (i = 0; i < res.points.length; i++) {
+      pt = res.points[i];
+      px = ghLonToX(pt.lon);
+      py = ghLatToY(pt.lat);
+      if (pt.status === "hit") {
+        fillCol = "#4d7d68"; strokeCol = "#ffffff"; rad = 5;
+      } else if (pt.status === "miss") {
+        fillCol = "#a8554f"; strokeCol = "#f6ecea"; rad = 6;
+      } else if (pt.status === "fp") {
+        fillCol = "#a3743e"; strokeCol = "#ffffff"; rad = 4.5;
+      } else {
+        fillCol = "#9aa0a8"; strokeCol = "#ffffff"; rad = 3.5;
+      }
+      if (pt.status === "miss") {
+        dom.ghLayerPois.appendChild(svgEl("circle", {
+          cx: px.toFixed(1), cy: py.toFixed(1), r: 10,
+          fill: "none", stroke: "#a8554f", "stroke-width": 1.6, "stroke-dasharray": "2 2"
+        }));
+      }
+      dom.ghLayerPois.appendChild(svgEl("circle", {
+        cx: px.toFixed(1), cy: py.toFixed(1), r: rad,
+        fill: fillCol, stroke: strokeCol, "stroke-width": 1.5
+      }));
+    }
+
+    /* 5. 更新 KPI 與掃描前綴清單 */
+    dom.ghKpiHits.textContent = res.foundHitCount + " / " + res.trueHitCount;
+    dom.ghKpiRecall.textContent = "召回率 " + res.recallPct + "%";
+    dom.ghKpiHitsCard.className = "geo-kpi-card " + (res.missedCount > 0 ? "is-warn" : "is-ok");
+
+    dom.ghKpiMiss.textContent = String(res.missedCount);
+    if (res.missedCount > 0) {
+      dom.ghKpiMissCard.className = "geo-kpi-card is-bad";
+      dom.ghKpiMissSub.textContent = ghState.scanMode === "center" ? "跨前綴邊界漏網" : "格子小於查詢半徑";
+    } else {
+      dom.ghKpiMissCard.className = "geo-kpi-card is-ok";
+      dom.ghKpiMissSub.textContent = "涵蓋完整無漏網";
+    }
+
+    dom.ghKpiCand.textContent = res.candidateCount + " / " + res.falsePositiveCount;
+    dom.ghKpiEff.textContent = "粗篩命中率 " + res.scanEfficiencyPct + "%";
+    dom.ghKpiCandCard.className = "geo-kpi-card " + (res.diagnosis === "cell-too-coarse" ? "is-warn" : "");
+
+    dom.ghKpiCell.textContent = res.cellWidthKm.toFixed(2) + "×" + res.cellHeightKm.toFixed(2) + " km";
+    dom.ghKpiCenter.textContent = "中心：" + res.centerHash + "（共 " + res.scannedCount + " 格）";
+
+    clearNode(dom.ghHashList);
+    var lbl = document.createElement("span");
+    lbl.className = "geo-hash-label";
+    lbl.textContent = "掃描前綴（" + res.scannedCount + " 格）：";
+    dom.ghHashList.appendChild(lbl);
+    for (i = 0; i < res.scannedCells.length; i++) {
+      c = res.scannedCells[i];
+      var pill = document.createElement("span");
+      pill.className = "geo-hash-code" + (c.isCenter ? " is-center" : (c.diffPrefix ? " is-diff" : ""));
+      pill.textContent = c.hash;
+      dom.ghHashList.appendChild(pill);
+    }
+
+    /* 6. 狀態判讀（皆由計算結果組成） */
+    if (res.diagnosis === "boundary-miss") {
+      dom.ghStatus.textContent = "僅查中心格 " + res.centerHash + " 時，有 " + res.missedCount + " 個範圍內 POI 落在相鄰格子而漏網（召回率 " + res.recallPct + "%）；切換至「中心 + 8 鄰格」即可補回。";
+    } else if (res.diagnosis === "cell-too-small") {
+      dom.ghStatus.textContent = "精度 " + ghState.precision + " 的單格僅 " + res.cellWidthKm.toFixed(2) + "×" + res.cellHeightKm.toFixed(2) + " km，小於半徑 " + ghState.radiusKm.toFixed(2) + " km；即使掃滿 9 格仍漏掉 " + res.missedCount + " 個點，應降低精度擴大單格。";
+    } else if (res.diagnosis === "cell-too-coarse") {
+      dom.ghStatus.textContent = "精度 " + ghState.precision + " 過粗（單格 " + res.cellWidthKm.toFixed(2) + " km），為了找 " + res.trueHitCount + " 個點卻掃進 " + res.candidateCount + " 個候選（假陽性 " + res.falsePositiveCount + " 個，粗篩命中率僅 " + res.scanEfficiencyPct + "%），可提高精度減少二次過濾。";
+    } else {
+      dom.ghStatus.textContent = "中心格 " + res.centerHash + " 搭配 " + res.scannedCount + " 格掃描（含 " + res.diffPrefixCount + " 個跨 5 碼切線的鄰格），零漏網命中 " + res.foundHitCount + " 個點，粗篩命中率 " + res.scanEfficiencyPct + "%。";
+    }
+  }
+
+  function qtToSvgX(x) {
+    return QT_MAP_X0 + (x / 100) * QT_MAP_SIZE;
+  }
+
+  function qtToSvgY(y) {
+    return QT_MAP_Y0 + (y / 100) * QT_MAP_SIZE;
+  }
+
+  function renderQuadtree() {
+    var res = computeQuadtree(qtState);
+
+    dom.qtCap.value = String(qtState.bucketCap);
+    dom.qtCapVal.textContent = qtState.bucketCap + " 點";
+    dom.qtDepth.value = String(qtState.maxDepth);
+    dom.qtDepthVal.textContent = qtState.maxDepth + " 層";
+    dom.qtQhalf.value = String(qtState.queryHalf);
+    dom.qtQhalfVal.textContent = qtState.queryHalf + " 單位";
+
+    syncSegGroup(dom.qtDistSeg, "data-qt-dist", qtState.dist);
+    syncSegGroup(dom.qtModeSeg, "data-qt-mode", qtState.mode);
+    dom.qtMapFrame.className = "geo-map-frame " + (qtState.mode === "drag" ? "mode-drag" : "mode-edit");
+
+    /* 1. 畫 Quadtree 葉節點 */
+    clearNode(dom.qtLayerCells);
+    var i, lf, x0, y0, w, h;
+    for (i = 0; i < res.leaves.length; i++) {
+      lf = res.leaves[i];
+      x0 = qtToSvgX(lf.x0);
+      y0 = qtToSvgY(lf.y0);
+      w = qtToSvgX(lf.x1) - x0;
+      h = qtToSvgY(lf.y1) - y0;
+      dom.qtLayerCells.appendChild(svgEl("rect", {
+        x: x0.toFixed(1),
+        y: y0.toFixed(1),
+        width: w.toFixed(1),
+        height: h.toFixed(1),
+        fill: lf.visited ? "#eef2f7" : "#ffffff",
+        stroke: lf.visited ? "#3f6188" : "#dedcd8",
+        "stroke-width": lf.visited ? 1.2 : 0.9
+      }));
+    }
+
+    /* 2. 畫查詢框 */
+    clearNode(dom.qtLayerQuery);
+    var qx0 = qtToSvgX(res.queryBox.x0);
+    var qy0 = qtToSvgY(res.queryBox.y0);
+    var qw = qtToSvgX(res.queryBox.x1) - qx0;
+    var qh = qtToSvgY(res.queryBox.y1) - qy0;
+    dom.qtLayerQuery.appendChild(svgEl("rect", {
+      x: qx0.toFixed(1), y: qy0.toFixed(1),
+      width: qw.toFixed(1), height: qh.toFixed(1),
+      fill: "#3f6188", "fill-opacity": 0.08,
+      stroke: "#3f6188", "stroke-width": 2, "stroke-dasharray": "5 3"
+    }));
+    dom.qtLayerQuery.appendChild(svgEl("circle", {
+      cx: qtToSvgX(qtState.qx).toFixed(1),
+      cy: qtToSvgY(qtState.qy).toFixed(1),
+      r: 4.5, fill: "#3f6188", stroke: "#ffffff", "stroke-width": 1.6
+    }));
+
+    /* 3. 畫所有點 */
+    clearNode(dom.qtLayerPoints);
+    var pt, col, r;
+    for (i = 0; i < res.points.length; i++) {
+      pt = res.points[i];
+      if (pt.status === "hit") {
+        col = "#4d7d68"; r = 4.2;
+      } else if (pt.status === "cand") {
+        col = "#a3743e"; r = 3.8;
+      } else {
+        col = "#9aa0a8"; r = 3.2;
+      }
+      dom.qtLayerPoints.appendChild(svgEl("circle", {
+        cx: qtToSvgX(pt.x).toFixed(1),
+        cy: qtToSvgY(pt.y).toFixed(1),
+        r: r, fill: col, stroke: "#ffffff", "stroke-width": 1.2
+      }));
+    }
+
+    /* 4. 右側深度分佈直方圖與均一格網對比 */
+    clearNode(dom.qtLayerStats);
+    var panelX = 370;
+    var panelW = 256;
+    dom.qtLayerStats.appendChild(svgEl("rect", {
+      x: panelX, y: 10, width: panelW, height: 340,
+      fill: "#ffffff", stroke: "#ecebe8", rx: 6
+    }));
+    dom.qtLayerStats.appendChild(svgEl("text", {
+      x: panelX + 14, y: 32,
+      "font-family": "var(--sans)", "font-size": 12, "font-weight": 700, fill: "#262a2f"
+    }, "各深度葉節點分佈"));
+    dom.qtLayerStats.appendChild(svgEl("text", {
+      x: panelX + 14, y: 48,
+      "font-family": "var(--mono)", "font-size": 11, fill: "#6b7078"
+    }, "稀疏區停在淺層，密集區才深切"));
+
+    var maxCount = 1;
+    var d;
+    for (d = 0; d < res.depthHistogram.length; d++) {
+      if (res.depthHistogram[d] > maxCount) maxCount = res.depthHistogram[d];
+    }
+    var barMaxW = 148;
+    for (d = 0; d <= qtState.maxDepth; d++) {
+      var cnt = res.depthHistogram[d] || 0;
+      var by = 66 + d * 24;
+      var bw = Math.round((cnt / maxCount) * barMaxW);
+      dom.qtLayerStats.appendChild(svgEl("text", {
+        x: panelX + 14, y: by + 13,
+        "font-family": "var(--mono)", "font-size": 11, fill: "#6b7078"
+      }, "D" + d));
+      dom.qtLayerStats.appendChild(svgEl("rect", {
+        x: panelX + 42, y: by + 2, width: barMaxW, height: 14,
+        fill: "#fafaf9", stroke: "#ecebe8", rx: 3
+      }));
+      if (bw > 0) {
+        dom.qtLayerStats.appendChild(svgEl("rect", {
+          x: panelX + 42, y: by + 2, width: Math.max(4, bw), height: 14,
+          fill: d === res.actualDepth ? "#3f6188" : "#cdd9e6", rx: 3
+        }));
+      }
+      dom.qtLayerStats.appendChild(svgEl("text", {
+        x: panelX + 198, y: by + 13,
+        "font-family": "var(--mono)", "font-size": 11, fill: "#262a2f"
+      }, cnt + " 葉"));
+    }
+
+    /* 下半部：總格數對比（Quadtree vs 同深度均一格網） */
+    var cmpY = 248;
+    dom.qtLayerStats.appendChild(svgEl("line", {
+      x1: panelX + 14, y1: cmpY - 12, x2: panelX + panelW - 14, y2: cmpY - 12,
+      stroke: "#ecebe8"
+    }));
+    dom.qtLayerStats.appendChild(svgEl("text", {
+      x: panelX + 14, y: cmpY + 6,
+      "font-family": "var(--sans)", "font-size": 12, "font-weight": 700, fill: "#262a2f"
+    }, "空間總格數對比（同深度 D" + res.actualDepth + "）"));
+
+    var ratioQt = res.uniformGridCells > 0 ? Math.min(1, res.leafCount / res.uniformGridCells) : 1;
+    var cmpMaxW = 224;
+
+    dom.qtLayerStats.appendChild(svgEl("text", {
+      x: panelX + 14, y: cmpY + 26,
+      "font-family": "var(--mono)", "font-size": 11, fill: "#6b7078"
+    }, "均一格網 (4^" + res.actualDepth + ")：" + res.uniformGridCells + " 格"));
+    dom.qtLayerStats.appendChild(svgEl("rect", {
+      x: panelX + 14, y: cmpY + 32, width: cmpMaxW, height: 12,
+      fill: "#f6ecea", stroke: "#a8554f", rx: 3
+    }));
+
+    dom.qtLayerStats.appendChild(svgEl("text", {
+      x: panelX + 14, y: cmpY + 62,
+      "font-family": "var(--mono)", "font-size": 11, fill: "#4d7d68"
+    }, "Quadtree 實際：" + res.leafCount + " 葉（省 " + res.memorySavingPct + "%）"));
+    dom.qtLayerStats.appendChild(svgEl("rect", {
+      x: panelX + 14, y: cmpY + 68, width: cmpMaxW, height: 12,
+      fill: "#fafaf9", stroke: "#ecebe8", rx: 3
+    }));
+    dom.qtLayerStats.appendChild(svgEl("rect", {
+      x: panelX + 14, y: cmpY + 68, width: Math.max(6, Math.round(ratioQt * cmpMaxW)), height: 12,
+      fill: "#4d7d68", rx: 3
+    }));
+
+    /* 5. 更新 KPI 與狀態說明 */
+    dom.qtKpiLeaves.textContent = res.leafCount + " / " + res.internalCount;
+    dom.qtKpiDepth.textContent = "實際最深 " + res.actualDepth + " 層（空葉 " + res.emptyLeafCount + "）";
+
+    dom.qtKpiSave.textContent = res.memorySavingPct + "%";
+    dom.qtKpiUniform.textContent = "同深度均一需 " + res.uniformGridCells + " 格";
+    dom.qtKpiSaveCard.className = "geo-kpi-card " + (res.memorySavingPct >= 50 ? "is-ok" : "is-warn");
+
+    dom.qtKpiVisit.textContent = res.visitedLeaves + " 葉";
+    dom.qtKpiUvisit.textContent = "均一格網需掃 " + res.uniformVisitedCells + " 格";
+
+    dom.qtKpiHits.textContent = res.hitPoints + " / " + res.candidatePoints;
+    dom.qtKpiCand.textContent = "全圖共 " + res.totalPoints + " 點（單葉最多 " + res.maxLeafOccupancy + " 點）";
+
+    dom.qtStatus.textContent = "在容量上限 C=" + qtState.bucketCap + "、最大深度 D=" + qtState.maxDepth + " 下，Quadtree 僅用 " + res.leafCount + " 個葉節點就涵蓋全圖（比同深度均一格網節省 " + res.memorySavingPct + "% 格數），本次查詢造訪 " + res.visitedLeaves + " 葉即命中 " + res.hitPoints + " 點。";
+  }
+
+  /* (5) 事件綁定 */
+    function closestBtn(e, selector) {
+    var t = e.target && e.target.nodeType === 1 ? e.target : (e.target ? e.target.parentElement : null);
+    return t ? t.closest(selector) : null;
+  }
+
+  function svgPointFromEvent(svg, e, vbW, vbH) {
+    var rect = svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    return {
+      x: ((e.clientX - rect.left) / rect.width) * vbW,
+      y: ((e.clientY - rect.top) / rect.height) * vbH
+    };
+  }
+
+  /* ---- Demo 1 (Geohash) 事件 ---- */
+  dom.ghModeSeg.addEventListener("click", function (e) {
+    var btn = closestBtn(e, "button[data-gh-mode]");
+    if (!btn) return;
+    ghState.mode = btn.getAttribute("data-gh-mode") === "edit" ? "edit" : "drag";
+    renderGeohash();
+  });
+
+  dom.ghScanSeg.addEventListener("click", function (e) {
+    var btn = closestBtn(e, "button[data-gh-scan]");
+    if (!btn) return;
+    ghState.scanMode = btn.getAttribute("data-gh-scan") === "center" ? "center" : "neighbors9";
+    renderGeohash();
+  });
+
+  dom.ghPrec.addEventListener("input", function () {
+    ghState.precision = parseInt(dom.ghPrec.value, 10) || 6;
+    renderGeohash();
+  });
+
+  dom.ghRadius.addEventListener("input", function () {
+    ghState.radiusKm = parseFloat(dom.ghRadius.value) || 0.45;
+    renderGeohash();
+  });
+
+  dom.ghBtnEdge.addEventListener("click", function () {
+    ghState.qLon = GH_SEAM_LON - 0.0005;
+    ghState.qLat = GH_SEAM_LAT - 0.0004;
+    ghState.precision = 6;
+    ghState.radiusKm = 0.45;
+    ghState.scanMode = "center";
+    renderGeohash();
+  });
+
+  dom.ghBtnReset.addEventListener("click", function () {
+    ghState.mode = "drag";
+    ghState.scanMode = "neighbors9";
+    ghState.precision = 6;
+    ghState.radiusKm = 0.45;
+    ghState.qLon = 121.5078;
+    ghState.qLat = 25.0041;
+    ghState.pois = clonePois(GH_DEFAULT_POIS);
+    renderGeohash();
+  });
+
+  var ghDragging = false;
+
+  function updateGhFromPointer(e) {
+    var p = svgPointFromEvent(dom.ghSvg, e, GH_W, GH_H);
+    if (!p) return;
+    ghState.qLon = clampNum(GH_LON_MIN + (p.x / GH_W) * (GH_LON_MAX - GH_LON_MIN), GH_LON_MIN, GH_LON_MAX);
+    ghState.qLat = clampNum(GH_LAT_MIN + (1 - p.y / GH_H) * (GH_LAT_MAX - GH_LAT_MIN), GH_LAT_MIN, GH_LAT_MAX);
+    renderGeohash();
+  }
+
+  dom.ghSvg.addEventListener("pointerdown", function (e) {
+    var p = svgPointFromEvent(dom.ghSvg, e, GH_W, GH_H);
+    if (!p) return;
+    if (ghState.mode === "drag") {
+      ghDragging = true;
+      if (dom.ghSvg.setPointerCapture) dom.ghSvg.setPointerCapture(e.pointerId);
+      updateGhFromPointer(e);
+      return;
+    }
+    var lon = clampNum(GH_LON_MIN + (p.x / GH_W) * (GH_LON_MAX - GH_LON_MIN), GH_LON_MIN, GH_LON_MAX);
+    var lat = clampNum(GH_LAT_MIN + (1 - p.y / GH_H) * (GH_LAT_MAX - GH_LAT_MIN), GH_LAT_MIN, GH_LAT_MAX);
+    var hitIdx = -1;
+    var bestPx = 13;
+    var i, dPx;
+    for (i = 0; i < ghState.pois.length; i++) {
+      dPx = Math.hypot(ghLonToX(ghState.pois[i].lon) - p.x, ghLatToY(ghState.pois[i].lat) - p.y);
+      if (dPx < bestPx) {
+        bestPx = dPx;
+        hitIdx = i;
+      }
+    }
+    if (hitIdx >= 0) {
+      ghState.pois.splice(hitIdx, 1);
+    } else if (ghState.pois.length < 120) {
+      ghState.pois.push({ lon: lon, lat: lat });
+    }
+    renderGeohash();
+  });
+
+  dom.ghSvg.addEventListener("pointermove", function (e) {
+    if (!ghDragging) return;
+    updateGhFromPointer(e);
+  });
+
+  dom.ghSvg.addEventListener("pointerup", function () {
+    ghDragging = false;
+  });
+
+  dom.ghSvg.addEventListener("pointercancel", function () {
+    ghDragging = false;
+  });
+
+  /* ---- Demo 2 (Quadtree) 事件 ---- */
+  dom.qtDistSeg.addEventListener("click", function (e) {
+    var btn = closestBtn(e, "button[data-qt-dist]");
+    if (!btn) return;
+    qtState.dist = btn.getAttribute("data-qt-dist") || "urban";
+    qtState.points = buildQuadPreset(qtState.dist);
+    qtState.batchCounter = 1;
+    renderQuadtree();
+  });
+
+  dom.qtModeSeg.addEventListener("click", function (e) {
+    var btn = closestBtn(e, "button[data-qt-mode]");
+    if (!btn) return;
+    qtState.mode = btn.getAttribute("data-qt-mode") === "drag" ? "drag" : "edit";
+    renderQuadtree();
+  });
+
+  dom.qtCap.addEventListener("input", function () {
+    qtState.bucketCap = parseInt(dom.qtCap.value, 10) || 3;
+    renderQuadtree();
+  });
+
+  dom.qtDepth.addEventListener("input", function () {
+    qtState.maxDepth = parseInt(dom.qtDepth.value, 10) || 5;
+    renderQuadtree();
+  });
+
+  dom.qtQhalf.addEventListener("input", function () {
+    qtState.queryHalf = parseInt(dom.qtQhalf.value, 10) || 14;
+    renderQuadtree();
+  });
+
+  dom.qtBtnAdd10.addEventListener("click", function () {
+    if (qtState.points.length >= 220) return;
+    var rng = createRng(9187 * qtState.batchCounter + 43);
+    qtState.batchCounter += 1;
+    var i, a, r;
+    for (i = 0; i < 10; i++) {
+      a = rng() * Math.PI * 2;
+      r = Math.pow(rng(), 0.75) * 11;
+      qtState.points.push({
+        x: clampNum(qtState.qx + Math.cos(a) * r, 2, 98),
+        y: clampNum(qtState.qy + Math.sin(a) * r, 2, 98)
+      });
+    }
+    renderQuadtree();
+  });
+
+  dom.qtBtnReset.addEventListener("click", function () {
+    qtState.dist = "urban";
+    qtState.mode = "edit";
+    qtState.bucketCap = 3;
+    qtState.maxDepth = 5;
+    qtState.queryHalf = 14;
+    qtState.qx = 36;
+    qtState.qy = 40;
+    qtState.batchCounter = 1;
+    qtState.points = buildQuadPreset("urban");
+    renderQuadtree();
+  });
+
+  var qtDragging = false;
+
+  function qtCoordsFromEvent(e) {
+    var p = svgPointFromEvent(dom.qtSvg, e, 640, 360);
+    if (!p) return null;
+    if (p.x < QT_MAP_X0 || p.x > QT_MAP_X0 + QT_MAP_SIZE || p.y < QT_MAP_Y0 || p.y > QT_MAP_Y0 + QT_MAP_SIZE) {
+      return null;
+    }
+    return {
+      x: clampNum(((p.x - QT_MAP_X0) / QT_MAP_SIZE) * 100, 1, 99),
+      y: clampNum(((p.y - QT_MAP_Y0) / QT_MAP_SIZE) * 100, 1, 99),
+      svgX: p.x,
+      svgY: p.y
+    };
+  }
+
+  dom.qtSvg.addEventListener("pointerdown", function (e) {
+    var c = qtCoordsFromEvent(e);
+    if (!c) return;
+    if (qtState.mode === "drag") {
+      qtDragging = true;
+      if (dom.qtSvg.setPointerCapture) dom.qtSvg.setPointerCapture(e.pointerId);
+      qtState.qx = c.x;
+      qtState.qy = c.y;
+      renderQuadtree();
+      return;
+    }
+    var hitIdx = -1;
+    var bestPx = 11;
+    var i, dPx;
+    for (i = 0; i < qtState.points.length; i++) {
+      dPx = Math.hypot(qtToSvgX(qtState.points[i].x) - c.svgX, qtToSvgY(qtState.points[i].y) - c.svgY);
+      if (dPx < bestPx) {
+        bestPx = dPx;
+        hitIdx = i;
+      }
+    }
+    if (hitIdx >= 0) {
+      qtState.points.splice(hitIdx, 1);
+    } else if (qtState.points.length < 220) {
+      qtState.points.push({ x: c.x, y: c.y });
+    }
+    renderQuadtree();
+  });
+
+  dom.qtSvg.addEventListener("pointermove", function (e) {
+    if (!qtDragging) return;
+    var c = qtCoordsFromEvent(e);
+    if (!c) return;
+    qtState.qx = c.x;
+    qtState.qy = c.y;
+    renderQuadtree();
+  });
+
+  dom.qtSvg.addEventListener("pointerup", function () {
+    qtDragging = false;
+  });
+
+  dom.qtSvg.addEventListener("pointercancel", function () {
+    qtDragging = false;
+  });
+
+  renderGeohash();
+  renderQuadtree();
+})();
+</script>

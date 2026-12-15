@@ -1,0 +1,1103 @@
+<!-- demo-archetype: D｜空間視覺化 — 第 3 節提供 Geohash 平面查詢地圖（拖曳查詢圓、點擊增刪點、調整精度與半徑、切換單格與 8 鄰格掃描，即時算出掃描格、候選點、漏網點與效率）；第 4 節提供 Quadtree 密度自適應分裂畫布（點擊增刪點與調參，即時重算樹結構並對照均一格網）。選 D 是因為空間索引的核心直覺來自二維切分與邊界幾何。 -->
+<style>
+  /* 靜態圖表容器與線性管線（圖表 CSS 依 style-guide 規範） */
+  .geo-figure {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-soft);
+    padding: 12px;
+    margin: 14px 0 0;
+  }
+  .geo-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: stretch;
+    justify-content: center;
+    margin: 14px 0 0;
+  }
+  .geo-node {
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    background: var(--bg);
+    padding: 10px 12px;
+    min-width: 112px;
+    max-width: 152px;
+    text-align: center;
+    flex: 1 1 112px;
+  }
+  .geo-node .nn {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .geo-node .ns {
+    font-size: 11px;
+    color: var(--text-2);
+    margin-top: 3px;
+    line-height: 1.4;
+  }
+  .geo-node.accent { border-top: 3px solid var(--accent); }
+  .geo-node.ok     { border-top: 3px solid var(--ok); }
+  .geo-node.warn   { border-top: 3px solid var(--warn); }
+  .geo-arrow {
+    display: flex;
+    align-items: center;
+    font-family: var(--mono);
+    font-size: 13px;
+    color: var(--text-3);
+    white-space: nowrap;
+  }
+
+  /* 互動空間模擬器共用樣式（Archetype D 空間視覺化） */
+  .geo-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 12px;
+  }
+  .geo-ctrl-cluster {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  .geo-sliders {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .geo-slider-item {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-soft);
+    padding: 8px 11px;
+  }
+  .geo-slider-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-2);
+    margin-bottom: 4px;
+  }
+  .geo-slider-head strong {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--accent);
+    font-weight: 700;
+  }
+  .geo-slider-item input[type="range"] {
+    width: 100%;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .geo-map-frame {
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    background: var(--bg);
+    overflow: hidden;
+    position: relative;
+    touch-action: none;
+    user-select: none;
+  }
+  .geo-map-frame svg {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+  .geo-map-frame.mode-drag { cursor: grab; }
+  .geo-map-frame.mode-drag:active { cursor: grabbing; }
+  .geo-map-frame.mode-edit { cursor: crosshair; }
+
+  .geo-kpis {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 12px;
+  }
+  .geo-kpi-card {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-soft);
+    padding: 8px 10px;
+  }
+  .geo-kpi-card .kl {
+    font-size: 11px;
+    color: var(--text-2);
+    line-height: 1.3;
+  }
+  .geo-kpi-card .kv {
+    font-family: var(--mono);
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text);
+    margin-top: 2px;
+  }
+  .geo-kpi-card .ks {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-3);
+    margin-top: 2px;
+  }
+  .geo-kpi-card.is-ok     { background: var(--ok-soft); border-color: var(--ok); }
+  .geo-kpi-card.is-ok .kv { color: var(--ok); }
+  .geo-kpi-card.is-warn   { background: var(--warn-soft); border-color: var(--warn); }
+  .geo-kpi-card.is-warn .kv { color: var(--warn); }
+  .geo-kpi-card.is-bad    { background: var(--bad-soft); border-color: var(--bad); }
+  .geo-kpi-card.is-bad .kv { color: var(--bad); }
+  .geo-kpi-card.is-accent { background: var(--accent-soft); border-color: var(--accent-line); }
+  .geo-kpi-card.is-accent .kv { color: var(--accent); }
+
+  .geo-hash-panel {
+    margin-top: 10px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-soft);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .geo-hash-label {
+    font-size: 11px;
+    color: var(--text-2);
+    margin-right: 4px;
+  }
+  .geo-hash-code {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg);
+    color: var(--text);
+  }
+  .geo-hash-code.is-center {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 700;
+  }
+  .geo-hash-code.is-diff {
+    background: var(--warn-soft);
+    border-color: var(--warn);
+    color: var(--warn);
+  }
+  .geo-hint {
+    font-size: 12px;
+    color: var(--text-2);
+    margin-top: 8px;
+  }
+  @media (max-width: 680px) {
+    .geo-kpis {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+</style>
+
+<div class="hero">
+  <div class="eyebrow">Geospatial &amp; Fleet</div>
+  <h1>地理空間索引：把二維地球壓進可快速查詢的索引結構</h1>
+  <p class="lede">「找出我周圍 2 公里內的餐廳」聽起來像普通的範圍條件，卻會讓傳統一維 B+Tree 索引陷入全帶掃描的困境。本篇從二維範圍查詢的幾何本質出發，完整拆解 Geohash、Quadtree、R-Tree、Google S2 與 Uber H3 的空間切分原理，並對照 Redis GEO、PostGIS 與 Elasticsearch 的工程實作與選型取捨。</p>
+  <div class="meta">
+    <span class="tag">Geohash</span>
+    <span class="tag">Quadtree</span>
+    <span class="tag">H3 &amp; S2</span>
+    <span class="tag">R-Tree / GiST</span>
+  </div>
+</div>
+
+<!-- ============ 01 問題本質 ============ -->
+<section id="s1">
+  <div class="sec-head">
+    <span class="sec-num">01</span>
+    <h2>問題本質：為什麼一維索引做不好「找附近」</h2>
+  </div>
+  <p class="sec-sub">一維排序索引面對二維空間範圍查詢的剪枝困境，以及「Filter → Refine」兩階段查詢框架。</p>
+    <p>在傳統關聯式資料庫裡，單一維度的範圍查詢（例如「過去 7 天的訂單」或「價格介於 500 到 1000 元的商品」）幾乎都能靠 B+Tree 在 <var>O(log N + K)</var> 內輕鬆解決（B+Tree 的頁結構與範圍掃描機制詳見「資料庫索引內部結構」篇）。但當需求變成<strong>「找出我方圓 2 公里內的餐廳」</strong>，查詢瞬間從一維線段變成二維圓形區域，傳統一維排序索引的剪枝能力就會斷崖式崩壞。</p>
+
+  <p>最直覺卻行不通的寫法，是在資料表建一個複合索引 <code>INDEX(lat, lon)</code>，再用外接矩形條件去查：<code>lat BETWEEN lat_min AND lat_max AND lon BETWEEN lon_min AND lon_max</code>。由於 B+Tree 必須先依第一欄 <var>lat</var> 排序，只有在 <var>lat</var> 完全相等時才輪到 <var>lon</var> 排序；當第一個條件是範圍查詢而非等值查詢時，資料庫只能定位到整條「緯度帶」，卻無法利用 <var>lon</var> 跳過同緯度上遠在千里之外的點——查詢台北的餐廳，索引掃描仍可能一路讀過整個太平洋、北美洲與大西洋上同一緯度的所有地點。</p>
+
+  <div class="geo-figure">
+    <svg viewBox="0 0 680 240" style="width:100%;height:auto" role="img" aria-labelledby="svg-s1-title">
+      <title id="svg-s1-title">一維 B+Tree 複合索引與二維空間索引的掃描範圍對照</title>
+      <rect x="0" y="0" width="680" height="240" fill="#fafaf9" rx="6" />
+
+      <!-- 左圖：複合 B+Tree (lat, lon) -->
+      <rect x="16" y="16" width="310" height="208" fill="#ffffff" stroke="#dedcd8" rx="6" />
+      <text x="30" y="38" font-family="var(--sans)" font-size="12" font-weight="700" fill="#262a2f">複合 B+Tree：INDEX(lat, lon)</text>
+      <text x="30" y="54" font-family="var(--mono)" font-size="11" fill="#6b7078">lat 走範圍掃描 → lon 失去剪枝力</text>
+
+      <!-- 座標區域 -->
+      <rect x="34" y="68" width="274" height="122" fill="#fafaf9" stroke="#ecebe8" />
+      <!-- 被掃描的整條緯度帶 -->
+      <rect x="34" y="106" width="274" height="44" fill="#f6ecea" stroke="#a8554f" stroke-dasharray="4 3" />
+      <!-- 目標查詢圓 -->
+      <circle cx="176" cy="128" r="22" fill="#eef4f1" stroke="#4d7d68" stroke-width="1.8" />
+      <!-- 假陽性點（整條緯度帶上的無關點） -->
+      <circle cx="52" cy="120" r="3.5" fill="#a8554f" />
+      <circle cx="76" cy="136" r="3.5" fill="#a8554f" />
+      <circle cx="104" cy="118" r="3.5" fill="#a8554f" />
+      <circle cx="128" cy="140" r="3.5" fill="#a8554f" />
+      <circle cx="222" cy="117" r="3.5" fill="#a8554f" />
+      <circle cx="250" cy="138" r="3.5" fill="#a8554f" />
+      <circle cx="284" cy="125" r="3.5" fill="#a8554f" />
+      <!-- 命中點 -->
+      <circle cx="171" cy="123" r="4" fill="#4d7d68" />
+      <circle cx="184" cy="133" r="4" fill="#4d7d68" />
+      <circle cx="178" cy="116" r="4" fill="#4d7d68" />
+      <!-- 軸標記 -->
+      <text x="272" y="206" font-family="var(--mono)" font-size="11" fill="#6b7078">lon →</text>
+      <text x="34" y="206" font-family="var(--mono)" font-size="11" fill="#a8554f">整條緯度帶皆須讀取並回表過濾</text>
+
+      <!-- 右圖：二維空間索引 -->
+      <rect x="354" y="16" width="310" height="208" fill="#ffffff" stroke="#dedcd8" rx="6" />
+      <text x="368" y="38" font-family="var(--sans)" font-size="12" font-weight="700" fill="#262a2f">二維空間索引（格網 / 空間樹）</text>
+      <text x="368" y="54" font-family="var(--mono)" font-size="11" fill="#6b7078">同時在 lat 與 lon 兩軸剪枝</text>
+
+      <rect x="372" y="68" width="274" height="122" fill="#fafaf9" stroke="#ecebe8" />
+      <!-- 格網線 -->
+      <line x1="418" y1="68" x2="418" y2="190" stroke="#ecebe8" />
+      <line x1="464" y1="68" x2="464" y2="190" stroke="#ecebe8" />
+      <line x1="510" y1="68" x2="510" y2="190" stroke="#ecebe8" />
+      <line x1="556" y1="68" x2="556" y2="190" stroke="#ecebe8" />
+      <line x1="602" y1="68" x2="602" y2="190" stroke="#ecebe8" />
+      <line x1="372" y1="98" x2="646" y2="98" stroke="#ecebe8" />
+      <line x1="372" y1="128" x2="646" y2="128" stroke="#ecebe8" />
+      <line x1="372" y1="158" x2="646" y2="158" stroke="#ecebe8" />
+      <!-- 僅掃描相交的小格子 -->
+      <rect x="464" y="98" width="92" height="60" fill="#eef2f7" stroke="#3f6188" stroke-width="1.5" />
+      <circle cx="514" cy="128" r="22" fill="#eef4f1" fill-opacity="0.7" stroke="#4d7d68" stroke-width="1.8" />
+      <!-- 帶外被略過的點 -->
+      <circle cx="390" cy="120" r="3" fill="#9aa0a8" />
+      <circle cx="414" cy="136" r="3" fill="#9aa0a8" />
+      <circle cx="442" cy="118" r="3" fill="#9aa0a8" />
+      <circle cx="588" cy="138" r="3" fill="#9aa0a8" />
+      <circle cx="622" cy="125" r="3" fill="#9aa0a8" />
+      <!-- 候選與命中點 -->
+      <circle cx="476" cy="108" r="3.5" fill="#a3743e" />
+      <circle cx="509" cy="123" r="4" fill="#4d7d68" />
+      <circle cx="522" cy="133" r="4" fill="#4d7d68" />
+      <circle cx="516" cy="116" r="4" fill="#4d7d68" />
+      <text x="610" y="206" font-family="var(--mono)" font-size="11" fill="#6b7078">lon →</text>
+      <text x="372" y="206" font-family="var(--mono)" font-size="11" fill="#4d7d68">只讀取與圓相交的局部候選格</text>
+    </svg>
+  </div>
+  <p class="cap">左圖的 B+Tree 複合索引一旦對第一欄做範圍掃描，就必須把整條紅框緯度帶全數讀出；右圖的二維空間索引把搜尋限縮在局部方格內，大幅減少無關資料的 I/O。</p>
+
+  <p>有人會問：那改建兩條獨立索引 <code>INDEX(lat)</code> 與 <code>INDEX(lon)</code>，靠資料庫做 Index Intersection（Bitmap Index Scan）行不行？在資料量達千萬級時依然很吃力——單一緯度帶與單一經度帶各自可能命中數十萬筆記錄，光把兩份龐大的 Bitmap 在記憶體裡載入並做 AND 交集，就已經耗盡大量 CPU 與隨機 I/O。至於完全不建索引、逐列套用球面距離公式，更是無法隨資料量擴展的 <var>O(N)</var> 全表掃描。</p>
+
+  <div class="callout accent">
+    <div class="c-title"><span class="ic">核心</span>所有空間索引都遵守「Filter → Refine」兩階段架構</div>
+    <p>空間索引本身<strong>幾乎不直接計算圓形或球面距離</strong>。第一階段（<strong>Filter，粗篩</strong>）利用便宜的空間邊界（格子前綴、四叉樹象限、MBR 外接矩形）在索引層一口氣剪掉 99% 以上不可能命中的資料；第二階段（<strong>Refine，精算</strong>）只對剩下的極少數候選集計算精確球面距離（如 Haversine 或 Vincenty 公式），剔除四角超出查詢圓的假陽性，再依距離排序回傳。</p>
+  </div>
+
+  <p>因此，設計地理空間索引的本質問題只有一個：<strong>如何把二維球面座標組織成「在查詢時能同時剪掉兩個維度」的結構</strong>。工程上主要分出兩條路線——第一條是透過<strong>空間填充曲線（Space-Filling Curve）降維</strong>，把二維座標壓成一維可排序的鍵（如 Geohash、Google S2、Uber H3），直接沿用 B+Tree 或 Sorted Set；第二條是建立<strong>原生二維空間樹</strong>（如 Quadtree、R-Tree、BKD-Tree），讓樹的每個內部節點天然表達一塊二維邊界。本篇將專注於這些索引結構與靜態查詢原理；至於司機或車隊每秒回報座標的高頻寫入與即時追蹤架構，則留給「即時位置追蹤」篇處理。</p>
+
+  <div class="oneliner">
+    <b>一句話答法</b>一維 B+Tree 無法對兩個連續維度同時做範圍剪枝，因此地理空間索引必須透過空間填充曲線降維或原生二維樹，以「先用邊界粗篩、再對候選集精算距離」的兩階段架構解決附近查詢。
+  </div>
+</section>
+
+<!-- ============ 02 空間填充曲線與 Geohash ============ -->
+<section id="s2">
+  <div class="sec-head">
+    <span class="sec-num">02</span>
+    <h2>空間填充曲線與 Geohash：把二維壓成字串前綴</h2>
+  </div>
+  <p class="sec-sub">透過 Z-order 位元交錯把經緯度降維為 Base32 字串，讓 B+Tree 與 Sorted Set 重新獲得前綴加速能力。</p>
+    <p>既然關聯式資料庫與 Redis 已經把一維有序索引（B+Tree、Skip List / Sorted Set）優化到了極致，最務實的思路就是<strong>把二維的 <code>(lat, lon)</code> 編碼成一維字串或整數</strong>，同時盡可能保留「空間上相近的點，編碼後在數值或字首上也相近」的局部性（Spatial Locality）。這正是 <strong>Geohash</strong> 與<strong>空間填充曲線（Space-Filling Curve）</strong>解決的問題。</p>
+
+  <p>Geohash 的編碼規則出奇簡潔，分為三步：首先對經度區間 <code>[-180, 180]</code> 與緯度區間 <code>[-90, 90]</code> 各自反覆二分逼近——目標值落在右半／上半寫 <code>1</code>、左半／下半寫 <code>0</code>；接著將兩串位元交錯合併（<strong>偶數位放經度 bit、奇數位放緯度 bit</strong>，從第 0 位起算），形成一條 Z-order（Morton）曲線序號；最後每 5 個 bit 轉成 1 個 Base32 字元（字元表 <code>0123456789bcdefghjkmnpqrstuvwxyz</code>，刻意避開易混淆的 <code>a</code>、<code>i</code>、<code>l</code>、<code>o</code>）。</p>
+
+  <div class="formula">lon_bits = [b0, b2, b4, ...] &nbsp;|&nbsp; lat_bits = [b1, b3, b5, ...] &nbsp;→&nbsp; 每 5 bits 映成 1 個 Base32 字元</div>
+
+  <p>這種設計帶來一個極具威力的階層特性：<strong>共有越長前綴的兩個 Geohash，代表它們落在同一個更小的矩形框內</strong>。例如 <code>wsqqm6</code> 與 <code>wsqqm7</code> 都屬於父格子 <code>wsqqm</code>，而把尾端字元逐一截斷就等於逐級縮小地圖比例尺。在資料庫裡，這代表只需對 <code>geohash</code> 欄位建立一般 B+Tree 索引，就能用 <code>WHERE geohash LIKE 'wsqqm%'</code>（底層轉為字典序範圍掃描）在毫秒級撈出該矩形內的所有候選點。</p>
+
+  <div class="geo-figure">
+    <svg viewBox="0 0 680 280" style="width:100%;height:auto" role="img" aria-labelledby="svg-s2-title">
+      <title id="svg-s2-title">Z-order 空間填充曲線與 Hilbert 空間填充曲線的鄰近連續性對照</title>
+      <defs>
+        <marker id="geo-arr-accent" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#3f6188" />
+        </marker>
+        <marker id="geo-arr-bad" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#a8554f" />
+        </marker>
+        <marker id="geo-arr-ok" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#4d7d68" />
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="680" height="280" fill="#fafaf9" rx="6" />
+
+      <!-- 左圖：Z-order (Morton) Curve -->
+      <rect x="16" y="14" width="312" height="252" fill="#ffffff" stroke="#dedcd8" rx="6" />
+      <text x="32" y="36" font-family="var(--sans)" font-size="12" font-weight="700" fill="#262a2f">Z-order / Morton Curve（Geohash）</text>
+      <text x="32" y="52" font-family="var(--mono)" font-size="11" fill="#a8554f">象限切換處出現長距離對角跳躍（3→4、7→8）</text>
+
+      <!-- 4x4 grid left: x0=68, y0=66, cell=46 -->
+      <g stroke="#ecebe8" stroke-width="1" fill="none">
+        <rect x="68" y="66" width="184" height="184" stroke="#dedcd8" />
+        <line x1="114" y1="66" x2="114" y2="250" />
+        <line x1="160" y1="66" x2="160" y2="250" stroke="#cdd9e6" stroke-width="1.5" />
+        <line x1="206" y1="66" x2="206" y2="250" />
+        <line x1="68" y1="112" x2="252" y2="112" />
+        <line x1="68" y1="158" x2="252" y2="158" stroke="#cdd9e6" stroke-width="1.5" />
+        <line x1="68" y1="204" x2="252" y2="204" />
+      </g>
+      <!-- Z-order path: bottom-left=0 (0000), order (col,row from bottom):
+           0:(0,0),1:(1,0),2:(0,1),3:(1,1), 4:(2,0),5:(3,0),6:(2,1),7:(3,1),
+           8:(0,2),9:(1,2),10:(0,3),11:(1,3), 12:(2,2),13:(3,2),14:(2,3),15:(3,3)
+           centers x = 91, 137, 183, 229; y = 227, 181, 135, 89 -->
+      <polyline points="91,227 137,227 91,181 137,181" fill="none" stroke="#3f6188" stroke-width="2" />
+      <line x1="137" y1="181" x2="183" y2="227" stroke="#a8554f" stroke-width="2" stroke-dasharray="4 3" />
+      <polyline points="183,227 229,227 183,181 229,181" fill="none" stroke="#3f6188" stroke-width="2" />
+      <line x1="229" y1="181" x2="91" y2="135" stroke="#a8554f" stroke-width="2.2" stroke-dasharray="5 3" marker-end="url(#geo-arr-bad)" />
+      <polyline points="91,135 137,135 91,89 137,89" fill="none" stroke="#3f6188" stroke-width="2" />
+      <line x1="137" y1="89" x2="183" y2="135" stroke="#a8554f" stroke-width="2" stroke-dasharray="4 3" />
+      <polyline points="183,135 229,135 183,89 229,89" fill="none" stroke="#3f6188" stroke-width="2" marker-end="url(#geo-arr-accent)" />
+
+      <!-- 格點編號 (Z-order) -->
+      <g font-family="var(--mono)" font-size="11" fill="#262a2f" text-anchor="middle">
+        <circle cx="91" cy="227" r="9" fill="#eef2f7" stroke="#3f6188" /><text x="91" y="231">0</text>
+        <circle cx="137" cy="227" r="9" fill="#eef2f7" stroke="#3f6188" /><text x="137" y="231">1</text>
+        <circle cx="91" cy="181" r="9" fill="#eef2f7" stroke="#3f6188" /><text x="91" y="185">2</text>
+        <circle cx="137" cy="181" r="9" fill="#f6ecea" stroke="#a8554f" /><text x="137" y="185">3</text>
+        <circle cx="183" cy="227" r="9" fill="#f6ecea" stroke="#a8554f" /><text x="183" y="231">4</text>
+        <circle cx="229" cy="227" r="9" fill="#eef2f7" stroke="#3f6188" /><text x="229" y="231">5</text>
+        <circle cx="183" cy="181" r="9" fill="#eef2f7" stroke="#3f6188" /><text x="183" y="185">6</text>
+        <circle cx="229" cy="181" r="9" fill="#f6ecea" stroke="#a8554f" /><text x="229" y="185">7</text>
+        <circle cx="91" cy="135" r="9" fill="#f6ecea" stroke="#a8554f" /><text x="91" y="139">8</text>
+        <circle cx="137" cy="135" r="9" fill="#eef2f7" stroke="#3f6188" /><text x="137" y="139">9</text>
+        <circle cx="91" cy="89" r="9" fill="#eef2f7" stroke="#3f6188" /><text x="91" y="93">10</text>
+        <circle cx="137" cy="89" r="9" fill="#eef2f7" stroke="#3f6188" /><text x="137" y="93">11</text>
+        <circle cx="183" cy="135" r="9" fill="#eef2f7" stroke="#3f6188" /><text x="183" y="139">12</text>
+        <circle cx="229" cy="135" r="9" fill="#eef2f7" stroke="#3f6188" /><text x="229" y="139">13</text>
+        <circle cx="183" cy="89" r="9" fill="#eef2f7" stroke="#3f6188" /><text x="183" y="93">14</text>
+        <circle cx="229" cy="89" r="9" fill="#eef2f7" stroke="#3f6188" /><text x="229" y="93">15</text>
+      </g>
+
+      <!-- 右圖：Hilbert Curve -->
+      <rect x="352" y="14" width="312" height="252" fill="#ffffff" stroke="#dedcd8" rx="6" />
+      <text x="368" y="36" font-family="var(--sans)" font-size="12" font-weight="700" fill="#262a2f">Hilbert Curve（Google S2）</text>
+      <text x="368" y="52" font-family="var(--mono)" font-size="11" fill="#4d7d68">每一步皆移動至相鄰格，零長距離跳躍</text>
+
+      <!-- 4x4 grid right: x0=404, y0=66, cell=46 -->
+      <g stroke="#ecebe8" stroke-width="1" fill="none">
+        <rect x="404" y="66" width="184" height="184" stroke="#dedcd8" />
+        <line x1="450" y1="66" x2="450" y2="250" />
+        <line x1="496" y1="66" x2="496" y2="250" stroke="#cdd9e6" stroke-width="1.5" />
+        <line x1="542" y1="66" x2="542" y2="250" />
+        <line x1="404" y1="112" x2="588" y2="112" />
+        <line x1="404" y1="158" x2="588" y2="158" stroke="#cdd9e6" stroke-width="1.5" />
+        <line x1="404" y1="204" x2="588" y2="204" />
+      </g>
+      <!-- Hilbert 4x4 centers: x=427,473,519,565; y=227,181,135,89
+           0:(0,0) 1:(1,0) 2:(1,1) 3:(0,1)
+           4:(0,2) 5:(0,3) 6:(1,3) 7:(1,2)
+           8:(2,2) 9:(2,3) 10:(3,3) 11:(3,2)
+           12:(3,1) 13:(2,1) 14:(2,0) 15:(3,0) -->
+      <polyline points="427,227 473,227 473,181 427,181 427,135 427,89 473,89 473,135 519,135 519,89 565,89 565,135 565,181 519,181 519,227 565,227" fill="none" stroke="#4d7d68" stroke-width="2.2" marker-end="url(#geo-arr-ok)" />
+      <g font-family="var(--mono)" font-size="11" fill="#262a2f" text-anchor="middle">
+        <circle cx="427" cy="227" r="9" fill="#eef4f1" stroke="#4d7d68" /><text x="427" y="231">0</text>
+        <circle cx="473" cy="227" r="9" fill="#eef4f1" stroke="#4d7d68" /><text x="473" y="231">1</text>
+        <circle cx="473" cy="181" r="9" fill="#eef4f1" stroke="#4d7d68" /><text x="473" y="185">2</text>
+        <circle cx="427" cy="181" r="9" fill="#eef4f1" stroke="#4d7d68" /><text x="427" y="185">3</text>
+        <circle cx="427" cy="135" r="9" fill="#eef4f1" stroke="#4d7d68" /><text x="427" y="139">4</text>
+        <circle cx="427" cy="89" r="9" fill="#eef4f1" stroke="#4d7d68" /><text x="427" y="93">5</text>
+        <circle cx="473" cy="89" r="9" fill="#eef4f1" stroke="#4d7d68" /><text x="473" y="93">6</text>
+        <circle cx="473" cy="135" r="9" fill="#eef4f1" stroke="#4d7d68" /><text x="473" y="139">7</text>
+        <circle cx="519" cy="135" r="9" fill="#eef4f1" stroke="#4d7d68" /><text x="519" y="139">8</text>
+        <circle cx="519" cy="89" r="9" fill="#eef4f1" stroke="#4d7d68" /><text x="519" y="93">9</text>
+        <circle cx="565" cy="89" r="9" fill="#eef4f1" stroke="#4d7d68" /><text x="565" y="93">10</text>
+        <circle cx="565" cy="135" r="9" fill="#eef4f1" stroke="#4d7d68" /><text x="565" y="139">11</text>
+        <circle cx="565" cy="181" r="9" fill="#eef4f1" stroke="#4d7d68" /><text x="565" y="185">12</text>
+        <circle cx="519" cy="181" r="9" fill="#eef4f1" stroke="#4d7d68" /><text x="519" y="185">13</text>
+        <circle cx="519" cy="227" r="9" fill="#eef4f1" stroke="#4d7d68" /><text x="519" y="231">14</text>
+        <circle cx="565" cy="227" r="9" fill="#eef4f1" stroke="#4d7d68" /><text x="565" y="231">15</text>
+      </g>
+    </svg>
+  </div>
+  <p class="cap">注意左圖 Z-order 曲線的紅色虛線：格點 7 與 8 在一維索引上緊鄰，在空間中卻橫跨整個網格；反之格點 2 與 9 在空間上相貼，編碼卻差了 7 格。右圖 Hilbert 曲線每步只走相鄰格，能將查詢範圍壓成更少段的一維連續區間。</p>
+
+  <p>每增加一個 Base32 字元，Geohash 就多 5 個位元（切分成 32 個子格，交替 <code>8×4</code> 與 <code>4×8</code>）。因此在實務上，字串長度直接對應「格子的物理尺寸」：</p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>字元長度</th>
+          <th>位元配置 (lon / lat)</th>
+          <th>赤道格子尺寸 (寬 × 高)</th>
+          <th>25°N 近似尺寸 (寬 × 高)</th>
+          <th>常見查詢尺度</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="hl">4</td>
+          <td>10 / 10 (20 bit)</td>
+          <td>39.1 km × 19.5 km</td>
+          <td>35.4 km × 19.5 km</td>
+          <td>大都會區、跨城分區鍵</td>
+        </tr>
+        <tr>
+          <td class="hl">5</td>
+          <td>13 / 12 (25 bit)</td>
+          <td>4.89 km × 4.89 km</td>
+          <td>4.43 km × 4.89 km</td>
+          <td>外送平台 3–5 km 區域搜尋</td>
+        </tr>
+        <tr>
+          <td class="hl">6</td>
+          <td>15 / 15 (30 bit)</td>
+          <td>1.22 km × 0.61 km</td>
+          <td>1.11 km × 0.61 km</td>
+          <td>步行／附近 500 m–1 km 商家</td>
+        </tr>
+        <tr>
+          <td class="hl">7</td>
+          <td>18 / 17 (35 bit)</td>
+          <td>153 m × 153 m</td>
+          <td>138 m × 153 m</td>
+          <td>街區級定位、叫車上車點</td>
+        </tr>
+        <tr>
+          <td class="hl">8</td>
+          <td>20 / 20 (40 bit)</td>
+          <td>38.2 m × 19.1 m</td>
+          <td>34.6 m × 19.1 m</td>
+          <td>建築物／室內精細座標</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">Geohash 奇數長度時經度比緯度多 1 bit、格子接近正方形；偶數長度時經緯位元相等，在赤道呈現寬度為高度 2 倍的長方形。</p>
+
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">陷阱</span>高緯度經度收斂會讓 Geohash 格子嚴重變扁</div>
+    <p>地球是球體而非平面，每 1 度緯度約恆為 111.3 km，但每 1 度經度的地面距離必須乘上 <code>cos(lat)</code>。這代表同樣是 precision 6 的 Geohash，在新加坡（1.3°N）寬約 1.22 km，在倫敦（51.5°N）只剩約 0.76 km，到了赫爾辛基（60°N）更直接腰斬剩 0.61 km。寫死「某半徑永遠對某長度」的系統，跨高緯度地區上線時就會爆發覆蓋不足的漏查事故。</p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>Geohash 靠 Z-order 位元交錯把經緯度壓成具階層前綴特性的 Base32 字串，讓一維 B+Tree 能用前綴掃描快速過濾空間，但付出的代價是象限跳躍與高緯度寬度失真。
+  </div>
+</section>
+
+<!-- ============ 03 邊界問題、8 鄰格掃描與精度選型 ============ -->
+<section id="s3">
+  <div class="sec-head">
+    <span class="sec-num">03</span>
+    <h2>邊界問題、8 鄰格掃描與精度選型</h2>
+  </div>
+  <p class="sec-sub">相鄰兩點為何會擁有截然不同的前綴，以及如何在漏網（False Negative）與過度掃描（False Positive）間取得平衡。</p>
+    <p>把經緯度轉成 Geohash 後，最容易掉進的兩個實戰坑都跟<strong>「離散格子切線」</strong>有關。第一個是<strong>邊界問題（Edge Case / Boundary Discontinuity）</strong>：即使兩家店只相隔 30 公尺，只要它們恰好落在某條主要切線的兩側，Geohash 前綴可能在第 5 碼甚至更前面就分道揚鑣。若查詢只用 <code>WHERE geohash LIKE 'center_prefix%'</code> 掃描中心那一格，所有跨線的鄰近點都會被直接漏掉。</p>
+
+  <p>標準解法是<strong>「9 格掃描（Center + 8 Neighbors）」</strong>：先算出查詢點所在的中心 Geohash，再沿經緯位元網格各偏移 <code>±1</code> 推導出北、東北、東、東南、南、西南、西、西北共 8 個相鄰格子，把這 9 個前綴一起丟進索引做區間掃描（Filter），再對撈回的候選點計算精確 Haversine 距離（Refine）。</p>
+
+  <div class="geo-row">
+    <div class="geo-node">
+      <div class="nn">輸入查詢圓</div>
+      <div class="ns">(lat, lon, r)</div>
+    </div>
+    <span class="geo-arrow">▸</span>
+    <div class="geo-node accent">
+      <div class="nn">依 r 選精度 p</div>
+      <div class="ns">令單格略大於 r</div>
+    </div>
+    <span class="geo-arrow">▸</span>
+    <div class="geo-node">
+      <div class="nn">推導 9 格前綴</div>
+      <div class="ns">中心 + 8 鄰格</div>
+    </div>
+    <span class="geo-arrow">▸</span>
+    <div class="geo-node warn">
+      <div class="nn">索引區間掃描</div>
+      <div class="ns">Filter 粗篩候選</div>
+    </div>
+    <span class="geo-arrow">▸</span>
+    <div class="geo-node ok">
+      <div class="nn">距離精算排序</div>
+      <div class="ns">Refine 剔除四角</div>
+    </div>
+  </div>
+  <p class="cap">Geohash 附近查詢的完整五段管線：關鍵在第二步「依半徑選精度」，選錯精度不是讓第三步涵蓋不足（漏點），就是讓第四步撈出過多無關資料。</p>
+
+  <p>這引出第二個常被忽略的坑：<strong>格子大小（精度）必須跟著查詢半徑動態匹配</strong>。設單格較短邊為 <var>d</var>，當我們只掃中心格加外圍一圈（3×3 共 9 格）時，中心點最壞情況緊貼格子邊緣，此時 9 格能保證涵蓋的最大半徑就是 <var>d</var>：</p>
+
+  <div class="formula">r &le; min(cell_width, cell_height) &nbsp;⇒&nbsp; 9 格掃描保證 100% 召回（零漏網）</div>
+
+  <p>若格子選得<strong>太小</strong>（例如半徑 800 公尺卻用寬僅 140 公尺的 precision 7），3×3 總寬不過四百多公尺，即使掃了 9 格仍會嚴重漏查（False Negative）；反之若格子選得<strong>太大</strong>（例如半徑 300 公尺卻用 4.4 公里見方的 precision 5），9 格總面積逼近 200 平方公里，系統得從資料庫搬回成千上萬筆遠在數公里外的假陽性（False Positive），二次過濾的 CPU 與網路成本立刻失控。</p>
+    <div class="demo" id="demo-geohash">
+    <div class="demo-bar">
+      <span class="label">互動 · Geohash 平面查詢與 8 鄰格邊界實驗室</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;color:var(--text-2)">拖曳查詢圓或增刪點，實測邊界漏網與精度取捨</span>
+    </div>
+    <div class="demo-body">
+      <div class="geo-controls">
+        <div class="geo-ctrl-cluster">
+          <div class="seg" id="gh-mode-seg" role="group" aria-label="畫布操作模式">
+            <button type="button" data-gh-mode="drag" aria-pressed="true">拖曳查詢圓</button>
+            <button type="button" data-gh-mode="edit" aria-pressed="false">點擊增刪點</button>
+          </div>
+          <div class="seg" id="gh-scan-seg" role="group" aria-label="掃描格範圍">
+            <button type="button" data-gh-scan="neighbors9" aria-pressed="true">中心 + 8 鄰格 (9 格)</button>
+            <button type="button" data-gh-scan="center" aria-pressed="false">僅查中心格 (1 格)</button>
+          </div>
+        </div>
+        <div class="geo-ctrl-cluster">
+          <button type="button" class="btn" id="gh-btn-edge">移至邊界交界點</button>
+          <button type="button" class="btn" id="gh-btn-reset">重置</button>
+        </div>
+      </div>
+
+      <div class="geo-sliders">
+        <div class="geo-slider-item">
+          <div class="geo-slider-head">
+            <label for="gh-prec">Geohash 精度（字元數）</label>
+            <strong id="gh-prec-val">6 字元</strong>
+          </div>
+          <input type="range" id="gh-prec" min="5" max="7" step="1" value="6" />
+        </div>
+        <div class="geo-slider-item">
+          <div class="geo-slider-head">
+            <label for="gh-radius">查詢半徑 <var>r</var></label>
+            <strong id="gh-radius-val">0.45 km</strong>
+          </div>
+          <input type="range" id="gh-radius" min="0.15" max="1.10" step="0.05" value="0.45" />
+        </div>
+      </div>
+
+      <div class="geo-map-frame mode-drag" id="gh-map-frame">
+        <svg id="gh-svg" viewBox="0 0 640 400" style="width:100%;height:auto" role="img" aria-labelledby="gh-svg-title">
+          <title id="gh-svg-title">Geohash 平面地圖：顯示格網、掃描格子、查詢圓與各興趣點的命中狀態</title>
+          <rect x="0" y="0" width="640" height="400" fill="#fafaf9" />
+          <g id="gh-layer-grid"></g>
+          <g id="gh-layer-cells"></g>
+          <g id="gh-layer-circle"></g>
+          <g id="gh-layer-pois"></g>
+        </svg>
+      </div>
+
+      <div class="legend" style="margin-top:10px">
+        <span><i class="dot ns-ok"></i>命中（已掃描且 &le; r）</span>
+        <span><i class="dot ns-bad"></i>漏網（&le; r 但未被掃描）</span>
+        <span><i class="dot ns-lock"></i>假陽性（已掃描但 &gt; r）</span>
+        <span><i class="dot ns-idle"></i>未掃描（已剪枝略過）</span>
+        <span><i class="dot ns-wait"></i>中心格 / 鄰格掃描區</span>
+      </div>
+
+      <div class="geo-kpis">
+        <div class="geo-kpi-card is-ok" id="gh-kpi-hits-card">
+          <div class="kl">命中 / 真實範圍內</div>
+          <div class="kv" id="gh-kpi-hits">0 / 0</div>
+          <div class="ks" id="gh-kpi-recall">召回率 100%</div>
+        </div>
+        <div class="geo-kpi-card" id="gh-kpi-miss-card">
+          <div class="kl">漏網點 (False Neg.)</div>
+          <div class="kv" id="gh-kpi-miss">0</div>
+          <div class="ks" id="gh-kpi-miss-sub">無邊界遺漏</div>
+        </div>
+        <div class="geo-kpi-card" id="gh-kpi-cand-card">
+          <div class="kl">掃描候選 / 假陽性</div>
+          <div class="kv" id="gh-kpi-cand">0 / 0</div>
+          <div class="ks" id="gh-kpi-eff">粗篩命中率 0%</div>
+        </div>
+        <div class="geo-kpi-card is-accent" id="gh-kpi-cell-card">
+          <div class="kl">單格尺寸 / 掃描數</div>
+          <div class="kv" id="gh-kpi-cell">1.11×0.61 km</div>
+          <div class="ks" id="gh-kpi-center">中心：—</div>
+        </div>
+      </div>
+
+      <div class="geo-hash-panel" id="gh-hash-list">
+        <span class="geo-hash-label">掃描前綴：</span>
+      </div>
+
+      <div class="status-line" id="gh-status">
+        拖曳藍色查詢圓觀察 Geohash 格子邊界如何影響召回與假陽性；試著切換「僅查中心格」或調至精度 7 觀察漏網現象。
+      </div>
+    </div>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>Geohash 必須搭配「中心格 + 8 鄰格」解決相鄰點前綴突變的邊界問題，並依查詢半徑動態挑選略大於半徑的精度，才能同時避免漏查與假陽性爆炸。
+  </div>
+</section>
+
+<!-- ============ 04 Quadtree：依密度自適應切分空間 ============ -->
+<section id="s4">
+  <div class="sec-head">
+    <span class="sec-num">04</span>
+    <h2>Quadtree：依密度自適應切分空間</h2>
+  </div>
+  <p class="sec-sub">用「點多才分裂」解決真實世界極端偏態的空間分佈，對比固定精度格網的記憶體與查詢成本。</p>
+    <p>Geohash 的一大結構限制在於<strong>格網切分是全域均一且靜態的</strong>：為了讓東京新宿或台北信義區每格只包含幾十家餐廳而把精度開到 6 或 7，系統同時也把太平洋、中央山脈與人煙稀少的郊區切成同樣細碎的無數格子。真實世界的地理資料往往呈現極端偏態（Skewed Distribution）——90% 的 POI 擠在不到 5% 的都會面積裡。</p>
+
+  <p><strong>Quadtree（四叉樹）</strong>正是為了解決這個問題而生的<strong>密度自適應（Density-Adaptive）</strong>空間樹。它不預設固定深度，而是從涵蓋整個地圖的單一根節點出發，遵守一條極為簡潔的動態分裂規則：當某個葉節點儲存的點數超過容量上限 <var>C</var>（且尚未達到最大深度上限）時，才把該矩形對半切開成西北（NW）、東北（NE）、西南（SW）、東南（SE）四個子象限，並將原本的點重新分配下去。</p>
+
+  <p>執行範圍查詢（Range Query）或附近搜尋時，從根節點做深度優先走訪：<strong>凡是邊界框與查詢範圍不相交的子樹直接整枝剪掉</strong>，只進入相交的象限，直到抵達葉節點才取出候選點計算精確距離。若是「找最近的 <var>K</var> 個點（K-NN）」且目標葉節點內的數量不足 <var>K</var>，只需沿父指標（Parent Pointer）或兄弟連結往鄰近象限回溯擴展即可，完全不必靠人工猜測固定半徑。</p>
+
+  <p>然而，自適應結構同樣伴隨明確的工程代價：Quadtree 的切分形狀高度依賴資料分佈，<strong>適合常駐記憶體、讀多寫少的靜態或低頻更新 POI 索引</strong>（例如地圖商家搜尋，全量數億點往往幾 GB 記憶體就能裝下，重啟時從快照或資料庫重建）。一旦面對每秒數萬筆位置移動的高頻寫入，跨葉節點的刪插與空節點合併會帶來鎖競爭與樹結構抖動；此外，要把一棵不均勻的 Quadtree 跨多台機器做水平分片（Sharding），也比直接拿 Geohash 前綴當分片鍵複雜許多。</p>
+    <div class="demo" id="demo-quadtree">
+    <div class="demo-bar">
+      <span class="label">互動 · Quadtree 密度自適應分裂實驗室</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;color:var(--text-2)">點擊地圖增刪點或拖曳查詢框，觀察樹如何隨密度動態分裂</span>
+    </div>
+    <div class="demo-body">
+      <div class="geo-controls">
+        <div class="geo-ctrl-cluster">
+          <div class="seg" id="qt-dist-seg" role="group" aria-label="點位分佈預設">
+            <button type="button" data-qt-dist="urban" aria-pressed="true">都會聚集</button>
+            <button type="button" data-qt-dist="corridor" aria-pressed="false">雙熱區走廊</button>
+            <button type="button" data-qt-dist="uniform" aria-pressed="false">均勻分佈</button>
+          </div>
+          <div class="seg" id="qt-mode-seg" role="group" aria-label="Quadtree 操作模式">
+            <button type="button" data-qt-mode="edit" aria-pressed="true">點擊增刪點</button>
+            <button type="button" data-qt-mode="drag" aria-pressed="false">拖曳查詢框</button>
+          </div>
+        </div>
+        <div class="geo-ctrl-cluster">
+          <button type="button" class="btn" id="qt-btn-add10">+10 聚集點</button>
+          <button type="button" class="btn" id="qt-btn-reset">重置</button>
+        </div>
+      </div>
+
+      <div class="geo-sliders">
+        <div class="geo-slider-item">
+          <div class="geo-slider-head">
+            <label for="qt-cap">單格容量上限 <var>C</var></label>
+            <strong id="qt-cap-val">3 點</strong>
+          </div>
+          <input type="range" id="qt-cap" min="1" max="8" step="1" value="3" />
+        </div>
+        <div class="geo-slider-item">
+          <div class="geo-slider-head">
+            <label for="qt-depth">最大深度 <var>D</var></label>
+            <strong id="qt-depth-val">5 層</strong>
+          </div>
+          <input type="range" id="qt-depth" min="2" max="6" step="1" value="5" />
+        </div>
+        <div class="geo-slider-item">
+          <div class="geo-slider-head">
+            <label for="qt-qhalf">查詢框半寬</label>
+            <strong id="qt-qhalf-val">14 單位</strong>
+          </div>
+          <input type="range" id="qt-qhalf" min="6" max="26" step="2" value="14" />
+        </div>
+      </div>
+
+      <div class="geo-map-frame mode-edit" id="qt-map-frame">
+        <svg id="qt-svg" viewBox="0 0 640 360" style="width:100%;height:auto" role="img" aria-labelledby="qt-svg-title">
+          <title id="qt-svg-title">Quadtree 自適應分割畫布與各深度葉節點分佈對照</title>
+          <rect x="0" y="0" width="640" height="360" fill="#fafaf9" />
+          <g id="qt-layer-cells"></g>
+          <g id="qt-layer-query"></g>
+          <g id="qt-layer-points"></g>
+          <g id="qt-layer-stats"></g>
+        </svg>
+      </div>
+
+      <div class="legend" style="margin-top:10px">
+        <span><i class="dot ns-wait"></i>查詢框相交而造訪的葉節點</span>
+        <span><i class="dot ns-ok"></i>查詢框內命中點</span>
+        <span><i class="dot ns-lock"></i>造訪葉內候選但框外</span>
+        <span><i class="dot ns-idle"></i>未造訪之剪枝區域</span>
+      </div>
+
+      <div class="geo-kpis">
+        <div class="geo-kpi-card is-accent">
+          <div class="kl">葉節點 / 內部節點</div>
+          <div class="kv" id="qt-kpi-leaves">0 / 0</div>
+          <div class="ks" id="qt-kpi-depth">實際最深 0 層</div>
+        </div>
+        <div class="geo-kpi-card is-ok" id="qt-kpi-save-card">
+          <div class="kl">相較均一格網省格率</div>
+          <div class="kv" id="qt-kpi-save">0%</div>
+          <div class="ks" id="qt-kpi-uniform">同深度均一需 0 格</div>
+        </div>
+        <div class="geo-kpi-card">
+          <div class="kl">查詢造訪葉節點</div>
+          <div class="kv" id="qt-kpi-visit">0 葉</div>
+          <div class="ks" id="qt-kpi-uvisit">均一格網需掃 0 格</div>
+        </div>
+        <div class="geo-kpi-card">
+          <div class="kl">查詢命中 / 候選點</div>
+          <div class="kv" id="qt-kpi-hits">0 / 0</div>
+          <div class="ks" id="qt-kpi-cand">全圖共 0 點</div>
+        </div>
+      </div>
+
+      <div class="status-line" id="qt-status">
+        在左側地圖空白處點擊即可新增興趣點（點擊現有點可移除），觀察局部密度超過容量上限 C 時如何自動四分裂。
+      </div>
+    </div>
+  </div>
+
+  <div class="callout accent">
+    <div class="c-title"><span class="ic">關聯</span>Quadtree 與 Geohash 本質是同一棵樹的兩種表示法</div>
+    <p>若把一棵完整切到固定深度的 Quadtree 每個分支標上兩位元編號（<code>00</code>、<code>01</code>、<code>10</code>、<code>11</code>），從根走到葉節點串起來的位元序列，正是一條 Z-order（Morton）編碼！差別在於：Geohash 用「固定深度字串鍵」換取無狀態計算與輕鬆寫入任何一維資料庫；Quadtree 用「動態深度指標樹」換取偏態分佈下的空間節省與自然 K-NN 回溯。</p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>Quadtree 透過「超過容量上限才四分裂」讓密集區深切、稀疏區保留大格，在極端偏態的都會 POI 查詢下大幅節省空間，但適合常駐記憶體且讀多寫少的場景。
+  </div>
+</section>
+
+<!-- ============ 05 進階空間結構：R-Tree、S2 與 Uber H3 ============ -->
+<section id="s5">
+  <div class="sec-head">
+    <span class="sec-num">05</span>
+    <h2>進階空間結構：R-Tree、S2 與 Uber H3</h2>
+  </div>
+  <p class="sec-sub">跳出矩形與平面投影的限制：從多邊形原生索引到球面 Hilbert 曲線與等距六邊形格網。</p>
+    <p>Geohash 與 Quadtree 已經能覆蓋大半「靜態點位找附近」的需求，但一旦進入真實的大型地理系統，三個進階難題很快會浮現：<strong>（1）索引對象不再是點，而是道路折線與行政區多邊形</strong>；<strong>（2）跨全球營運時，平面經緯投影在高緯度與極區嚴重失真</strong>；<strong>（3）平台需要計算供需熱圖、動態定價或平滑 k-ring 擴散</strong>。這正是 R-Tree、Google S2 與 Uber H3 各自切入的戰場。</p>
+
+  <h3>1. R-Tree（與 GiST）：原生支援多邊形的空間平衡樹</h3>
+  <p>不同於 Geohash 或 Quadtree 把空間先切成互不重疊的固定格子，<strong>R-Tree</strong> 的核心是<strong>依資料物件本身去打包邊界</strong>。每個葉節點存放物件的<strong>最小外接矩形（MBR, Minimum Bounding Rectangle）</strong>，上層節點再用更大的 MBR 把子節點的矩形包起來，形成類似 B+Tree 的磁碟友善平衡樹。這讓 R-Tree 能原生索引點、線段與任意不規則多邊形（例如外送服務範圍的 Geofence）。它的主要弱點在於<strong>兄弟節點的 MBR 可能彼此重疊</strong>——查詢點若落在重疊區，必須同時探查多條分支；當資料頻繁位移或聚集時，MBR 膨脹會拖慢剪枝效率（實務上常採 <strong>R*-Tree</strong> 策略，在節點滿時優先重新插入部分節點以縮小重疊面積）。</p>
+
+  <h3>2. Google S2：球面立方體投影 + Hilbert 曲線</h3>
+  <p><strong>Google S2</strong> 直接放棄把地球攤平的經緯網格，改把單位球面投影到一個外接正方體的 6 個面上，先施加非線性修正（Quadratic Projection）讓每個面上的格子面積盡量均等，再於每面內部建置 Quadtree 並以<strong>Hilbert 曲線</strong>走訪，把任意一層（Level 0 到 30，最細達約 1 cm²）的格子壓成一個 <strong>64-bit 整數 Cell ID</strong>。承如第 2 節所述，Hilbert 曲線消除了 Z-order 的跨象限長跳躍，讓一塊任意形狀的球面區域（Region Covering）能被壓縮成極少數幾段連續的 64-bit 整數區間，在分散式 KV 儲存或大表範圍查詢中效能極佳。</p>
+
+  <h3>3. Uber H3：以六邊形解決「對角鄰居不等距」的熱圖系統</h3>
+  <p>在叫車、外送或微移動平台裡，工程師經常需要把城市切成網格，統計每一格的「司機供給 vs 乘客需求」，並往外擴散一圈（k-ring）平滑計算動態溢價（Surge Pricing）。如果用正方形格子，中心格到上下左右 4 個邊鄰居的距離是 <var>1.0</var>，到四個角鄰居的距離卻是 <var>1.414</var>（根號 2 倍），同樣叫「一圈鄰居」物理距離卻差了四成以上。<strong>Uber H3</strong> 把地球投影到正二十面體（20 個面）並以<strong>六邊形（Hexagon）</strong>建立 16 層階層格網（Resolution 0–15），徹底消除了鄰居不等距的問題。</p>
+
+  <div class="geo-figure">
+    <svg viewBox="0 0 680 232" style="width:100%;height:auto" role="img" aria-labelledby="svg-s5-title">
+      <title id="svg-s5-title">三角形、正方形與六邊形格網的鄰居中心距離對照</title>
+      <rect x="0" y="0" width="680" height="232" fill="#fafaf9" rx="6" />
+
+      <!-- Panel 1: Triangle -->
+      <rect x="14" y="14" width="206" height="204" fill="#ffffff" stroke="#dedcd8" rx="6" />
+      <text x="117" y="34" font-family="var(--sans)" font-size="12" font-weight="700" fill="#262a2f" text-anchor="middle">三角形格網</text>
+      <text x="117" y="50" font-family="var(--mono)" font-size="11" fill="#a8554f" text-anchor="middle">3 種鄰居距離（極不均勻）</text>
+      <!-- Center upward triangle & 3 edge neighbors -->
+      <polygon points="117,84 85,140 149,140" fill="#eef2f7" stroke="#3f6188" stroke-width="1.8" />
+      <!-- Bottom neighbor -->
+      <polygon points="85,140 149,140 117,196" fill="#fafaf9" stroke="#dedcd8" />
+      <!-- Left neighbor -->
+      <polygon points="117,84 85,140 53,84" fill="#fafaf9" stroke="#dedcd8" />
+      <!-- Right neighbor -->
+      <polygon points="117,84 149,140 181,84" fill="#fafaf9" stroke="#dedcd8" />
+      <!-- Vertex neighbor (far) -->
+      <polygon points="149,140 181,84 205,140" fill="#f6ecea" stroke="#a8554f" stroke-dasharray="3 2" />
+      <!-- Center dot & arrows -->
+      <circle cx="117" cy="121" r="3.5" fill="#3f6188" />
+      <line x1="117" y1="121" x2="117" y2="158" stroke="#4d7d68" stroke-width="1.6" />
+      <circle cx="117" cy="158" r="3" fill="#4d7d68" />
+      <line x1="117" y1="121" x2="178" y2="121" stroke="#a8554f" stroke-width="1.6" stroke-dasharray="3 2" />
+      <circle cx="178" cy="121" r="3" fill="#a8554f" />
+      <text x="117" y="210" font-family="var(--mono)" font-size="11" fill="#6b7078" text-anchor="middle">邊鄰近 3 個 / 點鄰近 9 個</text>
+
+      <!-- Panel 2: Square -->
+      <rect x="237" y="14" width="206" height="204" fill="#ffffff" stroke="#dedcd8" rx="6" />
+      <text x="340" y="34" font-family="var(--sans)" font-size="12" font-weight="700" fill="#262a2f" text-anchor="middle">正方形格網（Geohash / S2）</text>
+      <text x="340" y="50" font-family="var(--mono)" font-size="11" fill="#a3743e" text-anchor="middle">2 種距離：1.0× vs 1.414×</text>
+      <!-- 3x3 square grid centered at (340, 128), cell=40 -->
+      <g stroke="#dedcd8" fill="#fafaf9">
+        <rect x="280" y="68" width="40" height="40" />
+        <rect x="320" y="68" width="40" height="40" />
+        <rect x="360" y="68" width="40" height="40" fill="#f6f0e7" stroke="#a3743e" />
+        <rect x="280" y="108" width="40" height="40" />
+        <rect x="320" y="108" width="40" height="40" fill="#eef2f7" stroke="#3f6188" stroke-width="1.8" />
+        <rect x="360" y="108" width="40" height="40" fill="#eef4f1" stroke="#4d7d68" />
+        <rect x="280" y="148" width="40" height="40" />
+        <rect x="320" y="148" width="40" height="40" />
+        <rect x="360" y="148" width="40" height="40" />
+      </g>
+      <circle cx="340" cy="128" r="3.5" fill="#3f6188" />
+      <line x1="340" y1="128" x2="380" y2="128" stroke="#4d7d68" stroke-width="1.8" />
+      <circle cx="380" cy="128" r="3" fill="#4d7d68" />
+      <text x="364" y="142" font-family="var(--mono)" font-size="11" fill="#4d7d68">1.0</text>
+      <line x1="340" y1="128" x2="380" y2="88" stroke="#a3743e" stroke-width="1.8" stroke-dasharray="3 2" />
+      <circle cx="380" cy="88" r="3" fill="#a3743e" />
+      <text x="366" y="82" font-family="var(--mono)" font-size="11" fill="#a3743e">1.41</text>
+      <text x="340" y="210" font-family="var(--mono)" font-size="11" fill="#6b7078" text-anchor="middle">4 邊鄰居 + 4 角鄰居</text>
+
+      <!-- Panel 3: Hexagon -->
+      <rect x="460" y="14" width="206" height="204" fill="#ffffff" stroke="#dedcd8" rx="6" />
+      <text x="563" y="34" font-family="var(--sans)" font-size="12" font-weight="700" fill="#262a2f" text-anchor="middle">六邊形格網（Uber H3）</text>
+      <text x="563" y="50" font-family="var(--mono)" font-size="11" fill="#4d7d68" text-anchor="middle">唯一 1 種距離：6 鄰居全等距</text>
+      <!-- Pointy-top hex radius r=23, dx=sqrt(3)*23=39.8, dy=34.5 -->
+      <!-- Center hex at (563, 128) -->
+      <g stroke="#dedcd8" fill="#eef4f1" fill-opacity="0.55">
+        <!-- E (603,128) -->
+        <polygon points="603,105 623,116.5 623,139.5 603,151 583,139.5 583,116.5" />
+        <!-- W (523,128) -->
+        <polygon points="523,105 543,116.5 543,139.5 523,151 503,139.5 503,116.5" />
+        <!-- NE (583,93.5) -->
+        <polygon points="583,70.5 603,82 603,105 583,116.5 563,105 563,82" />
+        <!-- NW (543,93.5) -->
+        <polygon points="543,70.5 563,82 563,105 543,116.5 523,105 523,82" />
+        <!-- SE (583,162.5) -->
+        <polygon points="583,139.5 603,151 603,174 583,185.5 563,174 563,151" />
+        <!-- SW (543,162.5) -->
+        <polygon points="543,139.5 563,151 563,174 543,185.5 523,174 523,151" />
+      </g>
+      <!-- Center hex -->
+      <polygon points="563,105 583,116.5 583,139.5 563,151 543,139.5 543,116.5" fill="#eef2f7" stroke="#3f6188" stroke-width="1.8" />
+      <!-- Equal spokes to all 6 neighbors -->
+      <g stroke="#4d7d68" stroke-width="1.5">
+        <line x1="563" y1="128" x2="603" y2="128" />
+        <line x1="563" y1="128" x2="523" y2="128" />
+        <line x1="563" y1="128" x2="583" y2="93.5" />
+        <line x1="563" y1="128" x2="543" y2="93.5" />
+        <line x1="563" y1="128" x2="583" y2="162.5" />
+        <line x1="563" y1="128" x2="543" y2="162.5" />
+      </g>
+      <circle cx="563" cy="128" r="3.5" fill="#3f6188" />
+      <g fill="#4d7d68">
+        <circle cx="603" cy="128" r="2.8" /><circle cx="523" cy="128" r="2.8" />
+        <circle cx="583" cy="93.5" r="2.8" /><circle cx="543" cy="93.5" r="2.8" />
+        <circle cx="583" cy="162.5" r="2.8" /><circle cx="543" cy="162.5" r="2.8" />
+      </g>
+      <text x="563" y="210" font-family="var(--mono)" font-size="11" fill="#4d7d68" text-anchor="middle">全部 6 鄰居皆為 1.0×</text>
+    </svg>
+  </div>
+  <p class="cap">六邊形是平面密鋪中唯一所有鄰居皆共用邊、且中心距完全相等的形狀，讓 k-ring 擴散最逼近圓形；但換來的幾何代價見下文。</p>
+
+  <p>不過 H3 並非無痛銀彈，設計上必須承擔兩個幾何折衷：第一，<strong>六邊形無法被子六邊形「嚴格完美切分」</strong>（Aperture-7 切分下，7 個子六邊形會略微突出父六邊形的鋸齒邊界），因此父子階層只能做「近似包含」，無法像 S2 或 Geohash 那樣保證子格 100% 嚴格落在父格內；第二，根據尤拉多面體公式，純用六邊形無法密鋪整顆球面，每一層解析度都必然存在 <strong>12 個五邊形（Pentagon）</strong>（H3 刻意將它們旋轉安置在海洋上，以避開多數陸地都會區）。</p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>結構</th>
+          <th>空間形狀與編碼</th>
+          <th>密度自適應</th>
+          <th>支援多邊形</th>
+          <th>父子嚴格包含</th>
+          <th>鄰居等距性</th>
+          <th>代表用途</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="hl">Geohash</td>
+          <td>經緯矩形 / Base32</td>
+          <td>否（均一）</td>
+          <td>弱（僅點）</td>
+          <td>是</td>
+          <td>差（高緯度變扁）</td>
+          <td>Redis GEO、輕量前綴查詢</td>
+        </tr>
+        <tr>
+          <td class="hl">Quadtree</td>
+          <td>動態矩形 / 指標樹</td>
+          <td>是（核心優勢）</td>
+          <td>中（可存邊界）</td>
+          <td>是</td>
+          <td>中（跨層鄰居尺寸異）</td>
+          <td>記憶體 POI 搜尋、遊戲碰撞</td>
+        </tr>
+        <tr>
+          <td class="hl">R-Tree / GiST</td>
+          <td>物件 MBR / 平衡樹</td>
+          <td>是（依物件）</td>
+          <td>強（原生）</td>
+          <td>—（MBR 包裹）</td>
+          <td>—</td>
+          <td>PostGIS、地理圍欄、GIS</td>
+        </tr>
+        <tr>
+          <td class="hl">Google S2</td>
+          <td>球面四邊形 / 64-bit Hilbert</td>
+          <td>可（多層混編）</td>
+          <td>強（精確覆蓋）</td>
+          <td>是</td>
+          <td>中（正方形 1 vs 1.41）</td>
+          <td>全球地圖、精確球面圍欄</td>
+        </tr>
+        <tr>
+          <td class="hl">Uber H3</td>
+          <td>球面六邊形 / 64-bit Index</td>
+          <td>可（多層混編）</td>
+          <td>中（六邊形逼近）</td>
+          <td>否（近似包含）</td>
+          <td>極佳（6 鄰居等距）</td>
+          <td>熱圖聚合、動態定價、區域分析</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">五種主流空間結構沒有絕對贏家：要嚴格多邊形交集選 R-Tree 或 S2，要空間統計與等距平滑選 H3，要直接掛在既有有序索引上選 Geohash。</p>
+
+  <div class="oneliner">
+    <b>一句話答法</b>R-Tree 用 MBR 原生索引多邊形，S2 用球面立方體加 Hilbert 曲線消弭極區變形，H3 用六邊形換取 6 鄰居等距的聚合優勢（代價是近似包含與 12 個五邊形特例）。
+  </div>
+</section>
+
+<!-- ============ 06 主流系統實作對照 ============ -->
+<section id="s6">
+  <div class="sec-head">
+    <span class="sec-num">06</span>
+    <h2>主流系統實作對照：Redis GEO、PostGIS 與 Elasticsearch</h2>
+  </div>
+  <p class="sec-sub">紙上結構落到生產資料庫與搜尋引擎後的真實實作、索引地雷與適用邊界。</p>
+    <p>在系統設計面試裡，很少需要從零手寫一棵 R-Tree 或 H3 引擎，更常被追問的是：<strong>「Redis GEO、PostGIS 與 Elasticsearch 底層分別用什麼索引？各自什麼時候會撞牆？」</strong>理解它們底層資料結構的差異，就能精準對應實務選型。</p>
+
+  <h3>1. Redis GEO：借殼 ZSET 的 52-bit Geohash</h3>
+  <p>Redis 並沒有為地理資料發明全新的底層資料結構——<code>GEOADD</code> 其實就是把經緯度以 Web Mercator 投影範圍（緯度限制在 <code>±85.05112878°</code> 之間）編成一個 <strong>52-bit 無號整數 Geohash</strong>，當成 <code>score</code> 存進標準的 <strong>Sorted Set（<code>ZSET</code>）</strong>。執行 <code>GEOSEARCH</code>（舊版 <code>GEORADIUS</code>）時，Redis 會先依查詢半徑動態挑出對應的位元深度，算出中心格與 8 個鄰格共 9 組 52-bit 整數區間，在 Skip List 上各做一次 <code>ZRANGEBYSCORE</code> 撈出候選點，再於記憶體內逐筆算 Haversine 精確距離並排序。</p>
+  <p>這讓 Redis GEO 具備<strong>亞毫秒級延遲</strong>與極低的維運門檻，非常適合高 QPS 的單點附近查詢（例如熱門快取層的附近門市）。它的天花板同樣鮮明：<strong>只支援點（無法存多邊形）</strong>、<strong>無法在索引層結合多條件篩選</strong>（例如「附近 2 公里內且營業中、評分高於 4.5」只能先把範圍內全部點拉出來再於應用層過濾）、受限於單機記憶體容量，且單一巨大的 <code>ZSET</code> Key 無法跨 Redis Cluster 節點自動拆片。</p>
+
+  <h3>2. PostGIS：基於 GiST（R-Tree）的全功能空間資料庫</h3>
+  <p>PostgreSQL 的 <strong>PostGIS</strong> 擴充透過 <strong>GiST（Generalized Search Tree）</strong> 實作平衡多路 R-Tree，並在葉節點儲存每個幾何物件的 MBR 外接矩形。它原生支援 <code>POINT</code>、<code>LINESTRING</code>、<code>POLYGON</code> 與複雜多邊形集合，能直接以單條 SQL 完成「點是否在服務圍欄內（<code>ST_Contains</code>）」、「兩條路線是否交會（<code>ST_Intersects</code>）」以及搭配業務表做 ACID 交易與 Join。</p>
+  <p>PostGIS 提供兩種資料型別供取捨：<strong><code>geometry</code></strong> 在平面笛卡兒座標系運算，速度快但須謹慎挑選投影座標（SRID）否則長距離會失真；<strong><code>geography</code></strong> 直接在地球橢球面上計算大圓距離（單位直接是公尺），全球跨區準確無虞，但運算開銷較高且支援函式略少。</p>
+
+  <pre class="mermaid">
+sequenceDiagram
+    participant App as 應用服務
+    participant Plan as 查詢規劃器
+    participant GiST as GiST 索引
+    participant Heap as 資料頁
+    App->>Plan: ST_DWithin(geom, pt, 1000)
+    Plan->>GiST: 轉成外接框條件粗篩
+    GiST-->>Plan: 回傳少量候選 TID
+    Plan->>Heap: 讀取候選列算精確距離
+    Heap-->>App: 過濾四角後回傳結果
+    Note over App,Heap: 若誤寫 ST_Distance 小於 1000 則跳過 GiST 全表掃描
+  </pre>
+  <p class="cap">PostGIS 透過 ST_DWithin 自動插入 && 外接矩形索引條件（Filter），再回 Heap 做精確球面距離過濾（Refine）；誤用 ST_Distance 會讓整個 GiST 索引形同虛設。</p>
+
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">陷阱</span>PostGIS 面試必考地雷：ST_Distance 寫在 WHERE 會讓索引失效</div>
+    <p><code>WHERE ST_Distance(location, pt) &lt; 1000</code> 迫使 PostgreSQL 對每一列先呼叫函式才能比較大小，<strong>完全無法觸發 GiST 索引</strong>，導致全表掃描。正確寫法一律是 <code>WHERE ST_DWithin(location, pt, 1000)</code>——它會先對點向外膨脹一個半徑 1000 公尺的 bounding box 走 GiST 索引粗篩，再對少數候選列精算距離，效能差距常在數百倍以上。</p>
+  </div>
+
+  <h3>3. Elasticsearch：BKD-Tree 與多維複合搜尋</h3>
+  <p>許多面試者仍停留在「Elasticsearch 用 Geohash 前綴樹索引座標」的舊印象，但從 ES 5.0 起，底層 Lucene 針對 <code>geo_point</code>（以及後續的 <code>geo_shape</code>）已全面改採 <strong>BKD-Tree（Block K-D Tree）</strong>。BKD-Tree 把二維座標（或更高維數值）遞迴切成區塊並打包成磁碟友善的固定大小葉節點，在空間壓縮率、範圍剪枝速度與多邊形查詢效能上都顯著優於舊式 Geohash 前綴樹。</p>
+  <p>Elasticsearch 真正的殺手鐧不在「純座標比 Redis 更快」，而在於<strong>把地理過濾與全文檢索、結構化屬性與即時聚合無縫合體</strong>：同一條查詢可同時執行「關鍵字搜尋『拉麵』＋ 距離 3 公里內 ＋ 價格區間 ＋ 依綜合相關度與距離加權排序」，還能透過 <code>geohash_grid</code> 或 <code>geohex_grid</code>（原生 Uber H3）聚合直接輸出地圖縮放所需的叢集點數。它的弱點則是<strong>不適合高頻即時點位覆寫</strong>——Lucene 的不可變 Segment 架構在頻繁更新文件時會累積大量 Tombstone 與 Merge I/O，且有 Refresh Interval 的近即時（Near Real-Time）延遲。</p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>比較維度</th>
+          <th>Redis GEO</th>
+          <th>PostGIS (GiST / R-Tree)</th>
+          <th>Elasticsearch (BKD-Tree)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>底層索引結構</td>
+          <td>ZSET + 52-bit Geohash</td>
+          <td>GiST（R-Tree 變體） / SP-GiST</td>
+          <td>Lucene BKD-Tree + H3/Geohash 聚合</td>
+        </tr>
+        <tr>
+          <td>支援幾何型別</td>
+          <td>僅點（Point）</td>
+          <td>點、線、多邊形、3D（最完整）</td>
+          <td><code>geo_point</code>、<code>geo_shape</code></td>
+        </tr>
+        <tr>
+          <td>複合查詢與全文</td>
+          <td>弱（需應用層二次過濾）</td>
+          <td>強（完整 SQL Join 與交易）</td>
+          <td>極強（全文＋多維篩選＋距離打分）</td>
+        </tr>
+        <tr>
+          <td>讀取延遲</td>
+          <td class="hl">亞毫秒（全記憶體）</td>
+          <td>毫秒～數十毫秒（SSD/Buffer Pool）</td>
+          <td>數毫秒～數十毫秒（分散式分片）</td>
+        </tr>
+        <tr>
+          <td>寫入與擴展性</td>
+          <td>高頻寫入佳，但單 Key 受限單節點</td>
+          <td>支援 ACID，單寫主節點擴展有限</td>
+          <td>水平分片容易，但不利高頻覆寫</td>
+        </tr>
+        <tr>
+          <td>最佳適用場景</td>
+          <td>低延遲純點附近快取、輕量半徑查</td>
+          <td>地理圍欄、權威主庫、多邊形空間計算</td>
+          <td>外送／商家複合搜尋、地圖熱圖聚合</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">三大系統各據一方：工程上常見「PostGIS 當權威主庫 + CDC 同步至 Elasticsearch 服務複合搜尋，或同步至 Redis GEO 服務高 QPS 單點熱查」的混搭架構。</p>
+
+  <div class="oneliner">
+    <b>一句話答法</b>Redis GEO 用 ZSET 存 52-bit Geohash 換亞毫秒純點查詢，PostGIS 用 GiST R-Tree 撐起多邊形與 ACID 主庫，Elasticsearch 用 BKD-Tree 與 H3 聚合稱霸多條件複合搜尋。
+  </div>
+</section>
+
+<!-- ============ 07 面試架構選型與實戰陷阱 ============ -->
+<section id="s7">
+  <div class="sec-head">
+    <span class="sec-num">07</span>
+    <h2>面試架構選型與實戰陷阱</h2>
+  </div>
+  <p class="sec-sub">從需求維度快速定錨空間索引方案，並掌握 K-NN 擴圈、熱點分片與跨換日線等高頻追問。</p>
+    <p>面對「設計附近餐廳（Yelp / Google Maps）」、「設計地理圍欄（Geofencing）」或「設計城市供需熱圖」等面試題，切忌背誦單一答案，而是沿著<strong>幾何型別、複合條件、聚合需求與寫入頻率</strong>四條軸線逐層收斂：</p>
+
+  <pre class="mermaid">
+flowchart LR
+    Q[地理空間查詢需求] --> A{需多邊形或線段?}
+    A -->|是| PG[PostGIS GiST / S2]
+    A -->|否 僅點位| B{需全文或多維篩選?}
+    B -->|是| ES[Elasticsearch BKD]
+    B -->|否| C{需等距熱圖聚合?}
+    C -->|是| H3[Uber H3 六邊形]
+    C -->|否| D{極低延遲或自建?}
+    D -->|現成快取| RD[Redis GEO ZSET]
+    D -->|極度偏態靜態 POI| QT[記憶體 Quadtree]
+  </pre>
+  <p class="cap">空間索引選型路徑：先確認是否涉及多邊形與複合條件，再依聚合需求與延遲預算決定落點，必要時以主庫搭配搜尋或快取層分工。</p>
+
+  <h3>面試高頻追問與實戰陷阱</h3>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>高頻追問</th>
+          <th>常見誤區</th>
+          <th>高分架構解</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="hl">K-NN 查詢（找最近 10 間，不給固定半徑）</td>
+          <td>直接寫死 50 公里大圓再排序，市中心一次撈出十萬筆打爆記憶體。</td>
+          <td>在 Geohash 上採<strong>指數擴圈</strong>（例如 500 m → 2 km → 8 km → 30 km，湊滿 <var>K</var> 筆即停）；在 R-Tree／Quadtree 上則用 <strong>Best-First Min-Heap</strong> 依節點到查詢點的最短距離 <code>MINDIST</code> 漸進展開。</td>
+        </tr>
+        <tr>
+          <td class="hl">都會熱點分片（Hot Shard）</td>
+          <td>直接把 4 碼 Geohash 當成資料庫 Shard Key，導致東京或曼哈頓一格撐爆單一節點。</td>
+          <td>高密區以<strong>讀副本（Read Replicas）＋快取</strong>分攤讀取；寫入分片則可採自適應 Quadtree 葉範圍切分，或在固定精度格網鍵上附加雜湊桶再由查詢端扇出合併。</td>
+        </tr>
+        <tr>
+          <td class="hl">跨 180° 換日線與兩極</td>
+          <td>直接比對 <code>lon BETWEEN lon_min AND lon_max</code>，在斐濟或白令海峽因 +179.9° 跳至 -179.9° 查詢崩壞。</td>
+          <td>平面格網必須拆成 <code>[lon_min, 180] UNION [-180, lon_max]</code> 兩段區間並對鄰格做經度模數環繞；跨全球精確覆蓋則優先選原生球面運算的 <strong>Google S2</strong> 或 <strong>Uber H3</strong>。</td>
+        </tr>
+        <tr>
+          <td class="hl">靜態 POI vs 高頻移動點</td>
+          <td>把每秒更新數萬次的司機定位直接灌進 Elasticsearch 或頻繁重建 Quadtree，拖垮 I/O 與鎖。</td>
+          <td>靜態商家（讀多寫少）放 PostGIS／ES／記憶體 Quadtree 並配長效快取；高頻移動物件須改以記憶體空間雜湊、TTL 淘汰與分區更新處理（架構細節見「即時位置追蹤」篇）。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">能把「基本索引原理」延伸到 K-NN 擴圈、偏態熱點分片與換日線邊界，通常就是面試從及格邁向資深評級的分水嶺。</p>
+
+  <div class="callout accent">
+    <div class="c-title"><span class="ic">架構習慣</span>別忘記「空間索引」只是查詢鏈路的一半</div>
+    <p>在真實生產系統裡，空間索引只負責把候選 ID 集合快速縮小到數十至數百筆。緊接在後的資料載入（從快取或主庫撈出商家詳情）、即時營業狀態過濾、個人化排序與分頁一致性，往往比索引本身更決定 P99 延遲；因此在系統設計估算時，務必把「粗篩候選數上限」當成保護下游的硬護欄。</p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>沒有通吃的空間索引：多邊形與 ACID 交給 PostGIS GiST，複合全文搜尋交給 Elasticsearch BKD-Tree，熱圖與動態定價交給 H3，純點低延遲交給 Redis GEO，再依 K-NN 擴圈與熱點分片守住 P99。
+  </div>
+</section>
