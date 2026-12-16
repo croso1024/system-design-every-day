@@ -1,0 +1,785 @@
+<script>
+(function () {
+  "use strict";
+
+  /* (1) 常數與參數表 */
+  var NET_INDEX_LAG_SEC = 0.5;
+  var RAW_POINT_BYTES = 64;
+  var COMPRESSED_POINT_BYTES = 8;
+  var CITY_ACTIVE_AREA_KM2 = 400;
+  var SAMPLE_COUNT = 24;
+  var SAMPLE_INTERVAL_SEC = 3;
+  var FENCE_RADIUS_M = 120;
+
+  var INDEX_PRESETS = {
+    ride:     { objects: 100000, intervalSec: 4,  cellM: 600,  queryRadiusM: 1500, speedKmh: 40 },
+    fleet:    { objects: 40000,  intervalSec: 30, cellM: 1200, queryRadiusM: 3000, speedKmh: 65 },
+    delivery: { objects: 180000, intervalSec: 3,  cellM: 400,  queryRadiusM: 1000, speedKmh: 25 }
+  };
+
+  var GEOFENCE_DEFAULT = {
+    traj: "edge",
+    offsetM: 0,
+    noiseM: 20,
+    hystM: 20,
+    dwellN: 3
+  };
+
+  /* 確定性軌道基底（相對圍籬邊界 R=120m 的有號距離，負值代表在圍籬內部） */
+  var TRAJ_BASE = {
+    edge:   [-4, -3, -5, -2, -4, -3, -6, -2, -5, -3, -4, -2, -5, -3, -4, -2, -6, -3, -4, -2, -5, -3, -4, -3],
+    cross:  [34, 24, 14, 7, 3, -2, -6, -14, -22, -28, -30, -28, -24, -18, -10, -4, 2, 6, 12, 20, 30, 38, 44, 50],
+    canyon: [20, 12, 6, -2, -8, -12, -10, -14, -12, -8, -10, -14, -12, -10, -6, -12, -8, -14, -10, -6, -10, -12, -8, -10]
+  };
+
+  /* 城市峽谷模式額外多路徑突刺（公尺） */
+  var CANYON_SPIKES = [0, 0, -14, 0, 22, 0, 0, 26, 0, -12, 24, 0, 0, 20, 0, 28, 0, 0, 22, 0, -10, 25, 0, 0];
+
+  /* (2) compute* 純函式 */
+  function clampNum(v, lo, hi, fallback) {
+    var n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    if (n < lo) return lo;
+    if (n > hi) return hi;
+    return n;
+  }
+
+  /* 確定性雜湊，每次位元運算後轉回無號整數避免負值 */
+  function seededUnit(idx, salt) {
+    var x = ((idx + 1) * 2654435761 + salt * 1597334677) >>> 0;
+    x = (x ^ (x >>> 15)) >>> 0;
+    x = Math.imul(x, 2246822519) >>> 0;
+    x = (x ^ (x >>> 13)) >>> 0;
+    return (x % 10000) / 10000;
+  }
+
+  // @probe fn       computeIndexLoad
+  // @probe baseline {"objects":100000,"intervalSec":4,"cellM":600,"queryRadiusM":1500,"speedKmh":40}
+  // @probe sweep    {"objects":[5000,500000],"intervalSec":[1,60],"cellM":[200,2000],"queryRadiusM":[500,5000],"speedKmh":[10,90]}
+  function computeIndexLoad(p) {
+    var objects = clampNum(p && p.objects, 5000, 500000, 100000);
+    var intervalSec = clampNum(p && p.intervalSec, 1, 60, 4);
+    var cellM = clampNum(p && p.cellM, 200, 2000, 600);
+    var queryRadiusM = clampNum(p && p.queryRadiusM, 500, 5000, 1500);
+    var speedKmh = clampNum(p && p.speedKmh, 10, 90, 40);
+
+    var writeQps = Math.round(objects / intervalSec);
+    var speedMs = speedKmh / 3.6;
+    var stepDistM = speedMs * intervalSec;
+
+    /* 均勻格網內隨機方向前進 stepDistM 時的跨格近似機率 */
+    var rawCrossProb = (4 / Math.PI) * (stepDistM / cellM) - (stepDistM * stepDistM) / (Math.PI * cellM * cellM);
+    var crossProb = stepDistM >= cellM ? 1 : Math.max(0, Math.min(1, rawCrossProb));
+    var sameCellHitPct = Math.round((1 - crossProb) * 1000) / 10;
+    var cellMovePerSec = Math.round(writeQps * crossProb);
+
+    var ringK = Math.ceil(queryRadiusM / cellM);
+    var gridSide = 2 * ringK + 1;
+    var cellsScanned = gridSide * gridSide;
+
+    var circleAreaKm2 = (Math.PI * queryRadiusM * queryRadiusM) / 1000000;
+    var scannedAreaKm2 = (cellsScanned * cellM * cellM) / 1000000;
+    var coverageEfficiencyPct = Math.min(100, Math.round((circleAreaKm2 / scannedAreaKm2) * 100));
+
+    var densityPerKm2 = objects / CITY_ACTIVE_AREA_KM2;
+    var estCandidates = Math.max(1, Math.round(densityPerKm2 * scannedAreaKm2));
+    var estInCircle = Math.max(1, Math.round(densityPerKm2 * circleAreaKm2));
+
+    var maxDriftM = Math.round(speedMs * (intervalSec + NET_INDEX_LAG_SEC));
+
+    var pointsPerDay = (objects * 86400) / intervalSec;
+    var rawGbPerDay = Math.round(((pointsPerDay * RAW_POINT_BYTES) / 1000000000) * 10) / 10;
+    var compressedGbPerDay = Math.round(((pointsPerDay * COMPRESSED_POINT_BYTES) / 1000000000) * 10) / 10;
+
+    /* 單台裝置每日定位取樣與行動網路 RRC 喚醒估計耗電（mAh，以每日活躍 10 小時估算） */
+    var activeSecPerDay = 36000;
+    var wakesPerDay = activeSecPerDay / intervalSec;
+    var rrcDutyRatio = Math.min(1, 5 / intervalSec);
+    var gpsMah = 180 * Math.min(1, 3 / intervalSec) + 90;
+    var radioMah = 320 * rrcDutyRatio + (wakesPerDay * 0.008);
+    var batteryMahPerDay = Math.round(gpsMah + radioMah);
+
+    var qpsTone = writeQps > 80000 ? "bad" : (writeQps > 30000 ? "warn" : "ok");
+    var moveTone = cellMovePerSec > 18000 ? "bad" : (cellMovePerSec > 6000 ? "warn" : "ok");
+    var scanTone = cellsScanned > 49 ? "bad" : (cellsScanned > 25 ? "warn" : "ok");
+    var driftTone = maxDriftM > 220 ? "bad" : (maxDriftM > 100 ? "warn" : "ok");
+    var storageTone = rawGbPerDay > 400 ? "bad" : (rawGbPerDay > 150 ? "warn" : "ok");
+    var batteryTone = batteryMahPerDay > 520 ? "bad" : (batteryMahPerDay > 340 ? "warn" : "ok");
+
+    var radiusToCellRatio = Math.round((queryRadiusM / cellM) * 100) / 100;
+
+    return {
+      writeQps: writeQps,
+      sameCellHitPct: sameCellHitPct,
+      cellMovePerSec: cellMovePerSec,
+      ringK: ringK,
+      gridSide: gridSide,
+      cellsScanned: cellsScanned,
+      coverageEfficiencyPct: coverageEfficiencyPct,
+      estCandidates: estCandidates,
+      estInCircle: estInCircle,
+      maxDriftM: maxDriftM,
+      rawGbPerDay: rawGbPerDay,
+      compressedGbPerDay: compressedGbPerDay,
+      batteryMahPerDay: batteryMahPerDay,
+      radiusToCellRatio: radiusToCellRatio,
+      qpsTone: qpsTone,
+      moveTone: moveTone,
+      scanTone: scanTone,
+      driftTone: driftTone,
+      storageTone: storageTone,
+      batteryTone: batteryTone
+    };
+  }
+
+  // @probe fn       computeGeofenceCompare
+  // @probe baseline {"traj":"edge","offsetM":0,"noiseM":20,"hystM":20,"dwellN":3}
+  // @probe sweep    {"traj":["edge","cross","canyon"],"offsetM":[-50,50],"noiseM":[0,45],"hystM":[5,45],"dwellN":[1,5]}
+  function computeGeofenceCompare(p) {
+    var trajKey = (p && TRAJ_BASE[p.traj]) ? p.traj : "edge";
+    var offsetM = clampNum(p && p.offsetM, -50, 50, 0);
+    var noiseM = clampNum(p && p.noiseM, 0, 45, 20);
+    var hystM = clampNum(p && p.hystM, 5, 45, 20);
+    var dwellN = Math.round(clampNum(p && p.dwellN, 1, 5, 3));
+
+    var base = TRAJ_BASE[trajKey];
+    var salt = trajKey === "edge" ? 17 : (trajKey === "cross" ? 41 : 73);
+
+    var enterRadiusM = FENCE_RADIUS_M;
+    var exitRadiusM = FENCE_RADIUS_M + hystM;
+
+    var trueDistances = [];
+    var measuredDistances = [];
+    var lateralOffsets = [];
+
+    var trueState = "OUTSIDE";
+    var expectedTrueEvents = 0;
+
+    var naiveState = "OUTSIDE";
+    var naiveEvents = 0;
+    var naiveInsideCount = 0;
+    var naiveTimeline = [];
+
+    var guardState = "OUTSIDE";
+    var enterStreak = 0;
+    var exitStreak = 0;
+    var guardedEvents = 0;
+    var guardedInsideCount = 0;
+    var guardedPendingCount = 0;
+    var guardedTimeline = [];
+
+    for (var i = 0; i < SAMPLE_COUNT; i += 1) {
+      var trueRel = base[i] + offsetM;
+      var trueDist = Math.max(10, FENCE_RADIUS_M + trueRel);
+      trueDistances.push(Math.round(trueDist * 10) / 10);
+
+      var nextTrueState = trueDist <= enterRadiusM ? "INSIDE" : "OUTSIDE";
+      if (i > 0 && nextTrueState !== trueState) {
+        expectedTrueEvents += 1;
+      }
+      trueState = nextTrueState;
+
+      /* 雙極確定性雜訊加上城市峽谷突刺 */
+      var u1 = seededUnit(i, salt);
+      var u2 = seededUnit(i, salt + 19);
+      var jitter = (u1 * 2 - 1) * noiseM;
+      var spike = trajKey === "canyon" ? CANYON_SPIKES[i] * (noiseM / 20) : 0;
+      var measDist = Math.max(8, trueDist + jitter + spike);
+      measuredDistances.push(Math.round(measDist * 10) / 10);
+
+      var latY = Math.round(((u2 * 2 - 1) * 44) * 10) / 10;
+      lateralOffsets.push(latY);
+
+      /* 左欄：天真單一門檻（d <= R） */
+      var nextNaive = measDist <= enterRadiusM ? "INSIDE" : "OUTSIDE";
+      var naiveFlipped = false;
+      if (i === 0) {
+        naiveState = nextNaive;
+      } else if (nextNaive !== naiveState) {
+        naiveEvents += 1;
+        naiveFlipped = true;
+        naiveState = nextNaive;
+      }
+      if (naiveState === "INSIDE") naiveInsideCount += 1;
+      naiveTimeline.push({
+        state: naiveState,
+        flipped: naiveFlipped,
+        dist: Math.round(measDist)
+      });
+
+      /* 右欄：遲滯門檻 + 連續確認（R_in = R, R_out = R + hyst, streak >= K） */
+      var confirmed = false;
+      var displayPhase = guardState;
+      if (i === 0) {
+        guardState = measDist <= enterRadiusM ? "INSIDE" : "OUTSIDE";
+        displayPhase = guardState;
+      } else if (guardState === "OUTSIDE") {
+        if (measDist <= enterRadiusM) {
+          enterStreak += 1;
+          if (enterStreak >= dwellN) {
+            guardState = "INSIDE";
+            enterStreak = 0;
+            guardedEvents += 1;
+            confirmed = true;
+            displayPhase = "INSIDE";
+          } else {
+            displayPhase = "PENDING";
+            guardedPendingCount += 1;
+          }
+        } else {
+          enterStreak = 0;
+          displayPhase = "OUTSIDE";
+        }
+      } else {
+        if (measDist > exitRadiusM) {
+          exitStreak += 1;
+          if (exitStreak >= dwellN) {
+            guardState = "OUTSIDE";
+            exitStreak = 0;
+            guardedEvents += 1;
+            confirmed = true;
+            displayPhase = "OUTSIDE";
+          } else {
+            displayPhase = "PENDING";
+            guardedPendingCount += 1;
+          }
+        } else {
+          exitStreak = 0;
+          displayPhase = "INSIDE";
+        }
+      }
+
+      if (guardState === "INSIDE") guardedInsideCount += 1;
+      guardedTimeline.push({
+        state: guardState,
+        phase: displayPhase,
+        confirmed: confirmed,
+        dist: Math.round(measDist)
+      });
+    }
+
+    var naiveFalseFlips = Math.max(0, naiveEvents - expectedTrueEvents);
+    var guardedFalseFlips = Math.max(0, guardedEvents - expectedTrueEvents);
+    var suppressionPct = naiveFalseFlips > 0
+      ? Math.max(0, Math.round(((naiveFalseFlips - guardedFalseFlips) / naiveFalseFlips) * 100))
+      : 100;
+    var confirmDelaySec = dwellN * SAMPLE_INTERVAL_SEC;
+    var meanMeasuredDist = Math.round(
+      measuredDistances.reduce(function (acc, v) { return acc + v; }, 0) / SAMPLE_COUNT
+    );
+
+    return {
+      enterRadiusM: enterRadiusM,
+      exitRadiusM: exitRadiusM,
+      expectedTrueEvents: expectedTrueEvents,
+      naiveEvents: naiveEvents,
+      naiveFalseFlips: naiveFalseFlips,
+      naiveInsideCount: naiveInsideCount,
+      finalNaiveState: naiveState,
+      guardedEvents: guardedEvents,
+      guardedFalseFlips: guardedFalseFlips,
+      guardedInsideCount: guardedInsideCount,
+      guardedPendingCount: guardedPendingCount,
+      finalGuardedState: guardState,
+      suppressionPct: suppressionPct,
+      confirmDelaySec: confirmDelaySec,
+      meanMeasuredDist: meanMeasuredDist,
+      trueDistances: trueDistances,
+      measuredDistances: measuredDistances,
+      lateralOffsets: lateralOffsets,
+      naiveTimeline: naiveTimeline,
+      guardedTimeline: guardedTimeline
+    };
+  }
+
+  /* (3) DOM 參照 */
+  var bDom = {
+    seg: document.getElementById("lt-b-seg"),
+    reset: document.getElementById("lt-b-reset"),
+    objects: document.getElementById("lt-b-objects"),
+    objectsVal: document.getElementById("lt-b-objects-val"),
+    interval: document.getElementById("lt-b-interval"),
+    intervalVal: document.getElementById("lt-b-interval-val"),
+    cell: document.getElementById("lt-b-cell"),
+    cellVal: document.getElementById("lt-b-cell-val"),
+    radius: document.getElementById("lt-b-radius"),
+    radiusVal: document.getElementById("lt-b-radius-val"),
+    speed: document.getElementById("lt-b-speed"),
+    speedVal: document.getElementById("lt-b-speed-val"),
+    qpsBox: document.getElementById("lt-b-qps-box"),
+    qps: document.getElementById("lt-b-qps"),
+    qpsSub: document.getElementById("lt-b-qps-sub"),
+    moveBox: document.getElementById("lt-b-move-box"),
+    move: document.getElementById("lt-b-move"),
+    moveSub: document.getElementById("lt-b-move-sub"),
+    scanBox: document.getElementById("lt-b-scan-box"),
+    scan: document.getElementById("lt-b-scan"),
+    scanSub: document.getElementById("lt-b-scan-sub"),
+    driftBox: document.getElementById("lt-b-drift-box"),
+    drift: document.getElementById("lt-b-drift"),
+    driftSub: document.getElementById("lt-b-drift-sub"),
+    storageBox: document.getElementById("lt-b-storage-box"),
+    storage: document.getElementById("lt-b-storage"),
+    storageSub: document.getElementById("lt-b-storage-sub"),
+    batteryBox: document.getElementById("lt-b-battery-box"),
+    battery: document.getElementById("lt-b-battery"),
+    batterySub: document.getElementById("lt-b-battery-sub"),
+    gridTag: document.getElementById("lt-b-grid-tag"),
+    svg: document.getElementById("lt-b-svg"),
+    status: document.getElementById("lt-b-status")
+  };
+
+  var cDom = {
+    seg: document.getElementById("lt-c-seg"),
+    reset: document.getElementById("lt-c-reset"),
+    offset: document.getElementById("lt-c-offset"),
+    offsetVal: document.getElementById("lt-c-offset-val"),
+    noise: document.getElementById("lt-c-noise"),
+    noiseVal: document.getElementById("lt-c-noise-val"),
+    hyst: document.getElementById("lt-c-hyst"),
+    hystVal: document.getElementById("lt-c-hyst-val"),
+    dwell: document.getElementById("lt-c-dwell"),
+    dwellVal: document.getElementById("lt-c-dwell-val"),
+    naiveState: document.getElementById("lt-c-naive-state"),
+    naiveWrap: document.getElementById("lt-c-naive-wrap"),
+    naiveSvg: document.getElementById("lt-c-naive-svg"),
+    naiveTl: document.getElementById("lt-c-naive-tl"),
+    naiveEvents: document.getElementById("lt-c-naive-events"),
+    naiveFalse: document.getElementById("lt-c-naive-false"),
+    naiveInside: document.getElementById("lt-c-naive-inside"),
+    guardState: document.getElementById("lt-c-guard-state"),
+    guardWrap: document.getElementById("lt-c-guard-wrap"),
+    guardSvg: document.getElementById("lt-c-guard-svg"),
+    guardTl: document.getElementById("lt-c-guard-tl"),
+    guardEvents: document.getElementById("lt-c-guard-events"),
+    guardSuppress: document.getElementById("lt-c-guard-suppress"),
+    guardDelay: document.getElementById("lt-c-guard-delay"),
+    status: document.getElementById("lt-c-status")
+  };
+
+  var bState = {
+    preset: "ride",
+    objects: INDEX_PRESETS.ride.objects,
+    intervalSec: INDEX_PRESETS.ride.intervalSec,
+    cellM: INDEX_PRESETS.ride.cellM,
+    queryRadiusM: INDEX_PRESETS.ride.queryRadiusM,
+    speedKmh: INDEX_PRESETS.ride.speedKmh
+  };
+
+  var cState = {
+    traj: GEOFENCE_DEFAULT.traj,
+    offsetM: GEOFENCE_DEFAULT.offsetM,
+    noiseM: GEOFENCE_DEFAULT.noiseM,
+    hystM: GEOFENCE_DEFAULT.hystM,
+    dwellN: GEOFENCE_DEFAULT.dwellN
+  };
+
+  /* (4) render 函式 */
+  function fmtInt(n) {
+    return Math.round(n).toLocaleString("en-US");
+  }
+
+  function applyTone(box, tone) {
+    if (!box) return;
+    box.className = "lt-stat tone-" + tone;
+  }
+
+  function paintGridPreviewSvg(svg, res) {
+    if (!svg) return;
+    var side = Math.min(9, res.gridSide);
+    var pad = 16;
+    var span = 240 - pad * 2;
+    var step = span / side;
+    var cx = 120;
+    var cy = 120;
+    var rPx = Math.min(span * 0.48, res.radiusToCellRatio * step);
+
+    var parts = ['<title>鄰近查詢半徑覆蓋格網示意</title>'];
+    parts.push('<rect x="0" y="0" width="240" height="240" fill="#fafaf9"/>');
+
+    for (var gy = 0; gy < side; gy += 1) {
+      for (var gx = 0; gx < side; gx += 1) {
+        var rx = pad + gx * step;
+        var ry = pad + gy * step;
+        var dx = (rx + step / 2) - cx;
+        var dy = (ry + step / 2) - cy;
+        var cellDist = Math.sqrt(dx * dx + dy * dy);
+        var inCircle = cellDist <= rPx + step * 0.35;
+        var fill = inCircle ? "#eef2f7" : "#ffffff";
+        var stroke = inCircle ? "#cdd9e6" : "#ecebe8";
+        parts.push(
+          '<rect x="' + rx.toFixed(1) + '" y="' + ry.toFixed(1) +
+          '" width="' + step.toFixed(1) + '" height="' + step.toFixed(1) +
+          '" fill="' + fill + '" stroke="' + stroke + '" stroke-width="1"/>'
+        );
+      }
+    }
+
+    parts.push(
+      '<circle cx="' + cx + '" cy="' + cy + '" r="' + rPx.toFixed(1) +
+      '" fill="rgba(63,97,136,0.12)" stroke="#3f6188" stroke-width="1.8" stroke-dasharray="4 3"/>'
+    );
+    parts.push('<circle cx="' + cx + '" cy="' + cy + '" r="4" fill="#3f6188"/>');
+    if (res.gridSide > 9) {
+      parts.push(
+        '<rect x="44" y="210" width="152" height="22" rx="4" fill="#f6ecea" stroke="#a8554f" stroke-width="1"/>' +
+        '<text x="120" y="225" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="#a8554f">實際展開 ' +
+        res.gridSide + '&times;' + res.gridSide + ' 格</text>'
+      );
+    }
+    svg.innerHTML = parts.join("");
+  }
+
+  function renderIndexDemo() {
+    if (!bDom.svg) return;
+    var res = computeIndexLoad(bState);
+
+    bDom.objects.value = String(bState.objects);
+    bDom.interval.value = String(bState.intervalSec);
+    bDom.cell.value = String(bState.cellM);
+    bDom.radius.value = String(bState.queryRadiusM);
+    bDom.speed.value = String(bState.speedKmh);
+
+    bDom.objectsVal.textContent = fmtInt(bState.objects) + " 台";
+    bDom.intervalVal.textContent = bState.intervalSec + " 秒";
+    bDom.cellVal.textContent = fmtInt(bState.cellM) + " m";
+    bDom.radiusVal.textContent = fmtInt(bState.queryRadiusM) + " m";
+    bDom.speedVal.textContent = bState.speedKmh + " km/h";
+
+    bDom.qps.textContent = fmtInt(res.writeQps) + " /s";
+    bDom.qpsSub.textContent = "物件現況表每秒覆寫次數";
+    applyTone(bDom.qpsBox, res.qpsTone);
+
+    bDom.move.textContent = fmtInt(res.cellMovePerSec) + " /s";
+    bDom.moveSub.textContent = "同格快路徑命中 " + res.sameCellHitPct + "%";
+    applyTone(bDom.moveBox, res.moveTone);
+
+    bDom.scan.textContent = res.cellsScanned + " 格 (" + res.gridSide + "×" + res.gridSide + ")";
+    bDom.scanSub.textContent = "粗篩約 " + fmtInt(res.estCandidates) + " 台 → 圓內約 " + fmtInt(res.estInCircle) + " 台";
+    applyTone(bDom.scanBox, res.scanTone);
+
+    bDom.drift.textContent = fmtInt(res.maxDriftM) + " m";
+    bDom.driftSub.textContent = res.maxDriftM <= 100 ? "符合即時派單新鮮度" : (res.maxDriftM <= 220 ? "派單體感略見延遲" : "明顯過期，僅適合看板");
+    applyTone(bDom.driftBox, res.driftTone);
+
+    bDom.storage.textContent = res.rawGbPerDay + " GB/日";
+    bDom.storageSub.textContent = "Delta 壓縮落盤約 " + res.compressedGbPerDay + " GB/日";
+    applyTone(bDom.storageBox, res.storageTone);
+
+    bDom.battery.textContent = res.batteryMahPerDay + " mAh/日";
+    bDom.batterySub.textContent = "每日活躍 10 小時定位＋喚醒估計";
+    applyTone(bDom.batteryBox, res.batteryTone);
+
+    bDom.gridTag.textContent = res.gridSide + "×" + res.gridSide + " 格 · 圓覆蓋 " + res.coverageEfficiencyPct + "%";
+    paintGridPreviewSvg(bDom.svg, res);
+
+    var hint = "目前格網邊長 " + bState.cellM + " m、查詢半徑 " + bState.queryRadiusM + " m：";
+    if (res.cellsScanned > 49) {
+      hint += "格網相對查詢半徑過細，單次鄰近查詢需展開 " + res.cellsScanned + " 格，跨格搬移亦達 " + fmtInt(res.cellMovePerSec) + "/s，建議加大格網或改採多層解析度。";
+    } else if (res.maxDriftM > 220) {
+      hint += "上報間隔拉長後寫入壓力降至 " + fmtInt(res.writeQps) + "/s，但最大過期誤差達 " + res.maxDriftM + " m，適合車隊調度看板而不適合即時叫車。";
+    } else if (res.writeQps > 80000) {
+      hint += "寫入達 " + fmtInt(res.writeQps) + " QPS，單節點記憶體服務將逼近 CPU 上限，需啟用地理分片與同格快路徑（目前命中 " + res.sameCellHitPct + "%）。";
+    } else {
+      hint += "同格快路徑吸收了 " + res.sameCellHitPct + "% 的寫入，單次查詢僅掃 " + res.cellsScanned + " 格且最大漂移控制在 " + res.maxDriftM + " m 內，讀寫成本均衡。";
+    }
+    bDom.status.textContent = hint;
+  }
+
+  function mapDistToX(distM) {
+    /* 120m (圍籬邊界) 對齊 x = 130；比例 1.15 px/m */
+    var x = 130 + (distM - FENCE_RADIUS_M) * 1.15;
+    if (x < 14) return 14;
+    if (x > 246) return 246;
+    return x;
+  }
+
+  function paintFenceSvg(svg, res, isGuarded) {
+    if (!svg) return;
+    var rInX = mapDistToX(res.enterRadiusM);
+    var rOutX = mapDistToX(res.exitRadiusM);
+    var parts = ['<title>' + (isGuarded ? '遲滯緩衝與連續確認下的 GPS 採樣點' : '單一硬門檻下的 GPS 漂移採樣點') + '</title>'];
+
+    parts.push('<rect x="0" y="0" width="260" height="156" fill="#fafaf9"/>');
+    /* 圍籬內部（x <= rInX） */
+    parts.push('<rect x="0" y="0" width="' + rInX.toFixed(1) + '" height="156" fill="#eef4f1"/>');
+
+    if (isGuarded) {
+      /* 遲滯緩衝帶（rInX 到 rOutX） */
+      var bandW = Math.max(2, rOutX - rInX);
+      parts.push('<rect x="' + rInX.toFixed(1) + '" y="0" width="' + bandW.toFixed(1) + '" height="156" fill="#f6f0e7"/>');
+      parts.push('<line x1="' + rOutX.toFixed(1) + '" y1="0" x2="' + rOutX.toFixed(1) + '" y2="156" stroke="#a3743e" stroke-width="1.5" stroke-dasharray="4 3"/>');
+      parts.push('<text x="' + Math.min(248, rOutX + 4).toFixed(1) + '" y="16" font-family="var(--mono)" font-size="11" fill="#a3743e">R_out</text>');
+    }
+
+    /* 主圍籬邊界線 */
+    parts.push('<line x1="' + rInX.toFixed(1) + '" y1="0" x2="' + rInX.toFixed(1) + '" y2="156" stroke="#4d7d68" stroke-width="2"/>');
+    parts.push('<text x="8" y="16" font-family="var(--mono)" font-size="11" font-weight="700" fill="#4d7d68">INSIDE</text>');
+    parts.push('<text x="' + (rInX - 4).toFixed(1) + '" y="148" text-anchor="end" font-family="var(--mono)" font-size="11" fill="#4d7d68">R=' + res.enterRadiusM + 'm</text>');
+    parts.push('<text x="252" y="148" text-anchor="end" font-family="var(--mono)" font-size="11" fill="#6b7078">OUTSIDE</text>');
+
+    /* 繪製量測軌跡折線與採樣點 */
+    var polyPts = [];
+    var tl = isGuarded ? res.guardedTimeline : res.naiveTimeline;
+    for (var i = 0; i < res.measuredDistances.length; i += 1) {
+      var px = mapDistToX(res.measuredDistances[i]);
+      var py = 80 + res.lateralOffsets[i];
+      polyPts.push(px.toFixed(1) + "," + py.toFixed(1));
+    }
+    parts.push('<polyline points="' + polyPts.join(" ") + '" fill="none" stroke="#9aa0a8" stroke-width="1" opacity="0.65"/>');
+
+    for (var j = 0; j < res.measuredDistances.length; j += 1) {
+      var sx = mapDistToX(res.measuredDistances[j]);
+      var sy = 80 + res.lateralOffsets[j];
+      var item = tl[j];
+      var dotFill = item.state === "INSIDE" ? "#4d7d68" : "#6b7078";
+      var dotR = 3.2;
+      if (!isGuarded && item.flipped) {
+        dotFill = "#a8554f";
+        dotR = 4.6;
+      } else if (isGuarded && item.confirmed) {
+        dotFill = "#3f6188";
+        dotR = 4.8;
+      } else if (isGuarded && item.phase === "PENDING") {
+        dotFill = "#a3743e";
+        dotR = 3.6;
+      }
+      parts.push('<circle cx="' + sx.toFixed(1) + '" cy="' + sy.toFixed(1) + '" r="' + dotR + '" fill="' + dotFill + '" stroke="#ffffff" stroke-width="0.8"/>');
+    }
+
+    /* 可拖曳的車輛真實中心位置標記 */
+    var centerX = mapDistToX(FENCE_RADIUS_M + cState.offsetM);
+    parts.push('<line x1="' + centerX.toFixed(1) + '" y1="24" x2="' + centerX.toFixed(1) + '" y2="134" stroke="#3f6188" stroke-width="1" stroke-dasharray="2 2" opacity="0.5"/>');
+    parts.push('<circle cx="' + centerX.toFixed(1) + '" cy="80" r="8" fill="#eef2f7" stroke="#3f6188" stroke-width="2"/>');
+    parts.push('<circle cx="' + centerX.toFixed(1) + '" cy="80" r="3" fill="#3f6188"/>');
+
+    svg.innerHTML = parts.join("");
+  }
+
+  function paintTimeline(container, timeline, isGuarded) {
+    if (!container) return;
+    var html = [];
+    for (var i = 0; i < timeline.length; i += 1) {
+      var t = timeline[i];
+      var cls = "lt-tl-cell ";
+      if (isGuarded) {
+        cls += t.phase === "PENDING" ? "pending" : (t.state === "INSIDE" ? "in" : "out");
+        if (t.confirmed) cls += " confirmed";
+      } else {
+        cls += t.state === "INSIDE" ? "in" : "out";
+        if (t.flipped) cls += " flip";
+      }
+      html.push('<div class="' + cls + '" title="t' + (i + 1) + ' (' + t.dist + 'm) ' + t.state + '"></div>');
+    }
+    container.innerHTML = html.join("");
+  }
+
+  function renderGeofenceDemo() {
+    if (!cDom.naiveSvg) return;
+    var res = computeGeofenceCompare(cState);
+
+    cDom.offset.value = String(cState.offsetM);
+    cDom.noise.value = String(cState.noiseM);
+    cDom.hyst.value = String(cState.hystM);
+    cDom.dwell.value = String(cState.dwellN);
+
+    cDom.offsetVal.textContent = (cState.offsetM > 0 ? "+" : "") + cState.offsetM + " m";
+    cDom.noiseVal.textContent = "±" + cState.noiseM + " m";
+    cDom.hystVal.textContent = cState.hystM + " m (離開=" + res.exitRadiusM + "m)";
+    cDom.dwellVal.textContent = cState.dwellN + " 次 (" + res.confirmDelaySec + "s)";
+
+    cDom.naiveState.textContent = "末態 " + res.finalNaiveState;
+    cDom.naiveState.className = "lt-badge " + (res.naiveFalseFlips > 0 ? "ns-bad" : "ns-ok");
+
+    cDom.guardState.textContent = "末態 " + res.finalGuardedState;
+    cDom.guardState.className = "lt-badge " + (res.guardedFalseFlips > 0 ? "ns-lock" : "ns-ok");
+
+    paintFenceSvg(cDom.naiveSvg, res, false);
+    paintFenceSvg(cDom.guardSvg, res, true);
+    paintTimeline(cDom.naiveTl, res.naiveTimeline, false);
+    paintTimeline(cDom.guardTl, res.guardedTimeline, true);
+
+    cDom.naiveEvents.textContent = res.naiveEvents + " 次";
+    cDom.naiveFalse.textContent = res.naiveFalseFlips + " 次";
+    cDom.naiveInside.textContent = res.naiveInsideCount + " / " + SAMPLE_COUNT;
+
+    cDom.guardEvents.textContent = res.guardedEvents + " 次";
+    cDom.guardSuppress.textContent = res.suppressionPct + "%";
+    cDom.guardDelay.textContent = res.confirmDelaySec + " 秒";
+
+    var msg = "本段真實穿越應為 " + res.expectedTrueEvents + " 次：天真單一門檻觸發 " + res.naiveEvents + " 次事件（多餘抖動 " + res.naiveFalseFlips + " 次）；";
+    msg += "遲滯緩衝（+" + cState.hystM + "m）＋連續 " + cState.dwellN + " 次確認壓低為 " + res.guardedEvents + " 次事件（抑制率 " + res.suppressionPct + "%），代價是確認延遲 " + res.confirmDelaySec + " 秒。";
+    cDom.status.textContent = msg;
+  }
+
+  /* (5) 事件綁定與初始化 */
+  function updatePressed(groupEl, activeBtn) {
+    if (!groupEl) return;
+    var btns = groupEl.querySelectorAll("button");
+    for (var i = 0; i < btns.length; i += 1) {
+      btns[i].setAttribute("aria-pressed", btns[i] === activeBtn ? "true" : "false");
+    }
+  }
+
+  function findButton(evt) {
+    var t = evt && evt.target;
+    if (!t) return null;
+    var node = t.nodeType === 1 ? t : t.parentElement;
+    return node ? node.closest("button") : null;
+  }
+
+  /* Demo 2 (第 3 節) 事件 */
+  if (bDom.seg) {
+    bDom.seg.addEventListener("click", function (e) {
+      var btn = findButton(e);
+      if (!btn) return;
+      var key = btn.getAttribute("data-preset");
+      if (!key || !INDEX_PRESETS[key]) return;
+      bState.preset = key;
+      var preset = INDEX_PRESETS[key];
+      bState.objects = preset.objects;
+      bState.intervalSec = preset.intervalSec;
+      bState.cellM = preset.cellM;
+      bState.queryRadiusM = preset.queryRadiusM;
+      bState.speedKmh = preset.speedKmh;
+      updatePressed(bDom.seg, btn);
+      renderIndexDemo();
+    });
+  }
+
+  if (bDom.reset) {
+    bDom.reset.addEventListener("click", function () {
+      bState.preset = "ride";
+      var p = INDEX_PRESETS.ride;
+      bState.objects = p.objects;
+      bState.intervalSec = p.intervalSec;
+      bState.cellM = p.cellM;
+      bState.queryRadiusM = p.queryRadiusM;
+      bState.speedKmh = p.speedKmh;
+      var firstBtn = bDom.seg ? bDom.seg.querySelector('button[data-preset="ride"]') : null;
+      updatePressed(bDom.seg, firstBtn);
+      renderIndexDemo();
+    });
+  }
+
+  if (bDom.objects) {
+    bDom.objects.addEventListener("input", function () {
+      bState.objects = Number(bDom.objects.value);
+      renderIndexDemo();
+    });
+  }
+  if (bDom.interval) {
+    bDom.interval.addEventListener("input", function () {
+      bState.intervalSec = Number(bDom.interval.value);
+      renderIndexDemo();
+    });
+  }
+  if (bDom.cell) {
+    bDom.cell.addEventListener("input", function () {
+      bState.cellM = Number(bDom.cell.value);
+      renderIndexDemo();
+    });
+  }
+  if (bDom.radius) {
+    bDom.radius.addEventListener("input", function () {
+      bState.queryRadiusM = Number(bDom.radius.value);
+      renderIndexDemo();
+    });
+  }
+  if (bDom.speed) {
+    bDom.speed.addEventListener("input", function () {
+      bState.speedKmh = Number(bDom.speed.value);
+      renderIndexDemo();
+    });
+  }
+
+  /* Demo 1 (第 5 節) 事件與畫布拖曳 */
+  if (cDom.seg) {
+    cDom.seg.addEventListener("click", function (e) {
+      var btn = findButton(e);
+      if (!btn) return;
+      var traj = btn.getAttribute("data-traj");
+      if (!traj || !TRAJ_BASE[traj]) return;
+      cState.traj = traj;
+      updatePressed(cDom.seg, btn);
+      renderGeofenceDemo();
+    });
+  }
+
+  if (cDom.reset) {
+    cDom.reset.addEventListener("click", function () {
+      cState.traj = GEOFENCE_DEFAULT.traj;
+      cState.offsetM = GEOFENCE_DEFAULT.offsetM;
+      cState.noiseM = GEOFENCE_DEFAULT.noiseM;
+      cState.hystM = GEOFENCE_DEFAULT.hystM;
+      cState.dwellN = GEOFENCE_DEFAULT.dwellN;
+      var firstBtn = cDom.seg ? cDom.seg.querySelector('button[data-traj="edge"]') : null;
+      updatePressed(cDom.seg, firstBtn);
+      renderGeofenceDemo();
+    });
+  }
+
+  if (cDom.offset) {
+    cDom.offset.addEventListener("input", function () {
+      cState.offsetM = Number(cDom.offset.value);
+      renderGeofenceDemo();
+    });
+  }
+  if (cDom.noise) {
+    cDom.noise.addEventListener("input", function () {
+      cState.noiseM = Number(cDom.noise.value);
+      renderGeofenceDemo();
+    });
+  }
+  if (cDom.hyst) {
+    cDom.hyst.addEventListener("input", function () {
+      cState.hystM = Number(cDom.hyst.value);
+      renderGeofenceDemo();
+    });
+  }
+  if (cDom.dwell) {
+    cDom.dwell.addEventListener("input", function () {
+      cState.dwellN = Number(cDom.dwell.value);
+      renderGeofenceDemo();
+    });
+  }
+
+  function bindCanvasDrag(wrapEl) {
+    if (!wrapEl) return;
+    var dragging = false;
+
+    function updateOffsetFromClientX(clientX) {
+      var rect = wrapEl.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return;
+      var viewX = ((clientX - rect.left) / rect.width) * 260;
+      var rawM = Math.round(((viewX - 130) / 1.15) / 5) * 5;
+      cState.offsetM = clampNum(rawM, -50, 50, 0);
+      renderGeofenceDemo();
+    }
+
+    wrapEl.addEventListener("pointerdown", function (e) {
+      dragging = true;
+      if (wrapEl.setPointerCapture) {
+        try { wrapEl.setPointerCapture(e.pointerId); } catch (err) {}
+      }
+      updateOffsetFromClientX(e.clientX);
+    });
+    wrapEl.addEventListener("pointermove", function (e) {
+      if (!dragging) return;
+      updateOffsetFromClientX(e.clientX);
+    });
+    wrapEl.addEventListener("pointerup", function () {
+      dragging = false;
+    });
+    wrapEl.addEventListener("pointercancel", function () {
+      dragging = false;
+    });
+  }
+
+  bindCanvasDrag(cDom.naiveWrap);
+  bindCanvasDrag(cDom.guardWrap);
+
+  renderIndexDemo();
+  renderGeofenceDemo();
+})();
+</script>
