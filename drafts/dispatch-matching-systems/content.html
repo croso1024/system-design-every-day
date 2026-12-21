@@ -1,0 +1,879 @@
+<!-- demo-archetype: A｜時序推進（主，第 5 節）＋C｜並排對照（次，第 3 節）＋B｜參數掃描（次，第 7 節） —
+     主 demo 讓讀者設定拒單模式、Offer 逾時門檻、並發搶單衝突與派單策略，逐事件推進指派狀態機，即時算出累計耗時、
+     試派次數、最終接駕 ETA、鎖衝突攔截數與無效鎖車秒數。選 A 是因為指派生命週期本身是帶租約與改派規則的狀態機，
+     且最近 3 篇已使用 B、C、D，主形式採 A 可避開撞形。次 demo：第 3 節回應平面並排比較需求，讓讀者在共用畫布拖曳或增刪
+     車與任務、切換直線距離與跨河 ETA、調整批次視窗長度，即時並排比較貪婪與批次配對的行駛成本與最長等待；
+     第 7 節調整抵達率、供給率、老化權重與急件占比，即時掃描供需失衡時的積壓、飢餓等待與 SLA 違約率。 -->
+<style>
+  /* 本篇專屬：dm-* 命名空間，Notion 淺色極簡視覺語彙 */
+  /* 靜態管線圖（第 1 節，緊接 .cap） */
+  .dm-row {
+    display: flex; flex-wrap: wrap; gap: 10px;
+    align-items: stretch; justify-content: center;
+    margin: 14px 0 0;
+  }
+  .dm-node {
+    border: 1px solid var(--border-strong); border-radius: 8px;
+    background: #fff; padding: 10px 12px;
+    min-width: 120px; max-width: 175px; text-align: center;
+  }
+  .dm-node .nn { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--text); }
+  .dm-node .ns { font-size: 11px; color: var(--text-2); margin-top: 3px; line-height: 1.45; }
+  .dm-node.accent { border-top: 3px solid var(--accent); }
+  .dm-node.ok     { border-top: 3px solid var(--ok); }
+  .dm-node.warn   { border-top: 3px solid var(--warn); }
+  .dm-arrow {
+    display: flex; align-items: center;
+    font-family: var(--mono); font-size: 13px; color: var(--text-3);
+    white-space: nowrap;
+  }
+
+  /* 靜態 SVG 示意框（第 2 節，緊接 .cap） */
+  .dm-figure {
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    background: #fff; padding: 10px; margin: 14px 0 0;
+  }
+  .dm-figure svg { display: block; width: 100%; height: auto; }
+
+  /* Demo 通用控制項 */
+  .dm-ctrls {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px 14px; margin-bottom: 12px;
+  }
+  .dm-ctrl {
+    display: flex; flex-direction: column; gap: 4px;
+    font-size: 12px; color: var(--text-2);
+  }
+  .dm-ctrl .kl { font-weight: 600; color: var(--text); }
+  .dm-ctrl .kv { font-family: var(--mono); font-size: 12px; color: var(--accent); }
+  .dm-ctrl input[type="range"] { width: 100%; margin: 0; accent-color: var(--accent); }
+  .dm-ctrl select {
+    font: inherit; font-size: 12px; padding: 5px 8px; color: var(--text);
+    border: 1px solid var(--border-strong); border-radius: 6px; background: #fff;
+  }
+  .dm-toolbar {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    justify-content: space-between; margin-bottom: 12px;
+  }
+  .dm-acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .dm-presets {
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+    font-size: 12px; color: var(--text-2); margin-bottom: 10px;
+  }
+  .dm-presets button {
+    font: inherit; font-size: 11.5px; padding: 3px 9px; cursor: pointer;
+    color: var(--text); border: 1px dashed var(--border-strong);
+    border-radius: 6px; background: #fff;
+  }
+  .dm-presets button:hover { border-color: var(--accent); color: var(--accent); }
+
+  /* 數值卡片群 */
+  .dm-stats {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    gap: 8px; margin-top: 10px;
+  }
+  .dm-stat {
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    background: var(--bg-soft); padding: 8px 10px;
+  }
+  .dm-stat .sk { font-size: 11px; color: var(--text-2); }
+  .dm-stat .sv { font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--text); margin-top: 2px; }
+  .dm-stat .sd { font-size: 11px; color: var(--text-3); margin-top: 2px; }
+  .dm-stat.tone-ok .sv   { color: var(--ok); }
+  .dm-stat.tone-warn .sv { color: var(--warn); }
+  .dm-stat.tone-bad .sv  { color: var(--bad); }
+  .dm-stat.tone-acc .sv  { color: var(--accent); }
+
+  /* 第 3 節：平面並排比較（Greedy vs Batched） */
+  .dm-dual {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px; margin-top: 10px;
+  }
+  @media (max-width: 680px) { .dm-dual { grid-template-columns: 1fr; } }
+  .dm-pane {
+    border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    background: #fff; overflow: hidden;
+  }
+  .dm-pane-head {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 7px 10px; background: var(--bg-soft);
+    border-bottom: 1px solid var(--border);
+    font-size: 12px; font-weight: 700; color: var(--text);
+  }
+  .dm-pane-head .sub { font-family: var(--mono); font-size: 11px; font-weight: 500; color: var(--text-2); }
+  .dm-canvas { padding: 6px; background: #fff; }
+  .dm-canvas svg { display: block; width: 100%; height: auto; touch-action: none; user-select: none; }
+  .dm-drag-pt { cursor: grab; }
+  .dm-drag-pt:active { cursor: grabbing; }
+  .dm-pane-foot {
+    display: grid; grid-template-columns: repeat(3, 1fr);
+    border-top: 1px solid var(--border); background: var(--bg-soft);
+  }
+  .dm-pane-foot > div { padding: 6px 8px; text-align: center; border-right: 1px solid var(--border); }
+  .dm-pane-foot > div:last-child { border-right: 0; }
+  .dm-pane-foot .fk { font-size: 10.5px; color: var(--text-2); }
+  .dm-pane-foot .fv { font-family: var(--mono); font-size: 12.5px; font-weight: 700; color: var(--text); }
+  .dm-pane-foot .fv.ok { color: var(--ok); }
+  .dm-pane-foot .fv.bad { color: var(--bad); }
+
+  /* 第 5 節：指派狀態機主 Demo（A｜時序推進） */
+  .dm-sm-canvas {
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    background: #fff; padding: 8px; margin-top: 8px;
+  }
+  .dm-sm-canvas svg { display: block; width: 100%; height: auto; }
+  .dm-cand-list {
+    margin-top: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+    overflow: hidden; font-size: 12px;
+  }
+  .dm-cand-head, .dm-cand-item {
+    display: grid; grid-template-columns: 74px 66px 76px 1fr 86px;
+    gap: 8px; align-items: center; padding: 6px 10px;
+  }
+  .dm-cand-head {
+    background: var(--bg-soft); font-family: var(--mono); font-size: 11px;
+    font-weight: 700; color: var(--text-2); border-bottom: 1px solid var(--border);
+  }
+  .dm-cand-item { background: #fff; border-top: 1px solid var(--border); }
+  .dm-cand-item:first-of-type { border-top: 0; }
+  .dm-cand-item .mono { font-family: var(--mono); font-size: 11.5px; }
+  .dm-pill {
+    display: inline-block; padding: 2px 7px; border-radius: 999px;
+    font-family: var(--mono); font-size: 10.5px; font-weight: 600;
+    border: 1px solid var(--border-strong); background: var(--bg-soft); color: var(--text-2);
+  }
+  .dm-pill.ok   { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+  .dm-pill.lock { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); }
+  .dm-pill.bad  { background: var(--bad-soft); border-color: var(--bad); color: var(--bad); }
+  .dm-pill.wait { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  @media (max-width: 620px) {
+    .dm-cand-head, .dm-cand-item { grid-template-columns: 58px 54px 64px 1fr; }
+    .dm-cand-head > :last-child, .dm-cand-item > :last-child { display: none; }
+  }
+
+  /* 第 7 節：供需排隊與老化權重（B｜參數掃描） */
+  .dm-q-plot {
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    background: #fff; padding: 8px; margin-top: 8px;
+  }
+  .dm-q-plot svg { display: block; width: 100%; height: auto; }
+  .dm-q-note {
+    margin-top: 8px; font-size: 12px; color: var(--text-2); line-height: 1.65;
+  }
+</style>
+
+<div class="hero">
+  <div class="eyebrow">GEOSPATIAL &amp; FLEET · SYSTEM DESIGN HANDBOOK</div>
+  <h1>派遣與任務指派系統 (Dispatch &amp; Matching)</h1>
+  <p class="lede">當任務與可用車輛或人員在城市與場域中持續湧現，系統如何在延遲、全域行駛成本、拒單改派與並發衝突之間，決定「此刻誰接哪一單」。</p>
+  <div class="meta">
+    <span class="tag">Greedy vs Batching</span>
+    <span class="tag">ETA Cost Matrix</span>
+    <span class="tag">Offer State Machine</span>
+    <span class="tag">Concurrency Control</span>
+    <span class="tag">Supply-Demand Queue</span>
+  </div>
+</div>
+
+<section id="s1">
+  <div class="sec-head">
+    <span class="sec-num">01</span>
+    <h2>問題定義與系統座標</h2>
+  </div>
+  <p class="sec-sub">任務與供給持續變動的雙邊配對問題，以及派遣引擎在整體架構中的職責邊界。</p>
+  <p>在叫車、即時外送、快遞攬收與智慧倉儲等場域中，系統面對的是一個持續變動的雙邊市場：一邊是不斷湧入的新任務（乘客叫車、外送訂單、揀貨搬運指令），另一邊是在空間中移動、隨時可能上線、忙碌或離線的供給節點（司機、外送員、倉儲機器人）。<strong>派遣與任務指派系統（Dispatch &amp; Matching）</strong>要回答的核心問題只有一句話：<em>在此刻這群可用供給與這批待處理任務之間，應該把哪一單派給誰，才能同時兼顧等待時間、全域行駛成本與履約成功率？</em></p>
+
+  <p>在真實架構中，派遣引擎並不孤立存在，它承接上游的位置服務並把狀態變更交給下游的訂單與車隊系統。為了避免職責重疊，系統設計通常會切出明確的邊界：</p>
+
+  <div class="dm-row">
+    <div class="dm-node">
+      <div class="nn">任務入口</div>
+      <div class="ns">建立待派訂單、校驗 SLA 與優先權</div>
+    </div>
+    <span class="dm-arrow">▸</span>
+    <div class="dm-node">
+      <div class="nn">候選空間查詢</div>
+      <div class="ns">由即時位置追蹤篇負責，取半徑內 Top-K</div>
+    </div>
+    <span class="dm-arrow">▸</span>
+    <div class="dm-node accent">
+      <div class="nn">成本矩陣 &amp; 配對</div>
+      <div class="ns">估算路網 ETA、執行貪婪或批次配對</div>
+    </div>
+    <span class="dm-arrow">▸</span>
+    <div class="dm-node ok">
+      <div class="nn">Offer 狀態機</div>
+      <div class="ns">租約鎖定、派發確認、逾時改派</div>
+    </div>
+  </div>
+  <p class="cap">派遣系統的上游依賴即時位置追蹤與鄰近查詢篇產出的候選車集，本篇聚焦在右半邊的「成本計算 → 配對決策 → Offer 狀態機與並發守門」。</p>
+
+  <p>之所以不把派遣簡化成「在資料庫查最近的一台車然後 <code>UPDATE</code>」，是因為真實世界同時存在四個棘手的動態因素：</p>
+  <ul>
+    <li><strong>空間不等於時間</strong>：直線距離最近的車可能隔著河道、高架橋或單行道，實際接駕 ETA 反而最久（見第 2 節）。</li>
+    <li><strong>局部最優傷害全域</strong>：先抵達的任務立刻搶走「剛好卡在中間」的車，可能讓兩秒後出現的另一筆任務被迫從遠處調車（見第 3 節）。</li>
+    <li><strong>供給不是被動資源</strong>：真人司機與外送員會拒單、會斷線、會逾時未回應；即使倉儲機器人不會拒單，也會面臨電量不足與通道死鎖（見第 4 節與第 5 節）。</li>
+    <li><strong>高併發下的雙邊唯一性</strong>：同一個瞬間有多個任務競爭同一台車，也可能多個重試請求觸發同一張單的重複派發。底層資料列鎖與死鎖處理交由資料庫鎖與死鎖篇詳述，本篇在第 6 節聚焦派遣層的分區單寫與 Offer 租約守門。</li>
+  </ul>
+
+  <div class="oneliner">
+    <b>一句話答法</b>派遣系統是在動態雙邊供給與任務之間，以路網 ETA 為成本、透過時間窗配對與帶租約的 Offer 狀態機，兼顧低延遲、全域效率與雙邊唯一性的調度引擎。
+  </div>
+</section>
+
+<section id="s2">
+  <div class="sec-head">
+    <span class="sec-num">02</span>
+    <h2>成本函數：為什麼不能只看直線距離</h2>
+  </div>
+  <p class="sec-sub">直線距離如何誤導指派、兩階段 ETA 估算架構，以及多目標成本函數的設計。</p>
+  <p>派遣系統最常見的入門誤區，是把空間索引回傳的歐式距離或球面 Haversine 距離直接拿來排序，挑「直線距離最短」的車派單。這個做法在空曠平面或許近似成立，但在真實城市路網與多樓層場域中會頻繁做出反直覺的壞決策。</p>
+
+  <div class="dm-figure">
+    <svg viewBox="0 0 680 230" style="width:100%; height:auto" role="img" aria-label="直線距離與實際路網 ETA 差異示意圖">
+      <title>跨河情境下直線距離與路網 ETA 的差異</title>
+      <defs>
+        <marker id="dm-arr-bad" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#a8554f" />
+        </marker>
+        <marker id="dm-arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#4d7d68" />
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="680" height="230" fill="#ffffff" />
+      <!-- 河道分隔 -->
+      <rect x="295" y="12" width="44" height="206" rx="6" fill="#eef2f7" stroke="#cdd9e6" stroke-width="1.5" />
+      <text x="317" y="118" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="#3f6188" transform="rotate(-90 317 118)">河道 / 高架分隔</text>
+      <!-- 唯一跨河橋樑（最上方） -->
+      <rect x="285" y="24" width="64" height="22" rx="4" fill="#f6f0e7" stroke="#a3743e" stroke-width="1.5" />
+      <text x="317" y="39" text-anchor="middle" font-family="var(--mono)" font-size="11" font-weight="700" fill="#a3743e">唯一橋樑</text>
+
+      <!-- 任務點 T -->
+      <circle cx="405" cy="152" r="16" fill="#eef2f7" stroke="#3f6188" stroke-width="2" />
+      <text x="405" y="156" text-anchor="middle" font-family="var(--mono)" font-size="12" font-weight="700" fill="#3f6188">T1</text>
+      <text x="405" y="184" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="#262a2f">乘客起點</text>
+
+      <!-- 車輛 A（對岸，直線近但繞橋遠） -->
+      <rect x="196" y="136" width="52" height="32" rx="7" fill="#f6ecea" stroke="#a8554f" stroke-width="1.8" />
+      <text x="222" y="156" text-anchor="middle" font-family="var(--mono)" font-size="12" font-weight="700" fill="#a8554f">車 A</text>
+      <!-- 直線距離虛線 -->
+      <line x1="252" y1="152" x2="386" y2="152" stroke="#9aa0a8" stroke-width="1.3" stroke-dasharray="4 4" />
+      <text x="222" y="186" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="#6b7078">直線 400m</text>
+      <!-- 車 A 實際繞橋路徑 -->
+      <path d="M 222 134 L 222 35 L 405 35 L 405 132" fill="none" stroke="#a8554f" stroke-width="2" stroke-dasharray="6 3" marker-end="url(#dm-arr-bad)" />
+      <text x="116" y="88" text-anchor="middle" font-family="var(--mono)" font-size="11.5" font-weight="700" fill="#a8554f">實際繞橋 2.4 km</text>
+      <text x="116" y="105" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="#a8554f">ETA = 8 分鐘</text>
+
+      <!-- 車輛 B（同岸，直線較遠但順向直達） -->
+      <rect x="556" y="136" width="52" height="32" rx="7" fill="#eef4f1" stroke="#4d7d68" stroke-width="1.8" />
+      <text x="582" y="156" text-anchor="middle" font-family="var(--mono)" font-size="12" font-weight="700" fill="#4d7d68">車 B</text>
+      <path d="M 554 152 L 425 152" fill="none" stroke="#4d7d68" stroke-width="2.4" marker-end="url(#dm-arr-ok)" />
+      <text x="582" y="186" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="#6b7078">直線 900m</text>
+      <text x="492" y="140" text-anchor="middle" font-family="var(--mono)" font-size="11.5" font-weight="700" fill="#4d7d68">順向直達 1.1 km</text>
+      <text x="492" y="170" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="#4d7d68">ETA = 3 分鐘（應選）</text>
+    </svg>
+  </div>
+  <p class="cap">車 A 的直線距離不到車 B 的一半，但被河道阻隔必須北上過橋再南下；以路網 ETA 為準才能挑出真正快 5 分鐘抵達的車 B。</p>
+
+  <h3>兩階段估算架構：粗篩用空間索引，精算用 ETA Matrix</h3>
+  <p>直接對全城數萬台車呼叫路網最短路徑（如 Contraction Hierarchies 或即時路況圖）算力無法負荷。工業界普遍採用<strong>漏斗式兩階段估算</strong>：</p>
+  <ol>
+    <li><strong>階段一：空間粗篩（Candidate Filtering）</strong>——透過即時位置追蹤與鄰近查詢篇介紹的空間索引（如 H3 鄰環或 Geohash），在毫秒內篩出任務周圍 <var>K</var> 台（常見 20–50 台）狀態為可用的候選車。這一層容許用直線距離當下界（因為路網距離幾乎不會短於直線距離）。</li>
+    <li><strong>階段二：批次 ETA 矩陣精算（ETA Matrix）</strong>——若本批次有 <var>M</var> 筆任務與 <var>N</var> 台候選車，呼叫路由服務一次回傳 <var>M</var> × <var>N</var> 的預估到達時間。為進一步降低延遲，高頻區域常搭配<strong>區域對區域（Cell-to-Cell）的預計算 ETA 表</strong>，再疊加即時路段擁塞係數與司機當前航向（避免派給剛開過頭、需繞兩條街才能掉頭的車）。</li>
+  </ol>
+
+  <h3>從純 ETA 擴展到多因子成本函數</h3>
+  <p>實務派遣很少只最小化單一接駕 ETA，通常會把多項業務目標換算成同一個時間或分數維度的綜合成本 <var>C(v, t)</var>：</p>
+
+  <div class="formula">C(v, t) = w_eta · ETA(v, t) + w_fair · IdlePenalty(v) − w_age · WaitTime(t) + w_dir · Detour(v, t)</div>
+
+  <p>其中 <var>ETA(v, t)</var> 是接駕預估秒數；<var>IdlePenalty(v)</var> 用來在供給充裕時偏向空等較久的車（降低司機空轉流失）；<var>WaitTime(t)</var> 是任務已經等待的時間，隨等待拉長降低指派成本，防止偏遠單被永遠跳過；<var>Detour(v, t)</var> 則是外送合單或順路派單時的繞路增量。</p>
+
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">陷阱</span>把「正在完成上一單的車」排除在候選外</div>
+    <p>許多初版系統只查 <code>status = IDLE</code> 的車。但在高密度區域，一台 45 秒後就要在乘客旁邊下車的 <code>DROPPING_OFF</code> 車輛，其總接駕 ETA（剩餘下車 45 秒 + 接駕 30 秒 = 75 秒）往往比 2 公里外的空車（ETA 4 分鐘）快得多。納入「即將完工（On-trip Pre-dispatch）」候選能顯著降低尖峰空駛率，代價是必須處理前單延誤導致的預派取消。</p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>空間索引只用來低成本粗篩 Top-K 候選，真正的配對排序必須以考量路網、航向與即時擁塞的 ETA Matrix（外加公平性與等待老化權重）作為成本函數。
+  </div>
+</section>
+
+<section id="s3">
+  <div class="sec-head">
+    <span class="sec-num">03</span>
+    <h2>即時貪婪 vs 批次配對</h2>
+  </div>
+  <p class="sec-sub">早到早贏的局部最優陷阱、時間窗內的二分圖配對視角，以及視窗長度的黃金折衷。</p>
+  <p>拿到精準的 ETA 成本之後，派遣引擎面臨第一個核心架構抉擇：<strong>一筆新任務抵達的瞬間，該立刻把當下最近的可派車輛指派出去（即時貪婪，Greedy），還是刻意等個幾秒，把這段時間內抵達的多筆任務與多台可用車一起打包配對（批次配對，Batched Matching）？</strong></p>
+
+  <h3>為什麼即時貪婪會掉進局部最優陷阱</h3>
+  <p>想像 <var>t = 0</var> 時任務 <var>T1</var> 出現在城市西側，此時西側有車 <var>V1</var>（距 <var>T1</var> 3 分鐘），市中心有車 <var>V2</var>（距 <var>T1</var> 4 分鐘）。即時貪婪為了讓 <var>T1</var> 最快成交，立刻把 <var>V1</var> 派給 <var>T1</var>。但 2 秒後任務 <var>T2</var> 出現在更偏遠的極西側——<var>V1</var> 原本離 <var>T2</var> 只要 2 分鐘，現在卻已被占用，系統被迫把市中心的 <var>V2</var> 派去極西側（需 11 分鐘）。</p>
+  <p>結果：貪婪指派的總行駛成本是 <code>3 + 11 = 14</code> 分鐘，最長等待 11 分鐘；若系統願意多等 2 秒同時看到 <var>T1</var> 與 <var>T2</var>，把 <var>V2</var> 派給 <var>T1</var>、<var>V1</var> 派給 <var>T2</var>，總行駛成本立刻降到 <code>4 + 2 = 6</code> 分鐘，最長等待也從 11 分鐘腰斬到 4 分鐘出頭。</p>
+
+  <h3>從指派問題（Assignment Problem）看批次配對</h3>
+  <p>批次配對把時間切成短視窗（例如每 2–5 秒一次，或外送場景每 15–30 秒一次）。在每個視窗結算時，系統收集所有待配對任務集合 <var>T</var> 與可用車輛集合 <var>V</var>，建立一張加權二分圖（Weighted Bipartite Graph）：左側節點是任務、右側節點是車輛、邊權重是第 2 節計算的成本 <var>C(v, t)</var>。</p>
+  <p>系統要找出一組<strong>一對一（或外送合單時的一對多）配對</strong>，使所有成功配對的總成本最小（並同時最大化成交筆數，通常做法是對未配對任務加上高額懲罰權重）。實務上，這在演算法領域對應<strong>最小權重二分圖配對（Minimum-Weight Bipartite Matching）</strong>，工程團隊多半直接呼叫成熟的線性指派或最小費用流求解器，而不需手寫複雜的圖論演算法；系統設計真正困難的部分在於：<strong>視窗要開多長？哪些單要跨視窗留到下一輪？</strong></p>
+
+  <div class="formula">總體驗等待 = 視窗累積等待 W_batch + 實際接駕時間 ETA(v, t)</div>
+
+  <p>批次視窗並非越長越好。視窗太短，圖中節點稀疏，批次退化成貪婪；視窗拉太長，雖然行駛 <var>ETA</var> 持續下降，但每一筆任務在系統裡「空等結算」的時間 <var>W_batch</var> 會線性上升，最終超過省下的行駛時間，讓使用者的體感等待反而變差。此外，視窗越長，原本可用的車中途離線或接了別的任務的機率也越高。</p>
+  <div class="demo" id="demo-dispatch-compare">
+    <div class="demo-bar">
+      <span class="label">互動 · 貪婪指派 vs 批次配對平面實驗室</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;color:var(--text-2)">拖曳任一車輛或任務點位，並排觀察全域成本與視窗拐點</span>
+    </div>
+    <div class="demo-body">
+      <div class="dm-presets" id="dm-c-presets">
+        <span>幾何預設：</span>
+        <button type="button" data-preset="river">跨河錯位（經典反例）</button>
+        <button type="button" data-preset="surge">尖峰密集湧入</button>
+        <button type="button" data-preset="spread">長途交叉搶車</button>
+      </div>
+
+      <div class="dm-ctrls">
+        <div class="dm-ctrl">
+          <span class="kl">成本估算模型</span>
+          <div class="seg" id="dm-c-cost-seg" role="group" aria-label="成本估算模型">
+            <button type="button" data-cost="eta" aria-pressed="true">路網 ETA（含河道繞橋）</button>
+            <button type="button" data-cost="euclid" aria-pressed="false">直線歐式距離</button>
+          </div>
+        </div>
+        <label class="dm-ctrl" for="dm-c-win">
+          <span class="kl">批次視窗長度 <span class="kv" id="dm-c-win-val">12 秒</span></span>
+          <input type="range" id="dm-c-win" min="2" max="40" step="1" value="12">
+          <span>在視窗內抵達的任務一起配對；拉長視窗會增加等待時間</span>
+        </label>
+      </div>
+
+      <div class="dm-toolbar">
+        <div class="dm-acts">
+          <button type="button" class="btn primary" id="dm-c-add-car">+ 新增車輛</button>
+          <button type="button" class="btn" id="dm-c-add-task">+ 新增任務</button>
+          <button type="button" class="btn" id="dm-c-del-last">移除最後一組</button>
+          <button type="button" class="btn" id="dm-c-reset">重置</button>
+        </div>
+        <div class="legend" style="margin:0">
+          <span><i class="dot ns-ok"></i>車輛 V（方形，可拖曳）</span>
+          <span><i class="dot ns-wait"></i>任務 T（圓形，可拖曳）</span>
+          <span><i class="dot ns-bad"></i>高成本長途配對</span>
+        </div>
+      </div>
+
+      <div class="dm-dual">
+        <div class="dm-pane">
+          <div class="dm-pane-head">
+            <span>即時貪婪（Greedy）</span>
+            <span class="sub">按抵達時間逐筆即刻派車</span>
+          </div>
+          <div class="dm-canvas">
+            <svg id="dm-c-svg-greedy" viewBox="0 0 320 220" role="img" aria-label="即時貪婪配對平面圖">
+              <title>即時貪婪指派平面圖</title>
+            </svg>
+          </div>
+          <div class="dm-pane-foot">
+            <div><div class="fk">總行駛 ETA</div><div class="fv" id="dm-c-g-eta">—</div></div>
+            <div><div class="fk">最長總等待</div><div class="fv" id="dm-c-g-maxw">—</div></div>
+            <div><div class="fk">平均總等待</div><div class="fv" id="dm-c-g-avgw">—</div></div>
+          </div>
+        </div>
+
+        <div class="dm-pane">
+          <div class="dm-pane-head">
+            <span>批次配對（Batched）</span>
+            <span class="sub">視窗結算求全域最小總成本</span>
+          </div>
+          <div class="dm-canvas">
+            <svg id="dm-c-svg-batch" viewBox="0 0 320 220" role="img" aria-label="批次配對平面圖">
+              <title>批次配對平面圖</title>
+            </svg>
+          </div>
+          <div class="dm-pane-foot">
+            <div><div class="fk">總行駛 ETA</div><div class="fv" id="dm-c-b-eta">—</div></div>
+            <div><div class="fk">最長總等待</div><div class="fv" id="dm-c-b-maxw">—</div></div>
+            <div><div class="fk">平均總等待</div><div class="fv" id="dm-c-b-avgw">—</div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="dm-stats">
+        <div class="dm-stat tone-ok">
+          <div class="sk">空駛 ETA 節省</div>
+          <div class="sv" id="dm-c-save-pct">—</div>
+          <div class="sd">批次相對貪婪的行駛降幅</div>
+        </div>
+        <div class="dm-stat" id="dm-c-net-card">
+          <div class="sk">平均總等待淨變化</div>
+          <div class="sv" id="dm-c-wait-diff">—</div>
+          <div class="sd">含視窗等待後的淨盈虧</div>
+        </div>
+        <div class="dm-stat">
+          <div class="sk">跨視窗延後筆數</div>
+          <div class="sv" id="dm-c-unmatched">—</div>
+          <div class="sd">超出視窗或供給不足之任務</div>
+        </div>
+        <div class="dm-stat tone-acc">
+          <div class="sk">改寫配對數</div>
+          <div class="sv" id="dm-c-cross">—</div>
+          <div class="sd">與貪婪不同車的任務筆數</div>
+        </div>
+      </div>
+
+      <div class="status-line" id="dm-c-status">拖曳任一圓點或方塊，或拉動「批次視窗長度」觀察何時視窗等待開始反噬配對紅利。</div>
+    </div>
+  </div>
+
+  <div class="callout accent">
+    <div class="c-title"><span class="ic">關鍵</span>動態視窗與保留緩衝（Hold-back）</div>
+    <p>現代高頻派遣平台通常不寫死單一視窗秒數，而是依分區密度動態調整：低密度離峰區任務稀少，多等 10 秒也不會有第二張單出現，系統直接退回近即時派發；高密度尖峰區則縮短到 2–4 秒就足以累積十多筆任務。更進階的做法是<strong>選擇性留單（Hold-back）</strong>：若某筆任務此刻的最佳候選 ETA 很差，即使已到結算點，系統仍刻意把它留到下一個視窗再配，等附近剛要完工的車輛釋出。</p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>即時貪婪換來零排程延遲但容易陷入交叉長途配對；批次配對在短時間窗內求解最小權重二分圖，用幾秒鐘的視窗等待換取顯著更低的全域空駛 ETA 與更短的最長等待。
+  </div>
+</section>
+
+<section id="s4">
+  <div class="sec-head">
+    <span class="sec-num">04</span>
+    <h2>三種實務情境對照：叫車、外送與倉儲機器人</h2>
+  </div>
+  <p class="sec-sub">同樣叫「派單」，為何叫車、外送與倉儲 AMR 的約束、狀態機與優化目標截然不同。</p>
+  <p>面試時若只籠統回答「用批次配對加 ETA 成本」，很容易被追問卡住。因為<strong>叫車（Ride-hailing）</strong>、<strong>即時外送（Food Delivery）</strong>與<strong>倉儲機器人車隊（Warehouse AGV / AMR Fleet）</strong>雖然共享「空間 × 時間配對」的核心骨架，但它們的業務約束與失效模式有根本差異：</p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>維度</th>
+          <th>叫車（Ride-hailing）</th>
+          <th>即時外送（Food Delivery）</th>
+          <th>倉儲機器人車隊（AGV / AMR）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>延遲與視窗容忍</strong></td>
+          <td class="hl">極敏感（2–5 秒批次窗）</td>
+          <td>中等（15–60 秒，受出餐時間緩衝）</td>
+          <td>毫秒級至 1–2 秒高頻重算</td>
+        </tr>
+        <tr>
+          <td><strong>供給服從度</strong></td>
+          <td>司機可拒單或逾時未接；需 Offer 租約與改派</td>
+          <td>外送員可拒單，且常偏好特定商圈或小費區間</td>
+          <td class="hl">中央強控、零人為拒單；但有電量門檻與硬體故障</td>
+        </tr>
+        <tr>
+          <td><strong>任務結構與合單</strong></td>
+          <td>多為點對點 1 對 1（共乘才需繞路合單）</td>
+          <td class="hl">強多段與合單（取餐 A → 取餐 B → 送客 B → 送客 A）</td>
+          <td>貨架搬運 / 揀貨站排隊；常需預排下一單減少空跑</td>
+        </tr>
+        <tr>
+          <td><strong>成本函數主導項</strong></td>
+          <td>接駕 ETA（乘客體感最直接）</td>
+          <td>出餐預估（Food Prep Time）與外送員抵達對齊，避免到店枯等</td>
+          <td>通道壅塞預測、交會避讓成本、電池續航與充電站距離</td>
+        </tr>
+        <tr>
+          <td><strong>最痛的異常情境</strong></td>
+          <td>尖峰司機挑單造成連續拒單、乘客取消</td>
+          <td>餐廳卡單延誤導致外送員整條合單鏈雪崩</td>
+          <td>狹窄巷道多機死鎖（Deadlock）與局部站點擁堵</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">三種派遣場域的本質差異：叫車拚接駕極短延遲、外送拚多段合單與出餐時間對齊、倉儲車隊拚無通道死鎖與全域吞吐。</p>
+
+  <h3>從對照表提煉出的三個設計分歧</h3>
+  <ul>
+    <li><strong>叫車的核心是「快與準」</strong>：乘客盯著螢幕轉圈，超過 15 秒沒結果就會切去競品 App。因此批次視窗必須極短，且 Offer 逾時通常設在 10–15 秒，務求在 1–2 輪內成交。</li>
+    <li><strong>外送的核心是「合單與時間對齊（Just-in-Time）」</strong>：一張餐點從下單到做好可能需要 12 分鐘，外送員太早到餐廳只是浪費供給產能。因此外送派遣反而<strong>故意延後派單</strong>，藉著拉長批次視窗（30–60 秒）把同方向、同商圈的 2–3 張單合併給同一位外送員，同時讓抵達餐廳的 ETA 剛好對齊出餐時間。</li>
+    <li><strong>倉儲機器人的核心是「中央強控與路網協同」</strong>：機器人不會拒單，因此不需設計人類視角的 Offer 逾時介面；但倉庫通道狹窄，兩台機器人相向而行就會互相堵死。因此倉儲派遣往往把<strong>任務指派（Task Assignment）與路徑規劃（Multi-Agent Path Finding）</strong>耦合考量，並把電量低於門檻的機器人自動切入充電任務佇列。</li>
+  </ul>
+
+  <div class="oneliner">
+    <b>一句話答法</b>叫車追求極短批次窗與低拒單改派延遲；外送借出餐時間拉長視窗做多段合單；倉儲車隊免去人為拒單但必須把通道壅塞與電量調度納入成本。
+  </div>
+</section>
+
+<section id="s5">
+  <div class="sec-head">
+    <span class="sec-num">05</span>
+    <h2>指派狀態機與改派流程</h2>
+  </div>
+  <p class="sec-sub">派單不是一次 RPC 呼叫，而是帶有 Offer 租約、逾時、拒單排除與升級改派的有限狀態機。</p>
+  <p>在叫車與外送這類「供給端是真人」的系統中，配對引擎算出最佳車輛之後，事情還遠沒結束。司機可能正在轉彎沒看到手機、手機進地下室斷網、或者嫌目的地太偏遠直接按拒絕。因此，<strong>指派絕不能直接把訂單改成 <code>ASSIGNED</code></strong>，而必須經過一個帶有<strong>租約有效期限（Offer TTL）</strong>的有限狀態機：</p>
+
+  <pre class="mermaid">
+stateDiagram-v2
+    [*] --> PENDING : 建立任務
+    PENDING --> OFFERED : 發出 Offer 並鎖定車輛租約
+    OFFERED --> ASSIGNED : 供給端接受 + Token 校驗通過
+    OFFERED --> REASSIGNING : 供給端拒單或 TTL 逾時
+    REASSIGNING --> OFFERED : 排除已拒車輛、選下一候選
+    REASSIGNING --> UNFULFILLED : 超過重試上限或總等待逾時
+    ASSIGNED --> [*]
+    UNFULFILLED --> [*]
+  </pre>
+  <p class="cap">指派生命週期的核心是 <code>OFFERED</code> 中間態：它用有時效的租約保護「正在考慮接單的車」，避免在等待回應的幾秒內被其他任務同時派走。</p>
+
+  <h3>兩種常見的派發策略：循序單發 vs 有限廣播</h3>
+  <p>當系統為一筆任務排好候選清單 <code>[V1, V2, V3]</code>，有兩種派發手段：</p>
+  <ul>
+    <li><strong>循序單發（Sequential / Exclusive Offer）</strong>：每次只鎖定最優的 1 台車發 Offer，等待最多 <var>TTL</var> 秒（例如 12 秒）；接受則成交，拒單或逾時才釋放鎖定並把該車加入本單黑名單，改派給下一位。優點是司機體驗好（看到單就一定搶得到），無效鎖車少；缺點是若前兩位都擺著不理直到逾時，乘客就得乾等 <code>2 × TTL</code> 秒。</li>
+    <li><strong>有限廣播（Broadcast Race）</strong>：同時把 Offer 推給前 <var>k</var> 台（如 3 台）候選車，誰先按接受且通過並發版本校驗就成交，其餘車輛收到「已被搶走」通知並釋放。優點是大幅縮短最壞情況下的成交延遲；缺點是頻繁出現「按了接受卻被搶走」的挫折感，且在廣播期間若同時鎖住多台車，會拉高整個車隊的無效鎖車時間（若不鎖車，則必須做好第 6 節的並發衝突攔截）。</li>
+  </ul>
+
+  <p>實務上，許多平台採<strong>混合升級策略</strong>：前 1–2 輪對最優候選用循序單發保護體驗；一旦進入第 3 輪改派或任務已等待接近 SLA 上限，才擴大搜尋半徑並改為有限廣播衝刺成交。</p>
+  <div class="demo" id="demo-offer-sm">
+    <div class="demo-bar">
+      <span class="label">互動 · 指派狀態機與改派推進器</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;color:var(--text-2)">設定派發策略、TTL 與拒單／搶單條件，逐事件推進觀察租約與改派代價</span>
+    </div>
+    <div class="demo-body">
+      <div class="dm-ctrls">
+        <div class="dm-ctrl">
+          <span class="kl">派單模式</span>
+          <div class="seg" id="dm-a-policy-seg" role="group" aria-label="派單模式">
+            <button type="button" data-policy="seq" aria-pressed="true">循序單發（Sequential）</button>
+            <button type="button" data-policy="bcast" aria-pressed="false">有限廣播（k=3）</button>
+          </div>
+        </div>
+        <div class="dm-ctrl">
+          <span class="kl">並發搶單測試</span>
+          <div class="seg" id="dm-a-race-seg" role="group" aria-label="並發搶單測試">
+            <button type="button" data-race="off" aria-pressed="true">無外部衝突</button>
+            <button type="button" data-race="on" aria-pressed="false">注入他單搶 V1</button>
+          </div>
+        </div>
+        <label class="dm-ctrl" for="dm-a-reject">
+          <span class="kl">候選端回應條件</span>
+          <select id="dm-a-reject">
+            <option value="r1">V1 拒單（4s）、V2 接受</option>
+            <option value="t2">V1 與 V2 皆逾時、V3 接受</option>
+            <option value="none">V1 正常接受（3s）</option>
+            <option value="all">候選全數拒單或逾時</option>
+          </select>
+        </label>
+        <label class="dm-ctrl" for="dm-a-ttl">
+          <span class="kl">Offer 租約 TTL <span class="kv" id="dm-a-ttl-val">12 秒</span></span>
+          <input type="range" id="dm-a-ttl" min="5" max="25" step="1" value="12">
+          <span>逾時未回應即釋放鎖定並觸發改派</span>
+        </label>
+      </div>
+
+      <div class="dm-toolbar">
+        <div class="dm-acts">
+          <button type="button" class="btn" id="dm-a-prev">回退</button>
+          <button type="button" class="btn primary" id="dm-a-next">推進下一事件</button>
+          <button type="button" class="btn" id="dm-a-jump">直達終態</button>
+          <button type="button" class="btn" id="dm-a-reset">重置</button>
+        </div>
+        <div class="legend" style="margin:0">
+          <span><i class="dot ns-idle"></i>待命</span>
+          <span><i class="dot ns-lock"></i>租約鎖定</span>
+          <span><i class="dot ns-ok"></i>成交 / 攔截生效</span>
+          <span><i class="dot ns-bad"></i>拒單 / 逾時</span>
+        </div>
+      </div>
+
+      <div class="dm-sm-canvas">
+        <svg id="dm-a-svg" viewBox="0 0 680 180" role="img" aria-label="指派狀態機即時轉移圖">
+          <title>指派狀態機即時轉移圖</title>
+        </svg>
+      </div>
+
+      <div class="dm-cand-list">
+        <div class="dm-cand-head">
+          <div>車輛</div>
+          <div>接駕 ETA</div>
+          <div>版本號</div>
+          <div>狀態與 Offer 說明</div>
+          <div>標記</div>
+        </div>
+        <div id="dm-a-cands"></div>
+      </div>
+
+      <div class="dm-stats">
+        <div class="dm-stat tone-acc">
+          <div class="sk">累計派單耗時</div>
+          <div class="sv" id="dm-a-elapsed">—</div>
+          <div class="sd">從建單至今的秒數</div>
+        </div>
+        <div class="dm-stat">
+          <div class="sk">累計發出 Offer</div>
+          <div class="sv" id="dm-a-attempts">—</div>
+          <div class="sd">跨候選試派次數</div>
+        </div>
+        <div class="dm-stat" id="dm-a-eta-card">
+          <div class="sk">成交接駕 ETA</div>
+          <div class="sv" id="dm-a-eta">—</div>
+          <div class="sd">中標車實際趕赴時間</div>
+        </div>
+        <div class="dm-stat" id="dm-a-blk-card">
+          <div class="sk">並發衝突攔截</div>
+          <div class="sv" id="dm-a-blocked">—</div>
+          <div class="sd">版本號擋下的雙派</div>
+        </div>
+        <div class="dm-stat tone-warn">
+          <div class="sk">無效鎖車總量</div>
+          <div class="sv" id="dm-a-wasted">—</div>
+          <div class="sd">因逾時或廣播浪費的車秒</div>
+        </div>
+      </div>
+
+      <div class="status-line" id="dm-a-status">按「推進下一事件」逐步觀察 Offer 租約建立、拒單改派與並發攔截。</div>
+    </div>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>透過帶 TTL 租約的 <code>OFFERED</code> 中間態、已拒車輛黑名單與循序／廣播混合升級，派遣系統能在不雙派的前提下把改派長尾壓進 SLA 內。
+  </div>
+</section>
+
+<section id="s6">
+  <div class="sec-head">
+    <span class="sec-num">06</span>
+    <h2>並發控制：杜絕一單多派與一車多單</h2>
+  </div>
+  <p class="sec-sub">雙邊唯一性不變量、地理分區單執行緒配對、樂觀鎖版本號與跨邊界車輛處理。</p>
+  <p>派遣系統的正確性建立在兩條對稱的不變量上：<strong>一單最多只能派給一台車（Task Uniqueness）</strong>，且<strong>一台車在同一時刻最多只能持有一個有效鎖定或任務（Vehicle Uniqueness，合單容量內則受槽位上限約束）</strong>。在數千台車與數百個 Matcher 實例同時運作的環境裡，只要這兩條不變量有一條失守，就會出現兩位司機開到同一個路口搶一位乘客，或一位司機手機同時跳出兩筆互相衝突的任務。</p>
+
+  <pre class="mermaid">
+sequenceDiagram
+    participant M1 as Matcher A（任務 T1）
+    participant M2 as Matcher B（任務 T2）
+    participant S as 狀態守門（Vehicle V1, ver=7）
+    M1->>S: CAS Reserve(V1, task=T1, expect_ver=7)
+    M2->>S: CAS Reserve(V1, task=T2, expect_ver=7)
+    S-->>M1: 成功：ver=8，簽發 OfferToken=8（TTL 12s）
+    S-->>M2: 拒絕：版本衝突（現為 8），T2 轉派次近車 V2
+    Note over M1,S: 若 V1 逾時未回應，租約過期釋放，ver 推進至 9
+    M1->>S: 遲到 Accept(OfferToken=8)
+    S-->>M1: 拒絕：Token 8 已過期，防止幽靈成交
+  </pre>
+  <p class="cap">同時守住「即時搶車衝突」與「逾時後遲到回應」兩道防線：前者靠版本號 CAS，後者靠單調遞增的 OfferToken（Fencing Token）。</p>
+
+  <h3>三條常見並發防線的取捨</h3>
+  <p>關於關係型資料庫如何使用資料列鎖（Row Lock）與避免多資源加鎖死鎖的底層機制，已在資料庫鎖與死鎖篇完整探討；在派遣引擎架構層，團隊通常會從以下三條路線擇一或混用：</p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>防線模式</th>
+          <th>核心做法</th>
+          <th>優點</th>
+          <th>主要挑戰</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>1. 狀態儲存 CAS / 樂觀鎖</strong></td>
+          <td>以條件寫入（如 <code>WHERE state='IDLE' AND version=v</code> 或 Redis Lua 原子腳本）同時鎖定任務與車輛</td>
+          <td>Matcher 無狀態、容易水平擴展</td>
+          <td>尖峰熱區多個批次實例搶同一群車時，衝突重試率飆高</td>
+        </tr>
+        <tr>
+          <td><strong>2. 地理分區單執行緒配對（Partitioned Actor）</strong></td>
+          <td>依空間格網（如 H3 粗網格）路由，每個分區由單一執行緒／Actor 依序跑批次視窗</td>
+          <td class="hl">分區內天然零鎖競爭，批次求解直接看到一致快照</td>
+          <td>需處理跨分區邊界的車與任務（見下方邊界策略）與單點容錯移轉</td>
+        </tr>
+        <tr>
+          <td><strong>3. 租約 + Fencing Token 端對端冪等</strong></td>
+          <td>每次發出 Offer 簽發遞增 <code>offer_id</code>／<code>version</code>，App 端按接受必帶原 Token 回傳</td>
+          <td class="hl">擋下網路延遲導致的「逾時後遲到 Accept」與重複點擊</td>
+          <td>必須與上述 1 或 2 搭配，單獨無法解決兩個 Matcher 同時發 Offer</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">高吞吐派遣平台最常見的黃金組合是「地理分區單執行緒配對」降低熱區鎖競爭，再於寫入層與 App 回調層掛上「租約 + Fencing Token」守住最終不變量。</p>
+
+  <h3>跨分區邊界怎麼處理？</h3>
+  <p>採用地理分區 Actor 時，最常被面試官追問的是：<em>「如果乘客在 A 區邊界，最近的車卻在 100 公尺外的 B 區怎麼辦？」</em>實務上主要有兩種解法：</p>
+  <ul>
+    <li><strong>交錯平移分區（Shifted Grid / Overlapping Tiling）</strong>：每個批次輪次把分區網格邊界微幅平移半格，使這一輪落在邊界的任務在下一輪落在分區中央；適合容許幾秒跨輪的場景。</li>
+    <li><strong>外圍車借調協議（Cross-Shard Reserve）</strong>：A 區在本地候選不足時，向相鄰 B 區發起帶短 TTL 的車輛預留 RPC，底層仍靠車輛專屬的 CAS 版本號確保 B 區不會同時把同一台車派出去。</li>
+  </ul>
+
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">陷阱</span>把「司機按下接受」當成必定成功</div>
+    <p>司機在租約倒數最後 0.5 秒按下接受，封包經過行動網路延遲 1.2 秒才抵達伺服器——此時後端定時器可能早已判定逾時並把這張單改派給下一台車。如果後端沒有比對 <code>OfferToken</code>，這筆遲到的 Accept 就會覆蓋掉新司機的指派造成雙派。因此前端必須等待伺服器回傳 <code>200 OK</code> 才顯示接單成功，並優雅提示「此單已逾時改派」。</p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>雙邊唯一性靠「地理分區單寫降競爭 + 條件寫入 CAS 守門 + 單調遞增 OfferToken 擋遲到回調」三層聯防，絕不能信任未校驗版本的司機端回報。
+  </div>
+</section>
+
+<section id="s7">
+  <div class="sec-head">
+    <span class="sec-num">07</span>
+    <h2>供需失衡、排隊與優先權設計</h2>
+  </div>
+  <p class="sec-sub">車多單少與單多車少的非對稱策略、老化權重防飢餓，以及避免擴大半徑反噬的背壓機制。</p>
+  <p>前面幾節大多假設「附近總有幾台空車可以挑」，但在雨天下班尖峰、演唱會散場或雙十一大促的倉儲揀貨時，系統會劇烈偏向兩種極端之一：<strong>車多單少（Undersubscribed）</strong>或<strong>單多車少（Oversubscribed）</strong>。兩種狀態下的最佳策略完全不對稱。</p>
+
+  <h3>兩種極端狀態的非對稱目標</h3>
+  <ul>
+    <li><strong>車多單少（供給過剩，負載比 <var>ρ &lt; 0.8</var>）</strong>：任務幾乎都能立即找到低 ETA 車輛。此時優化重點除了短 ETA，還要防止「永遠只派給站點最前面的同一小撮車」造成其他司機長期空轉離線。做法是在成本函數中加入空等公平性權重，或在機場／車站這類固定場域啟用<strong>虛擬 FIFO 排隊區（Virtual Queue）</strong>。</li>
+    <li><strong>單多車少（需求過載，負載比 <var>ρ &gt; 1.0</var>）</strong>：空車清單為空，任務被迫進入待派佇列，直到有車輛完工釋出才被配對。這時候誰先拿到下一台釋出的車，取決於<strong>優先權與老化（Aging）規則</strong>。</li>
+  </ul>
+
+  <h3>防飢餓的老化加權公式</h3>
+  <p>若直接用「純靜態優先權」（例如急件／VIP／高毛利單永遠排在普通單前面），一旦系統處於高負載或過載，源源不絕的急件會把普通單永遠壓在隊尾，造成<strong>飢餓（Starvation）</strong>。標準解法是讓每筆任務的動態排程分數隨等待時間線性成長：</p>
+
+  <div class="formula">Score(t) = BasePriority(t) + α · WaitMinutes(t) − β · MinETA(t)</div>
+
+  <p>其中 <var>BasePriority(t)</var> 區分急件（例如 100 分）與普通單（例如 40 分）；老化係數 <var>α</var>（每多等 1 分鐘加幾分）保證普通單等滿一定時間（如 <code>(100 − 40) / α</code> 分鐘）後必定反超新進急件；<var>β · MinETA(t)</var> 則避免把好不容易釋出的車派給極遠處的高分單，維持車隊整體服務率。</p>
+  <div class="demo" id="demo-queue-priority">
+    <div class="demo-bar">
+      <span class="label">互動 · 供需失衡與老化權重排隊掃描</span>
+      <span class="label" style="text-transform:none;font-family:var(--sans);font-size:12px;color:var(--text-2)">調整抵達率、供給率、急件占比與老化係數，觀察 30 分鐘內飢餓效應與 SLA 違約</span>
+    </div>
+    <div class="demo-body">
+      <div class="dm-ctrls">
+        <label class="dm-ctrl" for="dm-q-demand">
+          <span class="kl">任務抵達率 λ <span class="kv" id="dm-q-demand-val">52 單/分</span></span>
+          <input type="range" id="dm-q-demand" min="10" max="80" step="2" value="52">
+          <span>需求端每分鐘湧入的任務量</span>
+        </label>
+        <label class="dm-ctrl" for="dm-q-supply">
+          <span class="kl">車隊服務率 μ <span class="kv" id="dm-q-supply-val">38 單/分</span></span>
+          <input type="range" id="dm-q-supply" min="15" max="60" step="1" value="38">
+          <span>供給端每分鐘可消化的任務量</span>
+        </label>
+        <label class="dm-ctrl" for="dm-q-vip">
+          <span class="kl">急件 / 高 SLA 占比 <span class="kv" id="dm-q-vip-val">40%</span></span>
+          <input type="range" id="dm-q-vip" min="5" max="60" step="5" value="40">
+          <span>基礎優先權高出普通單 40 分</span>
+        </label>
+        <label class="dm-ctrl" for="dm-q-aging">
+          <span class="kl">老化權重 α <span class="kv" id="dm-q-aging-val">6 分/分</span></span>
+          <input type="range" id="dm-q-aging" min="0" max="20" step="1" value="6">
+          <span>普通單每多等 1 分鐘獲得的追分（0 = 純優先權）</span>
+        </label>
+      </div>
+
+      <div class="dm-toolbar">
+        <div class="dm-acts">
+          <button type="button" class="btn" id="dm-q-reset">重置預設</button>
+        </div>
+        <div class="legend" style="margin:0">
+          <span><i class="dot ns-bad"></i>純優先權普通單最長等待</span>
+          <span><i class="dot ns-wait"></i>老化加權普通單最長等待</span>
+          <span><i class="dot ns-ok"></i>老化加權急件平均等待</span>
+        </div>
+      </div>
+
+      <div class="dm-q-plot">
+        <svg id="dm-q-svg" viewBox="0 0 680 210" role="img" aria-label="30 分鐘排隊等待時間對比曲線圖">
+          <title>30 分鐘排隊等待時間對比曲線圖</title>
+        </svg>
+      </div>
+
+      <div class="dm-stats">
+        <div class="dm-stat" id="dm-q-util-card">
+          <div class="sk">供需負載比 ρ = λ/μ</div>
+          <div class="sv" id="dm-q-util">—</div>
+          <div class="sd">&gt; 100% 表示佇列持續膨脹</div>
+        </div>
+        <div class="dm-stat tone-bad">
+          <div class="sk">純優先權普通單最長等待</div>
+          <div class="sv" id="dm-q-strict-max">—</div>
+          <div class="sd">α = 0 時的飢餓尾端</div>
+        </div>
+        <div class="dm-stat tone-acc">
+          <div class="sk">老化加權普通單最長等待</div>
+          <div class="sv" id="dm-q-aging-max">—</div>
+          <div class="sd">套用目前 α 係數的結果</div>
+        </div>
+        <div class="dm-stat tone-ok">
+          <div class="sk">急件平均等待</div>
+          <div class="sv" id="dm-q-vip-avg">—</div>
+          <div class="sd">老化拉高時急件需分攤的延遲</div>
+        </div>
+        <div class="dm-stat" id="dm-q-breach-card">
+          <div class="sk">SLA 違約率 / 積壓</div>
+          <div class="sv" id="dm-q-breach">—</div>
+          <div class="sd">等待逾 10 分鐘比例與末期單量</div>
+        </div>
+      </div>
+
+      <div class="status-line" id="dm-q-status">拖動滑桿觀察當 λ &gt; μ 時，單靠調高老化係數只能改善公平性，無法消除總積壓——系統必須啟動背壓與供需調節。</div>
+    </div>
+  </div>
+
+  <div class="callout warn">
+    <div class="c-title"><span class="ic">陷阱</span>盲目擴大搜尋半徑引發的「野鵝追逐效應（Wild Goose Chase）」</div>
+    <p>單多車少時，最直覺卻最致命的反應是不斷把搜尋半徑從 2 km 擴張到 8 km。結果是原本在 8 km 外很快就能服務當地乘客的空車，被拉去開 15 分鐘空車接遠方乘客——這 15 分鐘裡這台車完全沒有在載客，導致整個城市的<strong>有效供給服務率 <var>μ</var> 進一步崩跌</strong>，形成「越缺車 → 派越遠 → 空駛更久 → 更缺車」的死亡螺旋。正確的防線是對最大接駕 ETA 設硬上限，寧可讓任務在原區排隊等附近完工車、或啟動動態定價／限流背壓來把 <var>λ</var> 壓回 <var>μ</var> 以下。</p>
+  </div>
+
+  <div class="oneliner">
+    <b>一句話答法</b>老化權重解決的是過載下的公平性與飢餓問題，但當抵達率持續大於服務率時，絕不能靠無限擴大搜尋半徑硬派（會引發野鵝追逐雪崩），而必須設 ETA 上限並啟動背壓或供需調節。
+  </div>
+</section>
+
+<section id="s8">
+  <div class="sec-head">
+    <span class="sec-num">08</span>
+    <h2>架構演進與面試設計清單</h2>
+  </div>
+  <p class="sec-sub">從最小可行派遣到多目標批次調度，以及系統設計面試中的高頻追問切入點。</p>
+  <p>真實世界沒有團隊第一天就寫出全城多目標整數規劃器。派遣系統通常隨訂單密度沿著三個階段演進：</p>
+  <ol>
+    <li><strong>階段一：單區貪婪 + 資料庫條件鎖</strong>——早期單量低（每分鐘數十單），用空間索引挑 Top-K，按預估距離或簡易 ETA 排序，以條件 <code>UPDATE</code> 或 Redis 租約發循序 Offer。開發快、好除錯。</li>
+    <li><strong>階段二：地理分區批次配對 + 完整 Offer 狀態機</strong>——進入高密度都會區後，改為按空間格網切分單執行緒 Matcher，開 2–5 秒批次視窗呼叫路網 ETA Matrix 求解最小權重二分圖配對，並補齊 Fencing Token 與改派升級策略。</li>
+    <li><strong>階段三：動態視窗、預派與多目標調度</strong>——進一步納入即將完工車輛（On-trip Pre-dispatch）、選擇性留單（Hold-back）、外送多段合單，以及結合區域供需預測的主動車隊引導（Rebalancing）。</li>
+  </ol>
+
+  <h3>面試高頻追問速查表</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>面試官追問</th>
+          <th>核心答題切入點</th>
+          <th>關鍵名詞與對應章節</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>為什麼不用直線距離排最近的車？</td>
+          <td>忽略河道、單行道、航向與擁塞；應以空間索引做 Top-K 粗篩，再用路網 ETA Matrix 精算。</td>
+          <td>Two-stage ETA Matrix（第 2 節）</td>
+        </tr>
+        <tr>
+          <td>即時派單與批次配對怎麼取捨？</td>
+          <td>貪婪零排程延遲但會造成交叉長途；短視窗批次以幾秒等待換全域更低 ETA，視窗過長反被等待吞噬。</td>
+          <td>Bipartite Matching / 動態視窗（第 3 節）</td>
+        </tr>
+        <tr>
+          <td>司機一直不點接受或網路慢半拍怎麼辦？</td>
+          <td>經由帶 TTL 的 <code>OFFERED</code> 中間態、已拒黑名單與循序轉廣播升級；接受時必驗 <code>OfferToken</code>。</td>
+          <td>Offer Lease / Fencing Token（第 5 節、第 6 節）</td>
+        </tr>
+        <tr>
+          <td>如何保證絕不一單多派、一車多單？</td>
+          <td>地理分區單執行緒消除同區競爭 + 儲存層版本號 CAS + 跨區借調短租約（底層鎖見資料庫鎖與死鎖篇）。</td>
+          <td>Partitioned Actor + CAS（第 6 節）</td>
+        </tr>
+        <tr>
+          <td>尖峰完全沒車時該擴大搜尋半徑嗎？</td>
+          <td>設接駕 ETA 硬上限避免野鵝追逐效應壓垮有效供給；搭配老化加權排隊與動態定價／限流背壓。</td>
+          <td>Wild Goose Chase / Aging（第 7 節）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="cap">面試答題時先確認場域（叫車、外送或倉儲）的延遲與合單約束，再依序展開 ETA 成本、批次配對、狀態機與並發守門，即可展現完整架構視野。</p>
+
+  <div class="oneliner">
+    <b>一句話答法</b>優秀的派遣系統不是去追求單點極致演算法，而是讓「路網 ETA 成本、短窗全域配對、帶 Fencing Token 的 Offer 狀態機、分區並發控制與防野鵝追逐背壓」五條防線彼此咬合。
+  </div>
+</section>

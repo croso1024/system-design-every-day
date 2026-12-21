@@ -1,0 +1,1301 @@
+<script>
+(function () {
+  "use strict";
+
+  /* (1) 常數與參數表 */
+  var RIVER_X = 160;
+  var BRIDGE_Y = 34;
+  var SPEED_PX_PER_SEC = 1.6;
+
+  var COMPARE_PRESETS = {
+    river: {
+      cars: [
+        { id: "V1", x: 92,  y: 148 },
+        { id: "V2", x: 136, y: 42  },
+        { id: "V3", x: 190, y: 44  },
+        { id: "V4", x: 242, y: 152 }
+      ],
+      tasks: [
+        { id: "T1", x: 108, y: 98,  arriveSec: 0 },
+        { id: "T2", x: 46,  y: 196, arriveSec: 4 },
+        { id: "T3", x: 222, y: 100, arriveSec: 7 },
+        { id: "T4", x: 292, y: 196, arriveSec: 10 }
+      ]
+    },
+    surge: {
+      cars: [
+        { id: "V1", x: 96,  y: 120 },
+        { id: "V2", x: 140, y: 66  },
+        { id: "V3", x: 214, y: 124 },
+        { id: "V4", x: 184, y: 58  }
+      ],
+      tasks: [
+        { id: "T1", x: 112, y: 92,  arriveSec: 0 },
+        { id: "T2", x: 42,  y: 186, arriveSec: 3 },
+        { id: "T3", x: 202, y: 92,  arriveSec: 6 },
+        { id: "T4", x: 286, y: 188, arriveSec: 9 }
+      ]
+    },
+    spread: {
+      cars: [
+        { id: "V1", x: 118, y: 162 },
+        { id: "V2", x: 266, y: 60  },
+        { id: "V3", x: 206, y: 164 },
+        { id: "V4", x: 56,  y: 52  }
+      ],
+      tasks: [
+        { id: "T1", x: 88,  y: 112, arriveSec: 0 },
+        { id: "T2", x: 44,  y: 196, arriveSec: 5 },
+        { id: "T3", x: 234, y: 114, arriveSec: 8 },
+        { id: "T4", x: 292, y: 196, arriveSec: 11 }
+      ]
+    }
+  };
+
+  var EXTRA_CAR_POOL = [
+    { id: "V5", x: 186, y: 46 },
+    { id: "V6", x: 66,  y: 134 }
+  ];
+
+  var EXTRA_TASK_POOL = [
+    { id: "T5", x: 268, y: 118, arriveSec: 21 },
+    { id: "T6", x: 128, y: 46,  arriveSec: 27 }
+  ];
+
+  var SM_CANDIDATES = [
+    { id: "V1", etaSec: 165, baseVer: 7 },
+    { id: "V2", etaSec: 230, baseVer: 4 },
+    { id: "V3", etaSec: 315, baseVer: 9 }
+  ];
+
+  var QUEUE_HORIZON_MIN = 30;
+  var QUEUE_SLA_MIN = 10;
+  var VIP_BASE_PRIORITY = 60;
+  var NORMAL_BASE_PRIORITY = 20;
+
+  /* (2) compute* 純函式 —— 嚴禁碰 DOM 或宿主 API */
+  function clampNum(val, lo, hi, fallback) {
+    var n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    if (n < lo) return lo;
+    if (n > hi) return hi;
+    return n;
+  }
+
+  function travelEtaSec(car, task, costMode) {
+    var dx = car.x - task.x;
+    var dy = car.y - task.y;
+    var directPx = Math.sqrt(dx * dx + dy * dy);
+    if (costMode === "euclid") {
+      return Math.max(15, Math.round(directPx / SPEED_PX_PER_SEC));
+    }
+    var crossesRiver = (car.x < RIVER_X && task.x > RIVER_X) || (car.x > RIVER_X && task.x < RIVER_X);
+    if (!crossesRiver) {
+      return Math.max(15, Math.round((directPx * 1.12) / SPEED_PX_PER_SEC));
+    }
+    var toBridge = Math.abs(car.x - RIVER_X) + Math.abs(car.y - BRIDGE_Y);
+    var fromBridge = Math.abs(task.x - RIVER_X) + Math.abs(task.y - BRIDGE_Y);
+    var detourPx = toBridge + fromBridge + 28;
+    return Math.max(20, Math.round(detourPx / SPEED_PX_PER_SEC));
+  }
+
+  function solveMinBipartite(tasks, cars, costMode) {
+    var m = tasks.length;
+    var n = cars.length;
+    var k = Math.min(m, n);
+    if (k === 0) return [];
+    var costMat = [];
+    for (var i = 0; i < m; i += 1) {
+      costMat[i] = [];
+      for (var j = 0; j < n; j += 1) {
+        costMat[i][j] = travelEtaSec(cars[j], tasks[i], costMode);
+      }
+    }
+    var bestCost = 1e15;
+    var bestAssign = null;
+    var usedCar = [];
+    for (var u = 0; u < n; u += 1) usedCar[u] = false;
+    var curAssign = [];
+
+    function dfs(tIdx, matchedCount, accCost) {
+      if (accCost >= bestCost) return;
+      if (matchedCount === k) {
+        bestCost = accCost;
+        bestAssign = curAssign.slice();
+        return;
+      }
+      if (tIdx >= m) return;
+      var remainTasks = m - tIdx;
+      var needMore = k - matchedCount;
+      for (var c = 0; c < n; c += 1) {
+        if (usedCar[c]) continue;
+        usedCar[c] = true;
+        curAssign.push({ taskIdx: tIdx, carIdx: c, etaSec: costMat[tIdx][c] });
+        dfs(tIdx + 1, matchedCount + 1, accCost + costMat[tIdx][c]);
+        curAssign.pop();
+        usedCar[c] = false;
+      }
+      if (remainTasks > needMore) {
+        dfs(tIdx + 1, matchedCount, accCost);
+      }
+    }
+
+    dfs(0, 0, 0);
+    return bestAssign || [];
+  }
+
+  function cloneCands(list) {
+    var out = [];
+    for (var i = 0; i < list.length; i += 1) {
+      var c = list[i];
+      out.push({
+        id: c.id,
+        etaSec: c.etaSec,
+        ver: c.ver,
+        status: c.status,
+        note: c.note,
+        pillTone: c.pillTone,
+        pillText: c.pillText
+      });
+    }
+    return out;
+  }
+
+  // @probe fn       computeOfferStateMachine
+  // @probe baseline {"policy":"seq","rejectPattern":"t2","ttlSec":12,"race":"on","step":4}
+  // @probe sweep    {"policy":["seq","bcast"],"rejectPattern":["none","t2","all"],"ttlSec":[6,22],"race":["off","on"],"step":[0,6]}
+  function computeOfferStateMachine(p) {
+    var policy = p && p.policy === "bcast" ? "bcast" : "seq";
+    var rejectPattern = p && (p.rejectPattern === "none" || p.rejectPattern === "r1" || p.rejectPattern === "t2" || p.rejectPattern === "all")
+      ? p.rejectPattern : "r1";
+    var ttlSec = clampNum(p && p.ttlSec, 5, 25, 12);
+    var race = p && p.race === "on" ? "on" : "off";
+
+    var cands = [];
+    for (var i = 0; i < SM_CANDIDATES.length; i += 1) {
+      cands.push({
+        id: SM_CANDIDATES[i].id,
+        etaSec: SM_CANDIDATES[i].etaSec,
+        ver: SM_CANDIDATES[i].baseVer,
+        status: "IDLE",
+        note: "可派候選，等待配對",
+        pillTone: "",
+        pillText: "IDLE"
+      });
+    }
+
+    var timeline = [];
+    var elapsed = 0;
+    var attempts = 0;
+    var blocked = 0;
+    var wasted = 0;
+    var finalEta = 0;
+
+    function pushSnap(stateName, summary, activeIds, leaseLeft) {
+      timeline.push({
+        state: stateName,
+        elapsedSec: elapsed,
+        attempts: attempts,
+        blockedConflicts: blocked,
+        wastedLockSec: wasted,
+        finalEtaSec: finalEta,
+        leaseRemainingSec: leaseLeft,
+        activeIds: activeIds.slice(),
+        summary: summary,
+        candidates: cloneCands(cands)
+      });
+    }
+
+    pushSnap("PENDING", "新任務建立，空間索引與 ETA Matrix 產出 3 台候選車（V1/V2/V3）。", [], 0);
+
+    if (policy === "seq") {
+      var seqOutcomes = rejectPattern === "none"
+        ? [{ act: "accept", dt: 3 }]
+        : rejectPattern === "r1"
+          ? [{ act: "reject", dt: 4 }, { act: "accept", dt: 3 }]
+          : rejectPattern === "t2"
+            ? [{ act: "timeout", dt: ttlSec }, { act: "timeout", dt: ttlSec }, { act: "accept", dt: 4 }]
+            : [{ act: "reject", dt: 4 }, { act: "timeout", dt: ttlSec }, { act: "timeout", dt: ttlSec }];
+
+      for (var k = 0; k < seqOutcomes.length; k += 1) {
+        var c = cands[k];
+        var outc = seqOutcomes[k];
+        attempts += 1;
+        c.ver += 1;
+        c.status = "RESERVED";
+        c.pillTone = "lock";
+        c.pillText = "LOCKED";
+        c.note = "簽發 OfferToken=" + c.ver + "，租約 TTL " + ttlSec + " 秒";
+        pushSnap(
+          "OFFERED",
+          "鎖定 " + c.id + "（ver=" + c.ver + "）並發出專屬 Offer，倒數 " + ttlSec + " 秒等待回應。",
+          [c.id],
+          ttlSec
+        );
+
+        if (k === 0 && race === "on") {
+          elapsed += 1;
+          blocked += 1;
+          c.note = "他單嘗試 CAS 搶車（expect_ver=" + (c.ver - 1) + "）被版本號 " + c.ver + " 攔截";
+          c.pillTone = "ok";
+          c.pillText = "GUARDED";
+          pushSnap(
+            "OFFERED",
+            "並發保護生效：另一個 Matcher 嘗試搶鎖 " + c.id + "，因版本已推進至 " + c.ver + " 被 CAS 拒絕。",
+            [c.id],
+            Math.max(1, ttlSec - 1)
+          );
+          c.pillTone = "lock";
+          c.pillText = "LOCKED";
+        }
+
+        var stepDt = (k === 0 && race === "on") ? Math.max(1, outc.dt - 1) : outc.dt;
+        elapsed += stepDt;
+
+        if (outc.act === "accept") {
+          finalEta = c.etaSec;
+          c.ver += 1;
+          c.status = "ASSIGNED";
+          c.pillTone = "ok";
+          c.pillText = "ASSIGNED";
+          c.note = "回帶有效 Token 接受指派，接駕 ETA " + c.etaSec + " 秒";
+          pushSnap(
+            "ASSIGNED",
+            c.id + " 憑有效 OfferToken 確認接單，成交耗時 " + elapsed + " 秒，接駕 ETA " + c.etaSec + " 秒。",
+            [c.id],
+            0
+          );
+          break;
+        } else {
+          wasted += outc.dt;
+          c.ver += 1;
+          c.status = outc.act === "reject" ? "REJECTED" : "EXPIRED";
+          c.pillTone = "bad";
+          c.pillText = outc.act === "reject" ? "REJECTED" : "EXPIRED";
+          c.note = outc.act === "reject"
+            ? "主動拒單（耗時 " + outc.dt + " 秒），列入本單黑名單並釋放鎖"
+            : "超過 TTL " + ttlSec + " 秒未回應，租約失效、版本推進至 " + c.ver;
+          var hasNext = k + 1 < seqOutcomes.length;
+          if (hasNext) {
+            pushSnap(
+              "REASSIGNING",
+              c.id + (outc.act === "reject" ? " 拒單" : " 租約逾時") + "，累計無效鎖車 " + wasted + " 車秒，改派下一候選。",
+              [],
+              0
+            );
+          } else {
+            pushSnap(
+              "UNFULFILLED",
+              "所有候選皆未成交（耗時 " + elapsed + " 秒、無效鎖車 " + wasted + " 車秒），任務進入重排或通知無車。",
+              [],
+              0
+            );
+          }
+        }
+      }
+    } else {
+      attempts += 3;
+      for (var b = 0; b < cands.length; b += 1) {
+        cands[b].ver += 1;
+        cands[b].status = "RESERVED";
+        cands[b].pillTone = "lock";
+        cands[b].pillText = "BCAST";
+        cands[b].note = "同步廣播 OfferToken=" + cands[b].ver + "（TTL " + ttlSec + "s）";
+      }
+      pushSnap(
+        "OFFERED",
+        "有限廣播模式：同時向 V1/V2/V3 推送 Offer，誰先回傳有效 Token 即中標。",
+        ["V1", "V2", "V3"],
+        ttlSec
+      );
+
+      if (race === "on") {
+        elapsed += 1;
+        blocked += 1;
+        cands[0].note = "他單併發搶鎖 V1 遭版本號 " + cands[0].ver + " 攔截";
+        cands[0].pillTone = "ok";
+        cands[0].pillText = "GUARDED";
+        pushSnap(
+          "OFFERED",
+          "並發保護生效：外部任務搶奪 V1 被版本校驗擋下；廣播仍持續等待首個接受者。",
+          ["V1", "V2", "V3"],
+          Math.max(1, ttlSec - 1)
+        );
+        cands[0].pillTone = "lock";
+        cands[0].pillText = "BCAST";
+      }
+
+      if (rejectPattern === "all") {
+        var remAll = race === "on" ? Math.max(1, ttlSec - 1) : ttlSec;
+        elapsed += remAll;
+        wasted += ttlSec * 3;
+        for (var x = 0; x < cands.length; x += 1) {
+          cands[x].ver += 1;
+          cands[x].status = "EXPIRED";
+          cands[x].pillTone = "bad";
+          cands[x].pillText = "EXPIRED";
+          cands[x].note = "廣播逾時（" + ttlSec + "s）無車接單，全面釋放";
+        }
+        pushSnap(
+          "UNFULFILLED",
+          "廣播視窗 " + ttlSec + " 秒屆滿仍無人接單，3 台車合計空鎖 " + wasted + " 車秒，轉為未成交。",
+          [],
+          0
+        );
+      } else {
+        var winnerIdx = rejectPattern === "none" ? 0 : rejectPattern === "r1" ? 1 : 2;
+        var winSec = winnerIdx === 0 ? 3 : winnerIdx === 1 ? 4 : 5;
+        var delta = race === "on" ? Math.max(1, winSec - 1) : winSec;
+        elapsed += delta;
+        wasted += winSec * 2;
+        blocked += 1;
+        finalEta = cands[winnerIdx].etaSec;
+        for (var w = 0; w < cands.length; w += 1) {
+          cands[w].ver += 1;
+          if (w === winnerIdx) {
+            cands[w].status = "ASSIGNED";
+            cands[w].pillTone = "ok";
+            cands[w].pillText = "WINNER";
+            cands[w].note = "率先回傳有效 Token 勝出，接駕 ETA " + cands[w].etaSec + " 秒";
+          } else {
+            cands[w].status = "RELEASED";
+            cands[w].pillTone = "wait";
+            cands[w].pillText = "RELEASED";
+            cands[w].note = "他車已中標，取消並釋放鎖（空鎖 " + winSec + "s；遲到點擊將被擋下）";
+          }
+        }
+        pushSnap(
+          "ASSIGNED",
+          "廣播搶單在 " + elapsed + " 秒內由 " + cands[winnerIdx].id + " 勝出（ETA " + finalEta + "s），其餘 2 車釋放且遲到接受已被任務版本鎖擋下。",
+          [cands[winnerIdx].id],
+          0
+        );
+      }
+    }
+
+    var maxIdx = timeline.length - 1;
+    var stepIdx = Math.round(clampNum(p && p.step, 0, maxIdx, 0));
+    var cur = timeline[stepIdx];
+
+    return {
+      currentIndex: stepIdx,
+      totalEvents: timeline.length,
+      state: cur.state,
+      elapsedSec: cur.elapsedSec,
+      attempts: cur.attempts,
+      blockedConflicts: cur.blockedConflicts,
+      wastedLockSec: cur.wastedLockSec,
+      finalEtaSec: cur.finalEtaSec,
+      leaseRemainingSec: cur.leaseRemainingSec,
+      activeIds: cur.activeIds,
+      summary: cur.summary,
+      candidates: cur.candidates
+    };
+  }
+
+  // @probe fn       computeDispatchCompare
+  // @probe baseline {"preset":"river","costMode":"eta","batchWindowSec":12,"extraCars":0,"extraTasks":0}
+  // @probe sweep    {"preset":["river","surge","spread"],"costMode":["eta","euclid"],"batchWindowSec":[2,38],"extraCars":[0,2],"extraTasks":[0,2]}
+  function computeDispatchCompare(p) {
+    var presetKey = p && COMPARE_PRESETS[p.preset] ? p.preset : "river";
+    var costMode = p && p.costMode === "euclid" ? "euclid" : "eta";
+    var winSec = Math.round(clampNum(p && p.batchWindowSec, 2, 40, 12));
+    var extraCars = Math.round(clampNum(p && p.extraCars, 0, 2, 0));
+    var extraTasks = Math.round(clampNum(p && p.extraTasks, 0, 2, 0));
+
+    var base = COMPARE_PRESETS[presetKey];
+    var cars = [];
+    var tasks = [];
+    if (p && Array.isArray(p.customCars) && p.customCars.length > 0 && Array.isArray(p.customTasks) && p.customTasks.length > 0) {
+      for (var ci = 0; ci < p.customCars.length; ci += 1) {
+        cars.push({ id: p.customCars[ci].id, x: p.customCars[ci].x, y: p.customCars[ci].y });
+      }
+      for (var ti = 0; ti < p.customTasks.length; ti += 1) {
+        tasks.push({
+          id: p.customTasks[ti].id,
+          x: p.customTasks[ti].x,
+          y: p.customTasks[ti].y,
+          arriveSec: p.customTasks[ti].arriveSec
+        });
+      }
+    } else {
+      for (var i = 0; i < base.cars.length; i += 1) {
+        cars.push({ id: base.cars[i].id, x: base.cars[i].x, y: base.cars[i].y });
+      }
+      for (var ec = 0; ec < extraCars; ec += 1) {
+        cars.push({ id: EXTRA_CAR_POOL[ec].id, x: EXTRA_CAR_POOL[ec].x, y: EXTRA_CAR_POOL[ec].y });
+      }
+      for (var j = 0; j < base.tasks.length; j += 1) {
+        tasks.push({
+          id: base.tasks[j].id,
+          x: base.tasks[j].x,
+          y: base.tasks[j].y,
+          arriveSec: base.tasks[j].arriveSec
+        });
+      }
+      for (var et = 0; et < extraTasks; et += 1) {
+        tasks.push({
+          id: EXTRA_TASK_POOL[et].id,
+          x: EXTRA_TASK_POOL[et].x,
+          y: EXTRA_TASK_POOL[et].y,
+          arriveSec: EXTRA_TASK_POOL[et].arriveSec
+        });
+      }
+    }
+
+    var sortedTasks = tasks.slice().sort(function (a, b) { return a.arriveSec - b.arriveSec; });
+
+    /* Greedy */
+    var greedyUsed = {};
+    var greedyPairs = [];
+    var greedyTotalEta = 0;
+    var greedyMaxWait = 0;
+    for (var gt = 0; gt < sortedTasks.length; gt += 1) {
+      var tk = sortedTasks[gt];
+      var bestCar = null;
+      var bestEta = 1e15;
+      for (var gc = 0; gc < cars.length; gc += 1) {
+        if (greedyUsed[cars[gc].id]) continue;
+        var eta = travelEtaSec(cars[gc], tk, costMode);
+        if (eta < bestEta) {
+          bestEta = eta;
+          bestCar = cars[gc];
+        }
+      }
+      if (bestCar) {
+        greedyUsed[bestCar.id] = true;
+        greedyPairs.push({ taskId: tk.id, carId: bestCar.id, etaSec: bestEta, windowWaitSec: 0, totalWaitSec: bestEta });
+        greedyTotalEta += bestEta;
+        if (bestEta > greedyMaxWait) greedyMaxWait = bestEta;
+      }
+    }
+    var greedyAvgWait = greedyPairs.length ? Math.round(greedyTotalEta / greedyPairs.length) : 0;
+
+    /* Batched by window buckets */
+    var maxArrive = sortedTasks.length ? sortedTasks[sortedTasks.length - 1].arriveSec : 0;
+    var numWindows = Math.max(1, Math.floor(maxArrive / winSec) + 1);
+    var availCars = cars.slice();
+    var batchPairs = [];
+    var batchTotalEta = 0;
+    var batchTotalWait = 0;
+    var batchMaxWait = 0;
+    var deferredCount = 0;
+
+    for (var w = 0; w < numWindows; w += 1) {
+      var wStart = w * winSec;
+      var wEnd = (w + 1) * winSec;
+      var bucket = [];
+      for (var bt = 0; bt < sortedTasks.length; bt += 1) {
+        var arr = sortedTasks[bt].arriveSec;
+        var inBucket = (w === 0) ? (arr <= wEnd) : (arr > wStart && arr <= wEnd);
+        if (inBucket) bucket.push(sortedTasks[bt]);
+      }
+      if (bucket.length === 0) continue;
+      if (w > 0) deferredCount += bucket.length;
+
+      var matched = solveMinBipartite(bucket, availCars, costMode);
+      var usedIdxSet = {};
+      for (var m = 0; m < matched.length; m += 1) {
+        var item = matched[m];
+        var tObj = bucket[item.taskIdx];
+        var cObj = availCars[item.carIdx];
+        usedIdxSet[item.carIdx] = true;
+        var waitInWin = Math.max(0, wEnd - tObj.arriveSec);
+        var totWait = waitInWin + item.etaSec;
+        batchPairs.push({
+          taskId: tObj.id,
+          carId: cObj.id,
+          etaSec: item.etaSec,
+          windowWaitSec: waitInWin,
+          totalWaitSec: totWait
+        });
+        batchTotalEta += item.etaSec;
+        batchTotalWait += totWait;
+        if (totWait > batchMaxWait) batchMaxWait = totWait;
+      }
+      var nextAvail = [];
+      for (var ac = 0; ac < availCars.length; ac += 1) {
+        if (!usedIdxSet[ac]) nextAvail.push(availCars[ac]);
+      }
+      availCars = nextAvail;
+    }
+
+    var unmatchedCount = Math.max(0, sortedTasks.length - batchPairs.length);
+    var batchAvgWait = batchPairs.length ? Math.round(batchTotalWait / batchPairs.length) : 0;
+    var etaSavingPct = greedyTotalEta > 0
+      ? Math.round(((greedyTotalEta - batchTotalEta) / greedyTotalEta) * 1000) / 10
+      : 0;
+    var netWaitDiffSec = greedyAvgWait - batchAvgWait;
+
+    var greedyMap = {};
+    for (var gm = 0; gm < greedyPairs.length; gm += 1) {
+      greedyMap[greedyPairs[gm].taskId] = greedyPairs[gm].carId;
+    }
+    var rewiredCount = 0;
+    for (var bm = 0; bm < batchPairs.length; bm += 1) {
+      if (greedyMap[batchPairs[bm].taskId] !== batchPairs[bm].carId) rewiredCount += 1;
+    }
+
+    return {
+      cars: cars,
+      tasks: sortedTasks,
+      greedyPairs: greedyPairs,
+      batchPairs: batchPairs,
+      greedyTotalEta: greedyTotalEta,
+      greedyMaxWait: greedyMaxWait,
+      greedyAvgWait: greedyAvgWait,
+      batchTotalEta: batchTotalEta,
+      batchMaxWait: batchMaxWait,
+      batchAvgWait: batchAvgWait,
+      etaSavingPct: etaSavingPct,
+      netWaitDiffSec: netWaitDiffSec,
+      unmatchedOrDeferred: unmatchedCount + deferredCount,
+      unmatchedCount: unmatchedCount,
+      rewiredCount: rewiredCount
+    };
+  }
+
+  function simulatePriorityQueue(demandRate, supplyRate, vipSharePct, alpha) {
+    var queue = [];
+    var vipFrac = vipSharePct / 100;
+    var vipAcc = 0;
+    var normAcc = 0;
+    var normalMaxSeries = [];
+    var vipAvgSeries = [];
+    var totalServed = 0;
+    var slaBreached = 0;
+    var vipServedCount = 0;
+    var vipWaitSum = 0;
+    var peakNormalWait = 0;
+
+    for (var t = 1; t <= QUEUE_HORIZON_MIN; t += 1) {
+      vipAcc += demandRate * vipFrac;
+      normAcc += demandRate * (1 - vipFrac);
+      var newVip = Math.floor(vipAcc + 1e-9);
+      var newNorm = Math.floor(normAcc + 1e-9);
+      vipAcc -= newVip;
+      normAcc -= newNorm;
+
+      for (var v = 0; v < newVip; v += 1) {
+        queue.push({ vip: true, arrive: t, base: VIP_BASE_PRIORITY });
+      }
+      for (var n = 0; n < newNorm; n += 1) {
+        queue.push({ vip: false, arrive: t, base: NORMAL_BASE_PRIORITY });
+      }
+
+      queue.sort(function (a, b) {
+        var sa = a.base + alpha * (t - a.arrive);
+        var sb = b.base + alpha * (t - b.arrive);
+        if (sb !== sa) return sb - sa;
+        return a.arrive - b.arrive;
+      });
+
+      var serveNow = Math.min(supplyRate, queue.length);
+      var stepVipWait = 0;
+      var stepVipCount = 0;
+      var stepMaxNorm = 0;
+
+      for (var s = 0; s < serveNow; s += 1) {
+        var job = queue.shift();
+        var wait = t - job.arrive;
+        totalServed += 1;
+        if (wait > QUEUE_SLA_MIN) slaBreached += 1;
+        if (job.vip) {
+          vipServedCount += 1;
+          vipWaitSum += wait;
+          stepVipWait += wait;
+          stepVipCount += 1;
+        } else if (wait > stepMaxNorm) {
+          stepMaxNorm = wait;
+        }
+      }
+
+      for (var q = 0; q < queue.length; q += 1) {
+        var waitQ = t - queue[q].arrive;
+        if (!queue[q].vip && waitQ > stepMaxNorm) stepMaxNorm = waitQ;
+      }
+
+      if (stepMaxNorm > peakNormalWait) peakNormalWait = stepMaxNorm;
+      normalMaxSeries.push(stepMaxNorm);
+      vipAvgSeries.push(stepVipCount > 0 ? Math.round((stepVipWait / stepVipCount) * 10) / 10 : 0);
+    }
+
+    var backlogBreached = 0;
+    for (var r = 0; r < queue.length; r += 1) {
+      if (QUEUE_HORIZON_MIN - queue[r].arrive > QUEUE_SLA_MIN) backlogBreached += 1;
+    }
+    var totalTasks = totalServed + queue.length;
+    var breachPct = totalTasks > 0
+      ? Math.round(((slaBreached + backlogBreached) / totalTasks) * 1000) / 10
+      : 0;
+    var vipAvgMin = vipServedCount > 0 ? Math.round((vipWaitSum / vipServedCount) * 10) / 10 : 0;
+
+    return {
+      peakNormalWaitMin: peakNormalWait,
+      vipAvgWaitMin: vipAvgMin,
+      slaBreachPct: breachPct,
+      endingBacklog: queue.length,
+      normalMaxSeries: normalMaxSeries,
+      vipAvgSeries: vipAvgSeries
+    };
+  }
+
+  // @probe fn       computeQueuePriority
+  // @probe baseline {"demandRate":52,"supplyRate":38,"vipSharePct":40,"agingAlpha":6}
+  // @probe sweep    {"demandRate":[16,72],"supplyRate":[20,56],"vipSharePct":[10,55],"agingAlpha":[0,18]}
+  function computeQueuePriority(p) {
+    var demand = Math.round(clampNum(p && p.demandRate, 10, 80, 52));
+    var supply = Math.round(clampNum(p && p.supplyRate, 15, 60, 38));
+    var vipPct = Math.round(clampNum(p && p.vipSharePct, 5, 60, 40));
+    var alpha = Math.round(clampNum(p && p.agingAlpha, 0, 20, 6));
+
+    var strictRes = simulatePriorityQueue(demand, supply, vipPct, 0);
+    var agingRes = simulatePriorityQueue(demand, supply, vipPct, alpha);
+    var utilPct = Math.round((demand / supply) * 1000) / 10;
+
+    return {
+      utilizationPct: utilPct,
+      strictNormalMaxMin: strictRes.peakNormalWaitMin,
+      agingNormalMaxMin: agingRes.peakNormalWaitMin,
+      vipAvgWaitMin: agingRes.vipAvgWaitMin,
+      slaBreachPct: agingRes.slaBreachPct,
+      endingBacklog: agingRes.endingBacklog,
+      starvationSavedMin: Math.max(0, strictRes.peakNormalWaitMin - agingRes.peakNormalWaitMin),
+      strictSeries: strictRes.normalMaxSeries,
+      agingSeries: agingRes.normalMaxSeries,
+      vipSeries: agingRes.vipAvgSeries
+    };
+  }
+
+  /* (3) DOM 參照 */
+  var domC = {
+    presets: document.getElementById("dm-c-presets"),
+    costSeg: document.getElementById("dm-c-cost-seg"),
+    win: document.getElementById("dm-c-win"),
+    winVal: document.getElementById("dm-c-win-val"),
+    addCar: document.getElementById("dm-c-add-car"),
+    addTask: document.getElementById("dm-c-add-task"),
+    delLast: document.getElementById("dm-c-del-last"),
+    reset: document.getElementById("dm-c-reset"),
+    svgGreedy: document.getElementById("dm-c-svg-greedy"),
+    svgBatch: document.getElementById("dm-c-svg-batch"),
+    gEta: document.getElementById("dm-c-g-eta"),
+    gMaxW: document.getElementById("dm-c-g-maxw"),
+    gAvgW: document.getElementById("dm-c-g-avgw"),
+    bEta: document.getElementById("dm-c-b-eta"),
+    bMaxW: document.getElementById("dm-c-b-maxw"),
+    bAvgW: document.getElementById("dm-c-b-avgw"),
+    savePct: document.getElementById("dm-c-save-pct"),
+    netCard: document.getElementById("dm-c-net-card"),
+    waitDiff: document.getElementById("dm-c-wait-diff"),
+    unmatched: document.getElementById("dm-c-unmatched"),
+    cross: document.getElementById("dm-c-cross"),
+    status: document.getElementById("dm-c-status")
+  };
+
+  var domA = {
+    policySeg: document.getElementById("dm-a-policy-seg"),
+    raceSeg: document.getElementById("dm-a-race-seg"),
+    reject: document.getElementById("dm-a-reject"),
+    ttl: document.getElementById("dm-a-ttl"),
+    ttlVal: document.getElementById("dm-a-ttl-val"),
+    prev: document.getElementById("dm-a-prev"),
+    next: document.getElementById("dm-a-next"),
+    jump: document.getElementById("dm-a-jump"),
+    reset: document.getElementById("dm-a-reset"),
+    svg: document.getElementById("dm-a-svg"),
+    cands: document.getElementById("dm-a-cands"),
+    elapsed: document.getElementById("dm-a-elapsed"),
+    attempts: document.getElementById("dm-a-attempts"),
+    etaCard: document.getElementById("dm-a-eta-card"),
+    eta: document.getElementById("dm-a-eta"),
+    blkCard: document.getElementById("dm-a-blk-card"),
+    blocked: document.getElementById("dm-a-blocked"),
+    wasted: document.getElementById("dm-a-wasted"),
+    status: document.getElementById("dm-a-status")
+  };
+
+  var domQ = {
+    demand: document.getElementById("dm-q-demand"),
+    demandVal: document.getElementById("dm-q-demand-val"),
+    supply: document.getElementById("dm-q-supply"),
+    supplyVal: document.getElementById("dm-q-supply-val"),
+    vip: document.getElementById("dm-q-vip"),
+    vipVal: document.getElementById("dm-q-vip-val"),
+    aging: document.getElementById("dm-q-aging"),
+    agingVal: document.getElementById("dm-q-aging-val"),
+    reset: document.getElementById("dm-q-reset"),
+    svg: document.getElementById("dm-q-svg"),
+    utilCard: document.getElementById("dm-q-util-card"),
+    util: document.getElementById("dm-q-util"),
+    strictMax: document.getElementById("dm-q-strict-max"),
+    agingMax: document.getElementById("dm-q-aging-max"),
+    vipAvg: document.getElementById("dm-q-vip-avg"),
+    breachCard: document.getElementById("dm-q-breach-card"),
+    breach: document.getElementById("dm-q-breach"),
+    status: document.getElementById("dm-q-status")
+  };
+
+  var stateC = {
+    preset: "river",
+    costMode: "eta",
+    batchWindowSec: 12,
+    cars: [],
+    tasks: []
+  };
+
+  var stateA = {
+    policy: "seq",
+    rejectPattern: "r1",
+    ttlSec: 12,
+    race: "off",
+    step: 0
+  };
+
+  var stateQ = {
+    demandRate: 52,
+    supplyRate: 38,
+    vipSharePct: 40,
+    agingAlpha: 6
+  };
+
+  /* (4) render 函式 —— 只讀 compute 結果畫出來 */
+  function eventElement(ev) {
+    var t = ev && ev.target;
+    if (!t) return null;
+    return t.nodeType === 1 ? t : t.parentElement;
+  }
+
+  function updateSegGroup(container, attr, activeVal) {
+    if (!container) return;
+    var btns = container.querySelectorAll("button[" + attr + "]");
+    for (var i = 0; i < btns.length; i += 1) {
+      btns[i].setAttribute("aria-pressed", btns[i].getAttribute(attr) === activeVal ? "true" : "false");
+    }
+  }
+
+  function drawComparePlane(svgEl, cars, tasks, pairs, costMode) {
+    if (!svgEl) return;
+    var carMap = {};
+    var taskMap = {};
+    for (var i = 0; i < cars.length; i += 1) carMap[cars[i].id] = cars[i];
+    for (var j = 0; j < tasks.length; j += 1) taskMap[tasks[j].id] = tasks[j];
+
+    var out = [];
+    out.push("<rect x=\"0\" y=\"0\" width=\"320\" height=\"220\" fill=\"#ffffff\" />");
+    for (var gx = 40; gx < 320; gx += 40) {
+      out.push("<line x1=\"" + gx + "\" y1=\"0\" x2=\"" + gx + "\" y2=\"220\" stroke=\"#ecebe8\" stroke-width=\"1\" />");
+    }
+    for (var gy = 40; gy < 220; gy += 40) {
+      out.push("<line x1=\"0\" y1=\"" + gy + "\" x2=\"320\" y2=\"" + gy + "\" stroke=\"#ecebe8\" stroke-width=\"1\" />");
+    }
+
+    if (costMode === "eta") {
+      out.push("<rect x=\"151\" y=\"6\" width=\"18\" height=\"208\" rx=\"4\" fill=\"#eef2f7\" stroke=\"#cdd9e6\" stroke-width=\"1\" />");
+      out.push("<rect x=\"145\" y=\"25\" width=\"30\" height=\"18\" rx=\"3\" fill=\"#f6f0e7\" stroke=\"#a3743e\" stroke-width=\"1.2\" />");
+      out.push("<text x=\"160\" y=\"37\" text-anchor=\"middle\" font-family=\"var(--mono)\" font-size=\"9.5\" font-weight=\"700\" fill=\"#a3743e\">橋</text>");
+    }
+
+    for (var p = 0; p < pairs.length; p += 1) {
+      var pr = pairs[p];
+      var c = carMap[pr.carId];
+      var t = taskMap[pr.taskId];
+      if (!c || !t) continue;
+      var high = pr.etaSec >= 130;
+      var stroke = high ? "#a8554f" : "#3f6188";
+      var crosses = costMode === "eta" && ((c.x < RIVER_X && t.x > RIVER_X) || (c.x > RIVER_X && t.x < RIVER_X));
+      var mx, my;
+      if (crosses) {
+        var d = "M " + c.x + " " + c.y + " L " + c.x + " " + BRIDGE_Y + " L " + t.x + " " + BRIDGE_Y + " L " + t.x + " " + t.y;
+        out.push("<path d=\"" + d + "\" fill=\"none\" stroke=\"" + stroke + "\" stroke-width=\"2\" stroke-dasharray=\"5 3\" />");
+        mx = Math.round((c.x + t.x) / 2);
+        my = BRIDGE_Y - 6;
+      } else {
+        out.push("<line x1=\"" + c.x + "\" y1=\"" + c.y + "\" x2=\"" + t.x + "\" y2=\"" + t.y + "\" stroke=\"" + stroke + "\" stroke-width=\"2\" />");
+        mx = Math.round((c.x + t.x) / 2);
+        my = Math.round((c.y + t.y) / 2) - 5;
+      }
+      out.push("<text x=\"" + mx + "\" y=\"" + Math.max(12, my) + "\" text-anchor=\"middle\" font-family=\"var(--mono)\" font-size=\"10\" font-weight=\"700\" fill=\"" + stroke + "\">" + pr.etaSec + "s</text>");
+    }
+
+    for (var ci = 0; ci < cars.length; ci += 1) {
+      var car = cars[ci];
+      out.push("<g class=\"dm-drag-pt\" data-kind=\"car\" data-idx=\"" + ci + "\">");
+      out.push("<rect x=\"" + (car.x - 13) + "\" y=\"" + (car.y - 11) + "\" width=\"26\" height=\"22\" rx=\"5\" fill=\"#eef4f1\" stroke=\"#4d7d68\" stroke-width=\"1.8\" />");
+      out.push("<text x=\"" + car.x + "\" y=\"" + (car.y + 4) + "\" text-anchor=\"middle\" font-family=\"var(--mono)\" font-size=\"10.5\" font-weight=\"700\" fill=\"#4d7d68\">" + car.id + "</text>");
+      out.push("</g>");
+    }
+
+    for (var ti = 0; ti < tasks.length; ti += 1) {
+      var tk = tasks[ti];
+      out.push("<g class=\"dm-drag-pt\" data-kind=\"task\" data-idx=\"" + ti + "\">");
+      out.push("<circle cx=\"" + tk.x + "\" cy=\"" + tk.y + "\" r=\"12\" fill=\"#eef2f7\" stroke=\"#3f6188\" stroke-width=\"1.8\" />");
+      out.push("<text x=\"" + tk.x + "\" y=\"" + (tk.y + 4) + "\" text-anchor=\"middle\" font-family=\"var(--mono)\" font-size=\"10.5\" font-weight=\"700\" fill=\"#3f6188\">" + tk.id + "</text>");
+      out.push("<text x=\"" + tk.x + "\" y=\"" + (tk.y + 22) + "\" text-anchor=\"middle\" font-family=\"var(--mono)\" font-size=\"9\" fill=\"#6b7078\">t=" + tk.arriveSec + "s</text>");
+      out.push("</g>");
+    }
+
+    svgEl.innerHTML = out.join("");
+  }
+
+  function renderCompare() {
+    var res = computeDispatchCompare({
+      preset: stateC.preset,
+      costMode: stateC.costMode,
+      batchWindowSec: stateC.batchWindowSec,
+      customCars: stateC.cars,
+      customTasks: stateC.tasks
+    });
+
+    if (domC.winVal) domC.winVal.textContent = stateC.batchWindowSec + " 秒";
+    drawComparePlane(domC.svgGreedy, res.cars, res.tasks, res.greedyPairs, stateC.costMode);
+    drawComparePlane(domC.svgBatch, res.cars, res.tasks, res.batchPairs, stateC.costMode);
+
+    if (domC.gEta) domC.gEta.textContent = res.greedyTotalEta + "s";
+    if (domC.gMaxW) domC.gMaxW.textContent = res.greedyMaxWait + "s";
+    if (domC.gAvgW) domC.gAvgW.textContent = res.greedyAvgWait + "s";
+    if (domC.bEta) {
+      domC.bEta.textContent = res.batchTotalEta + "s";
+      domC.bEta.className = "fv" + (res.batchTotalEta < res.greedyTotalEta ? " ok" : "");
+    }
+    if (domC.bMaxW) {
+      domC.bMaxW.textContent = res.batchMaxWait + "s";
+      domC.bMaxW.className = "fv" + (res.batchMaxWait < res.greedyMaxWait ? " ok" : (res.batchMaxWait > res.greedyMaxWait ? " bad" : ""));
+    }
+    if (domC.bAvgW) {
+      domC.bAvgW.textContent = res.batchAvgWait + "s";
+      domC.bAvgW.className = "fv" + (res.batchAvgWait <= res.greedyAvgWait ? " ok" : " bad");
+    }
+
+    if (domC.savePct) domC.savePct.textContent = (res.etaSavingPct >= 0 ? "-" : "+") + Math.abs(res.etaSavingPct) + "%";
+    if (domC.waitDiff) {
+      domC.waitDiff.textContent = (res.netWaitDiffSec >= 0 ? "快 " : "慢 ") + Math.abs(res.netWaitDiffSec) + "s";
+    }
+    if (domC.netCard) {
+      domC.netCard.className = "dm-stat " + (res.netWaitDiffSec > 0 ? "tone-ok" : (res.netWaitDiffSec < 0 ? "tone-bad" : ""));
+    }
+    if (domC.unmatched) domC.unmatched.textContent = res.unmatchedOrDeferred + " 筆";
+    if (domC.cross) domC.cross.textContent = res.rewiredCount + " 筆";
+
+    if (domC.status) {
+      var modeLabel = stateC.costMode === "eta" ? "路網繞橋 ETA" : "直線歐式距離";
+      if (res.netWaitDiffSec > 0) {
+        domC.status.textContent = "在「" + modeLabel + "」與 " + stateC.batchWindowSec + " 秒視窗下，批次配對改寫了 " +
+          res.rewiredCount + " 筆指派，總行駛 ETA 省下 " + res.etaSavingPct + "%，扣掉視窗等待後平均總等待仍快 " + res.netWaitDiffSec + " 秒。";
+      } else if (res.netWaitDiffSec < 0) {
+        domC.status.textContent = "視窗拉長至 " + stateC.batchWindowSec + " 秒後，雖然行駛 ETA 變化為 " +
+          (res.etaSavingPct >= 0 ? "-" : "+") + Math.abs(res.etaSavingPct) + "%，但視窗累積等待已反噬紅利，平均總等待反而慢 " + Math.abs(res.netWaitDiffSec) + " 秒。";
+      } else {
+        domC.status.textContent = "目前 " + stateC.batchWindowSec + " 秒視窗下的平均總等待與貪婪指派打平（改寫 " + res.rewiredCount + " 筆）；試著拖動跨河點位或微調視窗秒數。";
+      }
+    }
+  }
+
+  function renderStateMachine() {
+    var res = computeOfferStateMachine(stateA);
+    stateA.step = res.currentIndex;
+
+    if (domA.ttlVal) domA.ttlVal.textContent = stateA.ttlSec + " 秒";
+    if (domA.prev) domA.prev.disabled = res.currentIndex <= 0;
+    if (domA.next) domA.next.disabled = res.currentIndex >= res.totalEvents - 1;
+
+    if (domA.svg) {
+      var nodes = [
+        { id: "PENDING",     x: 24,  y: 52, w: 120, h: 52, label: "PENDING",     sub: "待派任務" },
+        { id: "OFFERED",     x: 204, y: 52, w: 136, h: 52, label: "OFFERED",     sub: res.leaseRemainingSec > 0 ? "租約剩 " + res.leaseRemainingSec + "s" : "鎖定待回應" },
+        { id: "REASSIGNING", x: 398, y: 112, w: 132, h: 50, label: "REASSIGNING", sub: "黑名單 / 改派" },
+        { id: "FINAL",       x: 544, y: 30, w: 120, h: 56, label: res.state === "UNFULFILLED" ? "UNFULFILLED" : "ASSIGNED", sub: res.state === "UNFULFILLED" ? "全部未成交" : "成交確認" }
+      ];
+      var out = [];
+      out.push("<defs><marker id=\"dm-sm-arr\" viewBox=\"0 0 10 10\" refX=\"8\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"#9aa0a8\" /></marker></defs>");
+      out.push("<rect x=\"0\" y=\"0\" width=\"680\" height=\"180\" fill=\"#ffffff\" />");
+      out.push("<text x=\"24\" y=\"24\" font-family=\"var(--mono)\" font-size=\"11\" fill=\"#6b7078\">事件進度 #" + (res.currentIndex + 1) + "（共 " + res.totalEvents + " 個事件） · 累計時間 T = " + res.elapsedSec + "s</text>");
+
+      out.push("<line x1=\"144\" y1=\"78\" x2=\"198\" y2=\"78\" stroke=\"#9aa0a8\" stroke-width=\"1.6\" marker-end=\"url(#dm-sm-arr)\" />");
+      out.push("<path d=\"M 340 68 L 538 58\" fill=\"none\" stroke=\"#9aa0a8\" stroke-width=\"1.6\" marker-end=\"url(#dm-sm-arr)\" />");
+      out.push("<text x=\"440\" y=\"54\" text-anchor=\"middle\" font-family=\"var(--mono)\" font-size=\"10\" fill=\"#4d7d68\">有效 Token 接受</text>");
+      out.push("<path d=\"M 340 90 L 392 128\" fill=\"none\" stroke=\"#9aa0a8\" stroke-width=\"1.6\" marker-end=\"url(#dm-sm-arr)\" />");
+      out.push("<text x=\"374\" y=\"100\" text-anchor=\"middle\" font-family=\"var(--mono)\" font-size=\"10\" fill=\"#a8554f\">拒單 / 逾時</text>");
+      out.push("<path d=\"M 398 148 C 310 166, 260 156, 268 110\" fill=\"none\" stroke=\"#9aa0a8\" stroke-width=\"1.4\" stroke-dasharray=\"4 3\" marker-end=\"url(#dm-sm-arr)\" />");
+      out.push("<text x=\"308\" y=\"166\" text-anchor=\"middle\" font-family=\"var(--mono)\" font-size=\"10\" fill=\"#6b7078\">改派下一候選</text>");
+      out.push("<path d=\"M 530 132 L 596 92\" fill=\"none\" stroke=\"#9aa0a8\" stroke-width=\"1.4\" stroke-dasharray=\"4 3\" marker-end=\"url(#dm-sm-arr)\" />");
+
+      for (var i = 0; i < nodes.length; i += 1) {
+        var nd = nodes[i];
+        var isCur = (nd.id === res.state) || (nd.id === "FINAL" && (res.state === "ASSIGNED" || res.state === "UNFULFILLED"));
+        var fill = "#fafaf9";
+        var stroke = "#dedcd8";
+        var txtColor = "#262a2f";
+        if (isCur) {
+          if (res.state === "ASSIGNED") { fill = "#eef4f1"; stroke = "#4d7d68"; txtColor = "#4d7d68"; }
+          else if (res.state === "UNFULFILLED" || res.state === "REASSIGNING") { fill = "#f6ecea"; stroke = "#a8554f"; txtColor = "#a8554f"; }
+          else if (res.state === "OFFERED") { fill = "#f6f0e7"; stroke = "#a3743e"; txtColor = "#a3743e"; }
+          else { fill = "#eef2f7"; stroke = "#3f6188"; txtColor = "#3f6188"; }
+        }
+        out.push("<rect x=\"" + nd.x + "\" y=\"" + nd.y + "\" width=\"" + nd.w + "\" height=\"" + nd.h + "\" rx=\"8\" fill=\"" + fill + "\" stroke=\"" + stroke + "\" stroke-width=\"" + (isCur ? "2.4" : "1.2") + "\" />");
+        out.push("<text x=\"" + (nd.x + nd.w / 2) + "\" y=\"" + (nd.y + 22) + "\" text-anchor=\"middle\" font-family=\"var(--mono)\" font-size=\"11.5\" font-weight=\"700\" fill=\"" + txtColor + "\">" + nd.label + "</text>");
+        out.push("<text x=\"" + (nd.x + nd.w / 2) + "\" y=\"" + (nd.y + 40) + "\" text-anchor=\"middle\" font-family=\"var(--sans)\" font-size=\"11\" fill=\"#6b7078\">" + nd.sub + "</text>");
+      }
+      domA.svg.innerHTML = out.join("");
+    }
+
+    if (domA.cands) {
+      var rows = [];
+      for (var j = 0; j < res.candidates.length; j += 1) {
+        var c = res.candidates[j];
+        rows.push(
+          "<div class=\"dm-cand-item\">" +
+            "<div class=\"mono\"><strong>" + c.id + "</strong></div>" +
+            "<div class=\"mono\">" + c.etaSec + "s</div>" +
+            "<div class=\"mono\">v" + c.ver + "</div>" +
+            "<div>" + c.note + "</div>" +
+            "<div><span class=\"dm-pill " + c.pillTone + "\">" + c.pillText + "</span></div>" +
+          "</div>"
+        );
+      }
+      domA.cands.innerHTML = rows.join("");
+    }
+
+    if (domA.elapsed) domA.elapsed.textContent = res.elapsedSec + "s";
+    if (domA.attempts) domA.attempts.textContent = res.attempts + " 次";
+    if (domA.eta) domA.eta.textContent = res.finalEtaSec > 0 ? res.finalEtaSec + "s" : "未成交";
+    if (domA.etaCard) {
+      domA.etaCard.className = "dm-stat " + (res.state === "ASSIGNED" ? "tone-ok" : (res.state === "UNFULFILLED" ? "tone-bad" : ""));
+    }
+    if (domA.blocked) domA.blocked.textContent = res.blockedConflicts + " 次";
+    if (domA.blkCard) {
+      domA.blkCard.className = "dm-stat " + (res.blockedConflicts > 0 ? "tone-ok" : "");
+    }
+    if (domA.wasted) domA.wasted.textContent = res.wastedLockSec + " 車秒";
+    if (domA.status) domA.status.textContent = res.summary;
+  }
+
+  function renderQueue() {
+    var res = computeQueuePriority(stateQ);
+    if (domQ.demandVal) domQ.demandVal.textContent = stateQ.demandRate + " 單/分";
+    if (domQ.supplyVal) domQ.supplyVal.textContent = stateQ.supplyRate + " 單/分";
+    if (domQ.vipVal) domQ.vipVal.textContent = stateQ.vipSharePct + "%";
+    if (domQ.agingVal) domQ.agingVal.textContent = stateQ.agingAlpha + " 分/分";
+
+    if (domQ.util) domQ.util.textContent = res.utilizationPct + "%";
+    if (domQ.utilCard) {
+      domQ.utilCard.className = "dm-stat " + (res.utilizationPct > 100 ? "tone-bad" : (res.utilizationPct >= 85 ? "tone-warn" : "tone-ok"));
+    }
+    if (domQ.strictMax) domQ.strictMax.textContent = res.strictNormalMaxMin + " 分鐘";
+    if (domQ.agingMax) domQ.agingMax.textContent = res.agingNormalMaxMin + " 分鐘";
+    if (domQ.vipAvg) domQ.vipAvg.textContent = res.vipAvgWaitMin + " 分鐘";
+    if (domQ.breach) domQ.breach.textContent = res.slaBreachPct + "% / " + res.endingBacklog + " 單";
+    if (domQ.breachCard) {
+      domQ.breachCard.className = "dm-stat " + (res.slaBreachPct >= 25 ? "tone-bad" : (res.slaBreachPct > 0 ? "tone-warn" : "tone-ok"));
+    }
+
+    if (domQ.svg) {
+      var W = 680;
+      var H = 210;
+      var padL = 48;
+      var padR = 20;
+      var padT = 18;
+      var padB = 30;
+      var plotW = W - padL - padR;
+      var plotH = H - padT - padB;
+      var maxY = Math.max(15, res.strictNormalMaxMin, res.agingNormalMaxMin, Math.ceil(res.vipAvgWaitMin) + 2);
+
+      function px(idx) {
+        return padL + Math.round((idx / (QUEUE_HORIZON_MIN - 1)) * plotW);
+      }
+      function py(val) {
+        return padT + Math.round(plotH - (val / maxY) * plotH);
+      }
+      function toPath(arr) {
+        var pts = [];
+        for (var i = 0; i < arr.length; i += 1) {
+          pts.push((i === 0 ? "M " : "L ") + px(i) + " " + py(arr[i]));
+        }
+        return pts.join(" ");
+      }
+
+      var out = [];
+      out.push("<rect x=\"0\" y=\"0\" width=\"" + W + "\" height=\"" + H + "\" fill=\"#ffffff\" />");
+      var yTicks = [0, Math.round(maxY / 2), maxY];
+      for (var yi = 0; yi < yTicks.length; yi += 1) {
+        var yv = yTicks[yi];
+        var yy = py(yv);
+        out.push("<line x1=\"" + padL + "\" y1=\"" + yy + "\" x2=\"" + (W - padR) + "\" y2=\"" + yy + "\" stroke=\"#ecebe8\" stroke-width=\"1\" />");
+        out.push("<text x=\"" + (padL - 8) + "\" y=\"" + (yy + 4) + "\" text-anchor=\"end\" font-family=\"var(--mono)\" font-size=\"10.5\" fill=\"#9aa0a8\">" + yv + "m</text>");
+      }
+
+      var slaY = py(QUEUE_SLA_MIN);
+      out.push("<line x1=\"" + padL + "\" y1=\"" + slaY + "\" x2=\"" + (W - padR) + "\" y2=\"" + slaY + "\" stroke=\"#a3743e\" stroke-width=\"1.2\" stroke-dasharray=\"4 4\" />");
+      out.push("<text x=\"" + (W - padR - 4) + "\" y=\"" + (slaY - 4) + "\" text-anchor=\"end\" font-family=\"var(--mono)\" font-size=\"10\" fill=\"#a3743e\">SLA 門檻 10m</text>");
+
+      out.push("<path d=\"" + toPath(res.strictSeries) + "\" fill=\"none\" stroke=\"#a8554f\" stroke-width=\"2\" stroke-dasharray=\"6 3\" />");
+      out.push("<path d=\"" + toPath(res.agingSeries) + "\" fill=\"none\" stroke=\"#3f6188\" stroke-width=\"2.4\" />");
+      out.push("<path d=\"" + toPath(res.vipSeries) + "\" fill=\"none\" stroke=\"#4d7d68\" stroke-width=\"2\" />");
+
+      out.push("<text x=\"" + padL + "\" y=\"" + (H - 8) + "\" font-family=\"var(--mono)\" font-size=\"10.5\" fill=\"#9aa0a8\">t = 1m</text>");
+      out.push("<text x=\"" + Math.round(padL + plotW / 2) + "\" y=\"" + (H - 8) + "\" text-anchor=\"middle\" font-family=\"var(--mono)\" font-size=\"10.5\" fill=\"#9aa0a8\">模擬時間（分鐘）</text>");
+      out.push("<text x=\"" + (W - padR) + "\" y=\"" + (H - 8) + "\" text-anchor=\"end\" font-family=\"var(--mono)\" font-size=\"10.5\" fill=\"#9aa0a8\">t = 30m</text>");
+      domQ.svg.innerHTML = out.join("");
+    }
+
+    if (domQ.status) {
+      if (res.utilizationPct > 100) {
+        domQ.status.textContent = "系統處於過載（ρ = " + res.utilizationPct + "%），30 分鐘末積壓 " + res.endingBacklog +
+          " 單。老化權重 α=" + stateQ.agingAlpha + " 將普通單最長等待從 " + res.strictNormalMaxMin + " 分鐘壓到 " +
+          res.agingNormalMaxMin + " 分鐘（急件平均等 " + res.vipAvgWaitMin + " 分鐘），但要消除積壓仍須啟動背壓或調節供給。";
+      } else {
+        domQ.status.textContent = "系統負載 ρ = " + res.utilizationPct + "%（供給大於等於需求），無持續積壓（末期 " +
+          res.endingBacklog + " 單），SLA 違約率 " + res.slaBreachPct + "%；此時調度重心可轉向縮短 ETA 與司機空等公平性。";
+      }
+    }
+  }
+
+  /* (5) 事件綁定與初始化 */
+  function loadPresetC(key) {
+    var src = COMPARE_PRESETS[key] || COMPARE_PRESETS.river;
+    stateC.preset = COMPARE_PRESETS[key] ? key : "river";
+    stateC.cars = src.cars.map(function (c) { return { id: c.id, x: c.x, y: c.y }; });
+    stateC.tasks = src.tasks.map(function (t) { return { id: t.id, x: t.x, y: t.y, arriveSec: t.arriveSec }; });
+    renderCompare();
+  }
+
+  function bindSvgDrag(svgEl) {
+    if (!svgEl) return;
+    var activeDrag = null;
+
+    function toSvgCoords(ev) {
+      var rect = svgEl.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+      var x = Math.round(((ev.clientX - rect.left) / rect.width) * 320);
+      var y = Math.round(((ev.clientY - rect.top) / rect.height) * 220);
+      return {
+        x: Math.max(18, Math.min(302, x)),
+        y: Math.max(18, Math.min(198, y))
+      };
+    }
+
+    svgEl.addEventListener("pointerdown", function (ev) {
+      var el = eventElement(ev);
+      if (!el) return;
+      var g = el.closest(".dm-drag-pt");
+      if (!g) return;
+      var kind = g.getAttribute("data-kind");
+      var idx = Number(g.getAttribute("data-idx"));
+      if ((kind !== "car" && kind !== "task") || !Number.isFinite(idx)) return;
+      activeDrag = { kind: kind, idx: idx, pointerId: ev.pointerId };
+      if (svgEl.setPointerCapture) {
+        try { svgEl.setPointerCapture(ev.pointerId); } catch (e) {}
+      }
+      ev.preventDefault();
+    });
+
+    svgEl.addEventListener("pointermove", function (ev) {
+      if (!activeDrag) return;
+      var pt = toSvgCoords(ev);
+      if (!pt) return;
+      var list = activeDrag.kind === "car" ? stateC.cars : stateC.tasks;
+      if (!list[activeDrag.idx]) return;
+      list[activeDrag.idx].x = pt.x;
+      list[activeDrag.idx].y = pt.y;
+      renderCompare();
+    });
+
+    function endDrag(ev) {
+      if (!activeDrag) return;
+      if (svgEl.releasePointerCapture && ev && ev.pointerId === activeDrag.pointerId) {
+        try { svgEl.releasePointerCapture(ev.pointerId); } catch (e) {}
+      }
+      activeDrag = null;
+    }
+
+    svgEl.addEventListener("pointerup", endDrag);
+    svgEl.addEventListener("pointercancel", endDrag);
+  }
+
+  /* Demo C events */
+  if (domC.presets) {
+    domC.presets.addEventListener("click", function (ev) {
+      var el = eventElement(ev);
+      var btn = el && el.closest("button[data-preset]");
+      if (!btn) return;
+      loadPresetC(btn.getAttribute("data-preset"));
+    });
+  }
+  if (domC.costSeg) {
+    domC.costSeg.addEventListener("click", function (ev) {
+      var el = eventElement(ev);
+      var btn = el && el.closest("button[data-cost]");
+      if (!btn) return;
+      stateC.costMode = btn.getAttribute("data-cost") === "euclid" ? "euclid" : "eta";
+      updateSegGroup(domC.costSeg, "data-cost", stateC.costMode);
+      renderCompare();
+    });
+  }
+  if (domC.win) {
+    domC.win.addEventListener("input", function () {
+      stateC.batchWindowSec = Number(domC.win.value) || 12;
+      renderCompare();
+    });
+  }
+  if (domC.addCar) {
+    domC.addCar.addEventListener("click", function () {
+      if (stateC.cars.length >= 6) return;
+      var idx = stateC.cars.length;
+      var poolIdx = Math.max(0, idx - 4) % EXTRA_CAR_POOL.length;
+      var tpl = EXTRA_CAR_POOL[poolIdx];
+      stateC.cars.push({
+        id: "V" + (idx + 1),
+        x: Math.min(294, tpl.x + (idx % 2) * 14),
+        y: Math.min(194, tpl.y + (idx % 3) * 10)
+      });
+      renderCompare();
+    });
+  }
+  if (domC.addTask) {
+    domC.addTask.addEventListener("click", function () {
+      if (stateC.tasks.length >= 6) return;
+      var idx = stateC.tasks.length;
+      var poolIdx = Math.max(0, idx - 4) % EXTRA_TASK_POOL.length;
+      var tpl = EXTRA_TASK_POOL[poolIdx];
+      var lastArr = stateC.tasks.length ? stateC.tasks[stateC.tasks.length - 1].arriveSec : 0;
+      stateC.tasks.push({
+        id: "T" + (idx + 1),
+        x: Math.min(294, tpl.x - (idx % 2) * 12),
+        y: Math.min(192, tpl.y + (idx % 3) * 8),
+        arriveSec: lastArr + 5
+      });
+      renderCompare();
+    });
+  }
+  if (domC.delLast) {
+    domC.delLast.addEventListener("click", function () {
+      if (stateC.cars.length > 2) stateC.cars.pop();
+      if (stateC.tasks.length > 2) stateC.tasks.pop();
+      renderCompare();
+    });
+  }
+  if (domC.reset) {
+    domC.reset.addEventListener("click", function () {
+      stateC.costMode = "eta";
+      stateC.batchWindowSec = 12;
+      if (domC.win) domC.win.value = "12";
+      updateSegGroup(domC.costSeg, "data-cost", "eta");
+      loadPresetC("river");
+    });
+  }
+  bindSvgDrag(domC.svgGreedy);
+  bindSvgDrag(domC.svgBatch);
+
+  /* Demo A events */
+  if (domA.policySeg) {
+    domA.policySeg.addEventListener("click", function (ev) {
+      var el = eventElement(ev);
+      var btn = el && el.closest("button[data-policy]");
+      if (!btn) return;
+      stateA.policy = btn.getAttribute("data-policy") === "bcast" ? "bcast" : "seq";
+      stateA.step = 0;
+      updateSegGroup(domA.policySeg, "data-policy", stateA.policy);
+      renderStateMachine();
+    });
+  }
+  if (domA.raceSeg) {
+    domA.raceSeg.addEventListener("click", function (ev) {
+      var el = eventElement(ev);
+      var btn = el && el.closest("button[data-race]");
+      if (!btn) return;
+      stateA.race = btn.getAttribute("data-race") === "on" ? "on" : "off";
+      stateA.step = 0;
+      updateSegGroup(domA.raceSeg, "data-race", stateA.race);
+      renderStateMachine();
+    });
+  }
+  if (domA.reject) {
+    domA.reject.addEventListener("change", function () {
+      stateA.rejectPattern = domA.reject.value;
+      stateA.step = 0;
+      renderStateMachine();
+    });
+  }
+  if (domA.ttl) {
+    domA.ttl.addEventListener("input", function () {
+      stateA.ttlSec = Number(domA.ttl.value) || 12;
+      renderStateMachine();
+    });
+  }
+  if (domA.prev) {
+    domA.prev.addEventListener("click", function () {
+      stateA.step = Math.max(0, stateA.step - 1);
+      renderStateMachine();
+    });
+  }
+  if (domA.next) {
+    domA.next.addEventListener("click", function () {
+      stateA.step += 1;
+      renderStateMachine();
+    });
+  }
+  if (domA.jump) {
+    domA.jump.addEventListener("click", function () {
+      stateA.step = 99;
+      renderStateMachine();
+    });
+  }
+  if (domA.reset) {
+    domA.reset.addEventListener("click", function () {
+      stateA.policy = "seq";
+      stateA.rejectPattern = "r1";
+      stateA.ttlSec = 12;
+      stateA.race = "off";
+      stateA.step = 0;
+      if (domA.reject) domA.reject.value = "r1";
+      if (domA.ttl) domA.ttl.value = "12";
+      updateSegGroup(domA.policySeg, "data-policy", "seq");
+      updateSegGroup(domA.raceSeg, "data-race", "off");
+      renderStateMachine();
+    });
+  }
+
+  /* Demo Q events */
+  if (domQ.demand) {
+    domQ.demand.addEventListener("input", function () {
+      stateQ.demandRate = Number(domQ.demand.value) || 52;
+      renderQueue();
+    });
+  }
+  if (domQ.supply) {
+    domQ.supply.addEventListener("input", function () {
+      stateQ.supplyRate = Number(domQ.supply.value) || 38;
+      renderQueue();
+    });
+  }
+  if (domQ.vip) {
+    domQ.vip.addEventListener("input", function () {
+      stateQ.vipSharePct = Number(domQ.vip.value) || 40;
+      renderQueue();
+    });
+  }
+  if (domQ.aging) {
+    domQ.aging.addEventListener("input", function () {
+      stateQ.agingAlpha = Number(domQ.aging.value);
+      renderQueue();
+    });
+  }
+  if (domQ.reset) {
+    domQ.reset.addEventListener("click", function () {
+      stateQ.demandRate = 52;
+      stateQ.supplyRate = 38;
+      stateQ.vipSharePct = 40;
+      stateQ.agingAlpha = 6;
+      if (domQ.demand) domQ.demand.value = "52";
+      if (domQ.supply) domQ.supply.value = "38";
+      if (domQ.vip) domQ.vip.value = "40";
+      if (domQ.aging) domQ.aging.value = "6";
+      renderQueue();
+    });
+  }
+
+  loadPresetC("river");
+  renderStateMachine();
+  renderQueue();
+})();
+</script>
